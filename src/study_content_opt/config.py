@@ -1,3 +1,12 @@
+"""全局配置模块。
+
+作用：
+    集中管理运行环境、日志、模型和分段预算相关配置。
+
+调用场景：
+    CLI 启动、图构建、模型初始化都会读取这里的配置对象。
+"""
+
 from pathlib import Path
 
 from pydantic import Field
@@ -5,6 +14,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class AppSettings(BaseSettings):
+    """应用配置对象。
+
+    作用：
+        从环境变量和 `.env` 文件中读取系统运行所需配置。
+
+    调用场景：
+        CLI 启动时实例化一次，然后传递给图构建、日志初始化和模型工厂。
+    """
+
     app_env: str = "dev"
     log_level: str = "INFO"
     output_dir: Path = Path("artifacts")

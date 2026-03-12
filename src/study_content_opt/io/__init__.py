@@ -1,2 +1,8 @@
-"""Input and output helpers."""
+"""输入输出辅助包。
 
+作用：
+    负责从字幕文件、PPT/PDF 中提取原始结构化数据。
+
+调用场景：
+    图节点在处理 transcript 和 slide 时，会调用这里的解析函数。
+"""
