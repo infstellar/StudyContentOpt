@@ -1,0 +1,332 @@
+# 2025-11-05第7-8节
+
+**视频信息:**
+- URL: https://video.jw.scut.edu.cn/play/default/2025/11/05/152e2dfff7f11df7cc2faf55ff173acb_1920_1080.mp4
+- 视频ID: 267750
+- 字幕来源: baibuti_info
+
+**字幕内容:**
+
+[00:03:15,490 --> 00:03:19,481] Okay, let's continue to study about Linear Programming.
+[00:03:19,590 --> 00:03:28,439] A short revisit for the gradient descent. Let's recall what the standard form for linear programming is.
+[00:03:33,990 --> 00:03:41,460] Okay, so several issues. (Adjusting lights) I will control the lights.
+[00:03:45,500 --> 00:03:52,414] 后边可能能看清楚吗？对PPT能看清也可以。
+[00:04:06,010 --> 00:04:13,285] So let's see the standard linear programming. In the standard form, we restrict the argument x to be positive.
+[00:04:13,310 --> 00:04:22,012] And also here choose Matrix A to be full row rank.
+[00:04:22,907 --> 00:04:33,724] Maybe we have discussed before details on how to do in several other cases. For example, if the original linear programming problem is not the equality but inequalities first.
+[00:04:33,740 --> 00:04:53,339] Second is that if the argument x is for all numbers. So how to do the translations from original linear programming to this standard form?
+[00:05:07,630 --> 00:05:16,922] I set the computer to control the light according to my voice. I think we can do this after the learning of the last part on neural network.
+[00:05:16,970 --> 00:05:25,430] We can ask GPT to help us to write the code to realize this. This maybe, I guess, is an easy work.
+[00:05:34,840 --> 00:05:45,240] So this is the first case, is less than. If the original problem here is AX less than b.
+[00:05:45,510 --> 00:05:51,926] Actually in this case we can introduce a slack variable S.
+[00:05:52,470 --> 00:06:06,330] Actually in this case I can define the new argument X, S. And similarly for the new C, I define it to be the original c and zero.
+[00:06:20,680 --> 00:06:31,896] I define the new matrix A to be this one, original A plus an Identity Matrix of appropriate dimension.
+[00:06:43,240 --> 00:06:52,916] And you can see the new cost equals to the original cost.
+[00:06:53,180 --> 00:07:13,646] And this actually is subject to Ax plus s equals b. And we also require the slack variable to be positive.
+[00:07:14,110 --> 00:07:27,800] So this is the standard translation. Original problem is less than, I can update new c and a new argument.
+[00:07:27,880 --> 00:07:35,648] With equality constraint and old argument is positive. So this is a reformation of the linear programming to the standard form.
+[00:07:54,170 --> 00:07:58,715] The second case, okay, larger than. In this case, I only need a change here.
+[00:08:14,340 --> 00:08:20,880] And in this case is a surplus variable.
+[00:08:38,230 --> 00:08:51,500] Be careful about this definition. This Identity Matrix.
+[00:09:20,350 --> 00:09:30,760] What is the meaning of such X? That is called the feasible argument.
+[00:09:33,930 --> 00:09:42,090] We choose the minimum one within this sphere, f(x) is minimized.
+[00:10:00,290 --> 00:10:09,970] This actually the solution should be larger than b. So because of this inequality, there should be a difference between these two values.
+[00:10:14,790 --> 00:10:28,817] There is a different vector between these two. So I suppose this to be minus s. So this s is like the Lagrange multiplier.
+[00:10:30,380 --> 00:10:36,698] Just to represent the difference between left and right.
+[00:10:37,960 --> 00:10:54,691] Because as long as the minimum cost is reached, it has nothing to do with the cost. It can be free, but also ensures this inequality.
+[00:11:02,380 --> 00:11:08,550] Okay, from inequality to equation.
+[00:11:30,140 --> 00:11:37,030] The third case is that x is for any argument. Maybe positive, negative, any.
+[00:11:38,000 --> 00:11:42,576] Actually I can write it in this manner.
+[00:13:03,050 --> 00:13:10,110] This is the new definitions for variables x plus and x minus.
+[00:13:15,040 --> 00:13:24,040] So if you can accept this definitions, I let z to be x plus, x minus.
+[00:13:28,940 --> 00:13:35,620] And you can see this means x equals to...
+[00:13:50,580 --> 00:14:05,510] So by this unity, 1 comes n, it means the vector to be one row with all unities.
+[00:14:10,950 --> 00:14:13,890] This is a Matlab function to generate this vector.
+[00:14:22,330 --> 00:14:45,400] Suppose we have an optimization problem here. In this case you can see if this is for all x.
+[00:15:12,045 --> 00:15:22,122] So I define this to be the new C.
+[00:15:26,970 --> 00:15:35,540] And the argument turns from x to x plus, x minus.
+[00:15:37,260 --> 00:15:43,434] So you can see this argument is positive.
+[00:15:46,390 --> 00:15:54,068] And for this one, we can also need a substitution. Because this A...
+[00:16:02,260 --> 00:16:11,398] So in this way we can change the original problem for all x to a new standard LP for argument Z.
+[00:16:22,410 --> 00:16:32,072] How about... we can change argument. Actually the same cost as before.
+[00:16:33,790 --> 00:16:42,790] Change constant in the new form to admit the standard LP form.
+[00:17:09,210 --> 00:17:25,040] I will repeat the solutions for this. Anyway, this is a translations or conversions of general LP algorithm to the standard one.
+[00:17:50,890 --> 00:18:00,860] How to ensure Error is a matrix I defined here?
+[00:19:04,480 --> 00:19:11,280] I possibly made a mistake. I'm not sure. Let me check.
+[00:19:16,470 --> 00:19:25,530] Because here x plus is n dimensional. So these two are n dimensional.
+[00:19:34,510 --> 00:19:42,256] What is the relationship between z and x? You know, here x equals this, right?
+[00:19:48,930 --> 00:19:58,926] The matrix of this and z is actually defined by x plus minus x minus.
+[00:20:09,140 --> 00:20:13,362] Sorry, this should be ID, right? This should be ID.
+[00:20:21,640 --> 00:20:24,060] Minus ID.
+[00:20:31,050 --> 00:20:38,720] Please correct this. 这两个应该是单位矩阵.
+[00:21:49,100 --> 00:21:51,770] Specific matrix operations.
+[00:21:55,880 --> 00:22:07,840] The best teaching is I made mistake, you correct them. 最好的教学就是说不断的犯错，你们把它纠正过来.
+[00:22:34,060 --> 00:22:40,046] So in this way, we can see almost every linear programming problem can be put in the standard form.
+[00:22:43,680 --> 00:22:49,476] So if so, in the future, we can expand all our studies on this standard form.
+[00:23:09,340 --> 00:23:14,130] How many methods to solve this standard LP? The first method, maybe the Simplex method.
+[00:23:23,740 --> 00:23:30,600] In this case, A is full rank. We know no loss of generality for a decomposition like this.
+[00:23:31,740 --> 00:23:41,160] So in this case, I can also decompose to C, B, and also for x to be XA and XB.
+[00:23:51,740 --> 00:24:01,860] XA to be a function, maybe I write it... XA equals B inverse N times XB. We have this.
+[00:24:06,484 --> 00:24:14,780] And finally, the cost f(x) can be given by a new cost. Only depends on XB.
+[00:24:28,420 --> 00:24:33,318] Okay, and this term is independent, but this one depends on XB.
+[00:24:39,270 --> 00:24:48,320] So has a minimum only if this vector is positive.
+[00:24:49,700 --> 00:24:56,590] So a necessary condition for the problem to have a finite solution is that...
+[00:25:00,740 --> 00:25:13,600] Reduced cost should be positive. The cost has a minimum only if XB is zero.
+[00:25:22,610 --> 00:25:37,110] We can use the AX=B to solve XA because of the decomposition here. AA is m times m non-singular.
+[00:25:42,460 --> 00:25:57,240] Do you remember in the last time we discuss why when A is full rank, I can always make A to be the square, a non-singular matrix?
+[00:26:07,050 --> 00:26:12,030] This is the first method. Another method is the Geometric method.
+[00:26:15,920 --> 00:26:21,020] Let's use the simplest example for the LP problem.
+[00:26:34,330 --> 00:26:44,130] It should be at least a linear function, one constraint, two variables.
+[00:26:45,000 --> 00:26:56,110] Let's consider c1, c2 and x1, x2. Subject to x1 plus x2 equal zero.
+[00:27:06,481 --> 00:27:14,063] And also x is positive. This is the simplest LP problem. Two variables, one constraint.
+[00:27:18,920 --> 00:27:22,820] So in this case we know only one solution, zero, right?
+[00:27:25,446 --> 00:27:31,720] So generally, supposed to be one. So in this case, actually we only need to draw the line of this.
+[00:27:35,360 --> 00:27:42,930] We only need to draw the line for this. This is x1, this is x2.
+[00:27:47,840 --> 00:27:52,920] Actually we have a triangle. It's a simplex/convex set, right?
+[00:27:57,250 --> 00:28:08,488] So the minimum only happens on the vertex.
+[00:28:08,490 --> 00:28:15,255] So we only need to draw the lines and find the vertex and check the value for every vertex.
+[00:28:15,650 --> 00:28:23,306] And the minimum one is a solution. This is a geometric method.
+[00:28:28,290 --> 00:28:34,816] So for many constraints, we can draw many lines.
+[00:28:34,821 --> 00:28:38,208] So in the hyperplane, actually is a polyhedron.
+[00:28:39,365 --> 00:28:49,220] 它事实上应该是个断面系，就像你的足球一样。足球有多少个面积，没多少个方格。
+[00:28:50,960 --> 00:28:54,580] You need to check every vertex.
+[00:28:58,290 --> 00:29:09,590] If this polyhedron maybe thousands, like the language model, maybe millions, how to do this?
+[00:29:11,000 --> 00:29:15,120] Difficult to computer.
+[00:29:15,440 --> 00:29:24,112] So basically there should be many numerical methods to solve general linear programming.
+[00:29:24,137 --> 00:29:34,262] This will be not expanded further in this course. We just understand what is linear programming, what the requirement of basic conditions or the formulations.
+[00:29:41,740 --> 00:29:50,888] So so far, you understand it has a very strong background for every group.
+[00:29:50,900 --> 00:29:56,050] Our goal for extension study, extended study of algorithm.
+[00:30:11,670 --> 00:30:24,420] Finally, we have this polyhedron. We need to calculate the values for all vertices and choose the minimal one.
+[00:30:34,692 --> 00:30:40,449] Okay, so let's have a quick review about what we learned on Duality. Please read this form.
+[00:31:26,280 --> 00:31:33,706] So to formulate the Dual LP problem, actually we may start with Lagrangian.
+[00:31:33,870 --> 00:31:40,010] I define the Lagrangian. I introduce the Lagrange multiplier y.
+[00:31:40,290 --> 00:31:48,280] Here we use a symbol y represent the multiplier. With the constant, we write this equation.
+[00:31:49,980 --> 00:31:54,595] And remember, in the standard form, we require x to be positive.
+[00:31:54,810 --> 00:32:04,280] And then I can define a function g(y) in this way.
+[00:32:06,910 --> 00:32:15,490] We need... if the optimization problem is solvable, the coefficient should be positive.
+[00:32:19,810 --> 00:32:31,540] We require this term to be positive. Otherwise, if any entry of this vector is negative, the min will be negative infinity.
+[00:32:39,070 --> 00:32:46,220] Another restriction relates to the new variable y. So this is the new constraint.
+[00:33:09,100 --> 00:33:14,045] Okay now let's see the dual. In the last time I made a mistake again.
+[00:33:15,340 --> 00:33:24,220] It should be less than. Because for any feasible x, we have b equals AX.
+[00:33:38,510 --> 00:33:42,080] We have this requirement. A transpose Y must less than c.
+[00:34:24,370 --> 00:34:29,540] This means the original primal problem cost has a lower bound.
+[00:34:49,090 --> 00:34:54,560] What we are interested in is the greatest lower bound. So the greatest lower bound is the max of b transpose y.
+[00:35:41,110 --> 00:35:52,000] Actually we can further show under some conditions that this equals. This is the min.
+[00:36:12,696 --> 00:36:27,507] So the greatest lower bound equals to the minimal of the primal optimization problem.
+[00:36:27,780 --> 00:36:33,320] This is called the Dual problem. But actually the key is this inequality.
+[00:36:33,530 --> 00:36:41,866] This should hold on the feasible set.
+[00:36:46,920 --> 00:36:56,330] But in general, for nonlinear programming or semi-definite programming, this maybe not true.
+[00:36:56,442 --> 00:37:04,864] We need to study them case by case. 对其余的类型的话，我们需要很小心的去验证.
+[00:37:05,630 --> 00:37:14,810] But for LP it holds.
+[00:37:51,310 --> 00:38:01,399] In the next year you will learn the course on Control Engineering. So there is also a duality theorem between controllability and observability.
+[00:38:04,170 --> 00:38:13,270] Probably we will study together again in the next year. You may remember this dual... 对偶性.
+[00:38:21,090 --> 00:38:39,830] Actually I'm teaching the other class for Europe in Control... very similar but for feedback control design.
+[00:38:59,350 --> 00:39:13,697] I know there are some extended problems in our problem set. I will give you enough background knowledge to learn and then do.
+[00:39:34,290 --> 00:39:39,530] Let's turn to another topic. On the Game Theory. Anybody know Nash?
+[00:39:52,235 --> 00:40:03,728] 这不是NBA? Do you know NBA? 以前太阳队的空位是吧, 很厉害的一个.
+[00:40:06,270 --> 00:40:09,934] This Nash is John Nash.
+[00:40:17,720 --> 00:40:24,117] 原型就是它. What we will discuss is Game Theory.
+[00:40:40,678 --> 00:40:48,520] Let's suppose you are now in the same position with Nash at that time. Can you think out the solution for the following problem?
+[00:41:51,900 --> 00:41:58,150] So this example is adopted from the textbook.
+[00:41:58,150 --> 00:42:09,832] I want to show you a problem of game.
+[00:42:18,720 --> 00:42:27,410] 如果你未来想成为银行家或者是之类的, or master, you need to know this.
+[00:42:29,820 --> 00:42:38,740] We have two persons, Person X and Person Y. Person X should do the payment to Person Y.
+[00:42:42,740 --> 00:42:50,416] So Person Y is to receive the pay.
+[00:42:53,920 --> 00:43:00,798] You can imagine Person X, you are Person Y. I will pay for you.
+[00:43:09,430 --> 00:43:22,115] There is a matrix here. Two rows and three columns.
+[00:43:27,940 --> 00:43:38,264] So each number in the matrix is a value for x. The payment for Y is a payoff.
+[00:43:38,820 --> 00:43:49,010] Now the game rule is that for Person X, it can choose the first row or the second row.
+[00:43:57,930 --> 00:44:06,263] x1, x2, we can understand to be the probability.
+[00:44:21,610 --> 00:44:27,990] x1, x2, is population/probability.
+[00:44:46,540 --> 00:44:53,938] Similarly for Person Y, has three choices.
+[00:45:05,800 --> 00:45:13,662] X wants the smallest number. Person Y wants the largest number.
+[00:45:13,920 --> 00:45:17,700] How to choose? How to make your selection from this column?
+[00:45:21,280 --> 00:45:31,780] For example, if Person Y chooses the first column, he has two possibilities to have the payoff of one or three.
+[00:45:40,860 --> 00:45:53,814] Our objective is to calculate the best decision or strategy for both persons.
+[00:45:53,820 --> 00:46:18,202] To make the game fair for both X and Y.
+[00:52:42,740 --> 00:52:48,460] Let's continue discussing the two-person game.
+[00:53:02,170 --> 00:53:14,212] First, x and the probabilities here clearly do not fit the definition of decision.
+[00:53:14,580 --> 00:53:23,142] This exists to hold a payoff pair. We want to see what they do.
+[00:53:23,450 --> 00:53:34,300] You would make a decision, maybe not a deterministic decision, or a single column or single row.
+[00:53:34,890 --> 00:53:40,090] Now suppose you are Person Y. What do you think to maximize your payoff?
+[00:53:52,870 --> 00:53:59,518] What do you think you should foresee? "I'm clever enough, I will also make the right decision."
+[00:53:59,550 --> 00:54:12,110] Then you consider yourself. Clearly, you will never choose the second, so definitely this one.
+[00:54:12,130 --> 00:54:18,260] Is that strategy variable C? You can get the final solution should be -2.
+[00:54:24,050 --> 00:54:30,130] 是吧？有没有？Now do you choose the first or the third?
+[00:54:33,220 --> 00:54:42,310] But if you choose the other, definitely choose the second. So we will lose the opportunity cost.
+[00:54:45,450 --> 00:54:54,920] 他其实就是一个 opportunity cost. 是。
+[00:55:03,070 --> 00:55:10,726] So for personal profit, I want to make a good choice. Maybe you choose 0.5.
+[00:55:28,400 --> 00:55:35,496] So this should be a probability. We want to find the probabilities.
+[00:55:36,870 --> 00:55:46,990] We want to find the value. Except hopefully, this solution we do in this.
+[00:56:04,680 --> 00:56:19,821] We know we want to predict for Person Y why they will do this.
+[00:56:20,090 --> 01:00:30,000] (Optimization problem setup and analysis)
+[00:56:35,950 --> 00:56:39,100] How to formulate this optimization problem?
+[00:56:42,090 --> 00:56:54,586] Clearly assuming Person Y is clever enough to do the right thing to maximize.
+[00:56:55,430 --> 00:57:11,590] Then Person X will do the decision or make the payment based on Y's wise choice.
+[00:57:17,840 --> 00:57:33,833] If Person X calculates Person Y's value, I will formulate the problem as the choice or evaluation.
+[00:57:37,770 --> 00:57:44,406] The different choices are from Person X's strategy.
+[00:57:45,440 --> 00:57:54,810] Now you can get this is actually related to the future facts. Why the algorithm is to minimize.
+[00:57:58,440 --> 00:58:02,924] 到这里其实大家可以猜到，他就是一个博弈的问题。
+[00:58:02,930 --> 00:58:06,256] 推像你到银行的存款，你希望怎么样？
+[00:58:06,590 --> 00:58:11,250] 我希望利息要高一点。公司给的人来寻访的是报的方向，对不对？
+[00:58:12,490 --> 00:58:19,868] 如果你是盖房子，OK，你希望一定要少拿一些，不要控制这些费用。
+[00:58:20,660 --> 00:58:32,087] 那么作为银行他要干嘛呢？他要去算，既让存款的人也有意义，贷款也有意义，各种投资都有意义。
+[00:58:40,340 --> 00:58:49,400] 我要去做一些 attack，同时我要做一些 defense. So what payoffs to be?
+[00:58:55,918 --> 00:59:17,545] So how to formulate the optimization? Can we formulate this? That's the reason for the Nobel Prize.
+[00:59:21,240 --> 00:59:32,140] Now you have an opportunity. Actually I am not an expert in this field.
+[00:59:33,880 --> 00:59:38,480] We only know this can be given by standard LP (Linear Programming).
+[01:00:05,490 --> 01:00:11,060] What's your solution? You need to try it for the person.
+[01:00:22,217 --> 01:00:33,220] I would like to state the following solutions are merely suggested solutions.
+[01:01:27,240 --> 01:01:30,720] So this is Person X's optimization problem.
+[01:01:34,330 --> 01:01:42,148] Person X needs the minimization of a choice from Person Y.
+[01:01:42,680 --> 01:01:50,560] We should suppose Person Y is clever enough.
+[01:01:55,370 --> 01:02:10,330] So actually the minimization from Person X is actually this: payment from Person X if Person Y selects the first column is the sum.
+[01:02:26,150 --> 01:02:38,610] Solve for Person Y. It's actually this signal.
+[01:03:38,700 --> 01:03:47,260] Person X wants to do the minimization of this sum.
+[01:04:13,670 --> 01:04:24,100] This represents Person X's payments, and these are the payoffs for Person Y.
+[01:04:31,770 --> 01:04:39,240] So what is the meaning of this number? This means if Person X selects the first row...
+[01:04:46,720 --> 01:04:55,964] Y one to be zero, definitely select the third column. This is found right.
+[01:05:03,310 --> 01:05:13,612] So for Person Y is to maximize, and for Person X is to minimize this sum.
+[01:05:15,160 --> 01:05:24,970] This helps to analyze it. It is a little bit like a game.
+[01:05:31,440 --> 01:05:39,750] This is the optimization problem anyway. How to represent or formulate this optimization?
+[01:05:50,410 --> 01:05:56,630] How to do this? Actually, I have no solution.
+[01:05:59,810 --> 01:06:09,984] But I can guess a solution for you. So I have a high probability to make another mistake.
+[01:06:14,330 --> 01:06:20,310] Let's move on. So what Person...
+[01:07:26,170 --> 01:07:26,970] Not optimal.
+[01:07:54,280 --> 01:07:59,240] So please check whether this is correct or not.
+[01:08:10,120 --> 01:08:19,150] I introduce another variable w to represent the payment for Person X.
+[01:08:19,800 --> 01:08:33,050] So we set this constraint. Now the question is whether the solution represents the solution.
+[01:08:33,710 --> 01:08:43,694] This is from Person X and Person Y. We can also perform another LP with respect to Y.
+[01:08:44,940 --> 01:08:53,495] The final conclusion is expected to be the dual program.
+[01:08:53,850 --> 01:09:01,920] You know, the optimal strategy for Person X is also best for Person Y.
+[01:09:06,120 --> 01:09:13,570] So this is introduced for Game Theory. Here it is introduced only to show the usefulness of Dual Programs.
+[01:09:29,640 --> 01:09:35,586] 所以大家知道，像这些商家就是这样做，咱们直接就算了。
+[01:09:36,840 --> 01:09:54,960] 你的商业也是这样的，在销售时，那客户都是这样的。我希望高价卖出，但客户希望低价买入。
+[01:10:03,990 --> 01:10:13,834] So I will give you the correct answer or discussions next time, possibly in the tutorial.
+[01:10:13,940 --> 01:10:21,553] For more explanations about the formulation of this two-person game into a standard LP problem.
+[01:10:22,990 --> 01:10:31,810] The basic idea we want to realize is to achieve an LP formulation for the game.
+[01:10:54,140 --> 01:11:02,240] 我们的作业当中也有提到的这个意见，到时候你可以听一下关于这几个问题的话。
+[01:11:28,840 --> 01:11:34,380] So this is a simple case for the Zero-Sum Game.
+[01:12:01,420 --> 01:12:05,913] In general, for more persons, it's harder.
+[01:12:07,290 --> 01:12:13,590] We can do the same thing. Three teams, a general performance arrived foundation.
+[01:12:22,925 --> 01:12:32,009] Very simple, very successful. But it can solve the application view of problems.
+[01:12:32,830 --> 01:12:41,900] Now you may be thinking about an important question when you do application.
+[01:13:05,450 --> 01:13:08,935] As long as the payoff is well accommodated.
+[01:13:11,060 --> 01:13:24,590] 科研当中很多应用，只要你明确你的问题，好多时候并不是因为没有手段解决问题，而是一种问题。
+[01:13:33,500 --> 01:13:41,484] So now let's do the Gradient Descent start.
+[01:13:42,733 --> 01:13:49,701] Actually, this is a short review product with a focus on convergence analysis.
+[01:13:49,760 --> 01:13:59,901] Everything here will be repeated when we start learning Neural Networks.
+[01:14:00,000 --> 01:14:08,348] Neural network essentially is a realization.
+[01:14:11,480 --> 01:14:20,210] So let's have a review of what the Gradient Descent can be used for, basically convex minimization.
+[01:14:24,500 --> 01:14:31,350] Remember what we found: if it is a nice convex function and differentiable.
+[01:14:32,312 --> 01:14:39,200] We find the gradient. Why is this method called Gradient Descent?
+[01:14:44,570 --> 01:14:49,344] Every time you consider the heat.
+[01:14:58,380 --> 01:15:04,410] The central question actually is to design a new update of that class.
+[01:15:05,529 --> 01:15:13,841] We can set in some time, in some cases for some parameters, I have to wish my heart okay.
+[01:15:13,930 --> 01:15:19,478] You can also set up to be some other vector to do the update of the memory.
+[01:15:26,930 --> 01:15:38,196] This entire conflict, everybody can do it.
+[01:15:38,210 --> 01:15:45,988] Every time you run the algorithm, you can set the stop rule.
+[01:15:45,990 --> 01:15:53,780] Leading to criticism you assess to. But firstly, as the Gradient is small enough, I can stop the library.
+[01:16:03,570 --> 01:16:09,994] Actually my suggestion for you to write the code is not to use this rule.
+[01:16:10,340 --> 01:16:20,739] Using the fixed rule is not best. You are done with recent steps before maybe everyone diverges.
+[01:16:25,420 --> 01:16:33,050] 其实比较保险的办法是你就无法保护你，如果你的算法不稳定。
+[01:16:39,810 --> 01:16:45,858] Because convergence analysis or sensitivity analysis for everyone.
+[01:16:46,390 --> 01:16:57,271] It's a difficult topic. That's what we will discuss in this time.
+[01:17:08,770 --> 01:17:15,974] However, in our textbook, we can actually use many different learning rates.
+[01:17:16,230 --> 01:17:23,530] Just follow the rules to design your algorithm.
+[01:17:23,980 --> 01:17:29,530] Now let's focus on the key issue about the convergence.
+[01:17:34,120 --> 01:17:40,460] I would like to show you the power of Gradient Descent.
+[01:17:42,930 --> 01:17:49,035] Companies was part of the Regression.
+[01:17:54,770 --> 01:17:56,940] You learned the classes we just released.
+[01:18:18,169 --> 01:18:25,501] So we may use the example of a neural network.
+[01:18:25,506 --> 01:18:28,984] Basically the idea may be similar.
+[01:18:33,940 --> 01:18:40,050] Maybe I'm not sure how we can use basis functions actually.
+[01:18:40,360 --> 01:18:45,690] Although it's actually originally designed by a set of basis functions.
+[01:18:50,420 --> 01:18:57,102] To hold the inputs can be anything, in the picture. Maybe videos, give me language.
+[01:19:01,810 --> 01:19:11,335] In this case, the key task of key effort on the company is how to meet the important parameters.
+[01:19:11,900 --> 01:19:18,188] They are all due to sigma or parameters, which imply the weights.
+[01:19:18,390 --> 01:19:24,368] For different functions, we have different weights.
+[01:19:43,280 --> 01:19:53,650] I have the slides to show you data for a discussion about this.
+[01:19:54,390 --> 01:20:03,406] 因为你应该是超过10亿了，像今天已经远远的超过给你预定版本。
+[01:20:06,540 --> 01:20:14,976] So how to set up suitable infrastructure? We need training.
+[01:20:16,863 --> 01:20:25,632] We need to push many tasks to the model and the computer to host the training based on it.
+[01:20:34,170 --> 01:20:43,258] I want this all output data just as a video writing.
+[01:20:47,240 --> 01:20:53,344] You need one OA video file by tear expression, constant horsepower.
+[01:20:54,300 --> 01:20:59,915] This video in it. Okay, in this case, we need to train our ears.
+[01:21:07,090 --> 01:21:20,608] We know a problem is this is very easy to do that message by parameters. So this parameter is uncertain.
+[01:21:20,760 --> 01:21:27,158] We want to estimate all what we need to do. So I want to update with many training.
+[01:21:28,550 --> 01:21:36,080] It is called the Gradient, keeping activities or function like this.
+[01:21:42,340 --> 01:21:45,652] With the convex function equals... is that we bless.
+[01:21:47,060 --> 01:21:57,660] So by all regression models, actually we can use Gradient Descent to go to the street.
+[01:21:59,870 --> 01:22:07,322] So we need to reduce the bound by this. She represents the error usually.
+[01:22:10,870 --> 01:22:16,034] Far away from the theoretical or the weight parameters.
+[01:22:24,950 --> 01:22:36,244] So this is the power. So what makes GD expensive is the estimation of this article.
+[01:22:37,360 --> 01:22:42,390] 这个就是放的歌声。你告诉他个人比较少的话。
+[01:22:59,720 --> 01:23:05,700] We can deal with a non-convex case to do this.
+[01:23:06,700 --> 01:23:15,692] Error is meant to be a list. Regardless of initialization.
+[01:23:15,716 --> 01:23:27,084] And through Gradient Descent, we can build up the updates of the many different ways.
+[01:23:29,980 --> 01:23:38,626] So you send the right to be x_k, the left to be x_k+1.
+[01:23:41,230 --> 01:23:47,578] In computer science, usually read this last to default.
+[01:23:51,130 --> 01:23:59,494] It's convenient for us to put the next conversation on the computer that addresses the algorithm logic.
+[01:23:59,890 --> 01:24:10,600] For investment, we mainly interested in the property to evaluate the program itself.
+[01:24:10,870 --> 01:24:20,250] Whether it is convergent or not. The robustness, sensitivity property. We want to know the behavior of the algorithm.
+[01:24:24,520 --> 01:24:33,263] How do you do the convergence of matrices? Can you use this?
+[01:24:39,540 --> 01:24:47,848] Even simpler. Because we don't know whether our algorithm is not gonna stop.
+[01:24:48,330 --> 01:24:53,460] This method implies surely convert to solution.
+[01:24:55,070 --> 01:25:04,820] 这个工业当中，比如说自动驾驶，你敢用吗？对我让你承担责任。
+[01:25:13,900 --> 01:25:22,276] We need to have a rigorous analysis of convergence. It won't be so easy to calculate convergence analysis.
+[01:25:26,820 --> 01:25:35,078] So maybe we will expand further next time. But at this moment, I would like to show you the key idea.
+[01:25:35,560 --> 01:25:42,504] The key idea is actually if it converges, the property for me would be less than one.
+[01:25:45,300 --> 01:25:51,760] This is the key we always keep to the house. Solution tends to the opportunity of x_k+1.
+[01:25:57,250 --> 01:26:01,450] I do error. We find the error.
+[01:26:02,260 --> 01:26:10,355] And then it's a little bit like Least Squares. We can introduce a function of this.
+[01:26:11,220 --> 01:26:19,774] This is a famous Lyapunov function.
+[01:26:20,000 --> 01:26:28,947] Now we can check the difference of this function as k goes to infinity.
+[01:26:29,230 --> 01:26:38,800] So basically the idea is that the difference...
+[01:26:42,410 --> 01:26:52,560] Do you need x_k+1 minus x_k? This latter is negative and is decreasing.
+[01:26:59,952 --> 01:27:12,570] The error volume is together. It must be decaying.
+[01:27:16,410 --> 01:27:21,710] If the value decays, we imply that sequence converges.
+[01:27:30,430 --> 01:27:36,949] The stop is a convergent point. It converges.
+[01:27:39,280 --> 01:27:44,060] This one should be more robust than people sleep.
+[01:27:52,950 --> 01:27:57,220] A convergence will convert to you.
+[01:28:15,904 --> 01:28:20,095] Sir, to cooperate. That's not happening.
+[01:28:22,050 --> 01:28:27,988] 你可以看一下，还是挺棒的。No right. The decay.
+[01:28:31,840 --> 01:28:46,866] Then observe the bound based on the evolution of the term.
+[01:28:48,080 --> 01:28:54,540] That means we have x_k+1 which may be a function of x_k.
+[01:29:14,830 --> 01:29:21,340] In this one, the norm of the network weights implies the change of the key.
+[01:29:48,730 --> 01:29:54,389] Okay, now let's look at the term from zero to one.
+[01:29:57,830 --> 01:30:02,560] In this case, the corresponding V.
+[01:30:05,080 --> 01:30:19,360] V(x0) is positive, and we also have the middle of algorithm.
+[01:30:37,990 --> 01:30:46,738] x0 is actually a guess. Remember, it's a guess because our algorithm is done with any guess.
+[01:30:53,260 --> 01:31:09,700] So I want to know whether it is the desire. This function corresponds to fix this.
+[01:31:16,685 --> 01:31:22,079] An important concept to capture and watch the value go up.
+[01:31:22,890 --> 01:31:31,440] So I want to do a map between data. They want to have the gap to be zero.
+[01:31:33,940 --> 01:31:40,780] So it's not even able to find the area implies tends to see it.
+[01:31:41,770 --> 01:31:46,680] If every time the energy reduces, into the future.
+[01:31:46,650 --> 01:31:54,710] This implies it and these two zero implies seem to sit down.
+[01:32:05,280 --> 01:32:11,519] Actually similarly we can also do sensitivity analysis. Noise sensitivity.
+[01:32:11,520 --> 01:32:16,123] Please, if error evolution has some discussion.
+[01:32:16,570 --> 01:32:21,350] We can do analysis for error. Okay, we now also check the energy function.
+[01:32:26,450 --> 01:32:34,964] Where to go is converge or keep bounding. It can keep low.
+[01:32:34,970 --> 01:32:40,430] However, this one is nonsense. It works more error.
+[01:32:41,200 --> 01:32:48,498] And if the energy goes to infinity, the system is so sensitive.
+[01:32:48,610 --> 01:32:51,077] This is unacceptable.
+[01:33:00,040 --> 01:33:05,128] 事实上现在其实很多的算法，其实大家都已经在把注意力往里面输入。
+[01:33:05,810 --> 01:33:14,244] 就是进一步的要去check算法的 stability. 我们必须等待他的 sensitivity analysis.
+[01:33:17,330 --> 01:33:24,310] 这样分析论证下来之后，你所创造的一个新算法，你就可以说 this algorithm has stability.
+[01:33:26,420 --> 01:33:30,890] 在计算机领域好像叫类似的讲法。Ok其实这里就是slogan.
+[01:33:38,850 --> 01:33:43,024] 实际上这个数据还是测试。测试是什么意思？
+[01:34:40,230 --> 01:34:46,220] How to identify where to converge? This is the right answer.
+[01:35:00,180 --> 01:35:06,382] Now, basically, we need to handle this topic to remember.
+[01:35:10,033 --> 01:35:15,158] We only consider the case in convergence from x_k to some vector x*.
+[01:35:15,240 --> 01:35:22,830] What happens when we do this? Do you know this rule stops you?
+[01:35:42,920 --> 01:35:46,110] Small step size implies converting.
+[01:35:48,770 --> 01:36:00,960] Are you more powerful and convert? Finally, this one actually converges.
+[01:36:05,560 --> 01:36:09,470] So I can solve this efficiently. Why?
+[01:36:27,990 --> 01:36:32,250] 我们都在一起分享。This is not a magic model.
+[01:36:56,840 --> 01:37:08,030] So there is also a value. 其实我要回答案子，这个我们现在是不会。
+[01:37:25,340 --> 01:37:36,810] 我需要听到一些数据信息，然后把这个东西拉出来，我们下一次可以去讨论。
+[01:37:37,860 --> 01:37:43,160] Convergence analysis will be continued from the next time.
+
+---
+

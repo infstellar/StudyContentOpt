@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "study-content-opt"
+version = "0.1.0"
+description = "System A V1 skeleton for transcript-first structured lecture generation."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "langgraph>=0.6.0",
+  "langchain-openai>=0.3.0",
+  "pydantic>=2.10.0",
+  "pydantic-settings>=2.7.0",
+  "pypdf>=5.1.0",
+  "pymupdf>=1.25.0",
+  "python-dotenv>=1.0.1",
+  "rich>=13.9.0",
+  "typer>=0.15.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0",
+  "ruff>=0.9.0",
+]
+
+[project.scripts]
+study-content-opt = "study_content_opt.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/study_content_opt"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
