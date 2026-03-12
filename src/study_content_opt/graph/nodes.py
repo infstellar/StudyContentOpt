@@ -4,6 +4,8 @@ import json
 import re
 from pathlib import Path
 
+from loguru import logger
+
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import (
     Alignment,
@@ -25,6 +27,7 @@ BOUNDARY_HINT_RE = re.compile(
 
 def load_transcript(state: GraphState, _: AppSettings) -> GraphState:
     transcript_path = Path(state["transcript_path"])
+    logger.info("Loading transcript", transcript_path=str(transcript_path))
     return {
         "raw_transcript_text": transcript_path.read_text(encoding="utf-8"),
         "validation_issues": [],
@@ -34,6 +37,7 @@ def load_transcript(state: GraphState, _: AppSettings) -> GraphState:
 def normalize_subtitles(state: GraphState, _: AppSettings) -> GraphState:
     transcript_path = Path(state["transcript_path"])
     subtitle_units = parse_subtitles(transcript_path)
+    logger.info("Parsed subtitle units", subtitle_count=len(subtitle_units))
     issues = list(state.get("validation_issues", []))
     if not subtitle_units:
         issues.append("No subtitle units were parsed from the transcript file.")
@@ -66,6 +70,7 @@ def propose_boundary_candidates(state: GraphState, _: AppSettings) -> GraphState
                     score=0.6,
                 )
             )
+    logger.info("Proposed boundary candidates", candidate_count=len(candidates))
     return {"boundary_candidates": candidates}
 
 
@@ -127,6 +132,7 @@ def segment_periods(state: GraphState, settings: AppSettings) -> GraphState:
                 boundary_reason="final_span",
             )
         )
+    logger.info("Segmented periods", period_count=len(periods))
     return {"periods": periods}
 
 
@@ -138,6 +144,7 @@ def validate_periods(state: GraphState, settings: AppSettings) -> GraphState:
             issues.append(f"{period.period_id} is shorter than 120 seconds.")
         if duration > settings.default_period_max_seconds + 120:
             issues.append(f"{period.period_id} exceeds the maximum period budget.")
+    logger.info("Validated periods", issue_count=len(issues))
     return {"validation_issues": issues}
 
 
@@ -209,8 +216,9 @@ def segment_chunks_for_period(state: GraphState, settings: AppSettings) -> Graph
                     speaker_intent="heuristic_placeholder",
                     summary=seed_text[:160],
                     subtitle_ids=[item.subtitle_id for item in tail_slice],
-                )
+                    )
             )
+    logger.info("Segmented chunks", chunk_count=len(chunks))
     return {"chunks": chunks}
 
 
@@ -220,14 +228,18 @@ def validate_chunks(state: GraphState, settings: AppSettings) -> GraphState:
         duration = chunk.end_ts - chunk.start_ts
         if duration > settings.default_chunk_max_seconds + 60:
             issues.append(f"{chunk.chunk_id} exceeds the chunk duration budget.")
+    logger.info("Validated chunks", issue_count=len(issues))
     return {"validation_issues": issues}
 
 
 def extract_slide_assets(state: GraphState, _: AppSettings) -> GraphState:
     slide_path = state.get("slide_path")
     if not slide_path:
+        logger.info("No slide file provided, skipping slide extraction")
         return {"slide_units": []}
-    return {"slide_units": extract_slides(Path(slide_path))}
+    slide_units = extract_slides(Path(slide_path))
+    logger.info("Extracted slide assets", slide_count=len(slide_units), slide_path=slide_path)
+    return {"slide_units": slide_units}
 
 
 def understand_slides(state: GraphState, _: AppSettings) -> GraphState:
@@ -243,6 +255,7 @@ def understand_slides(state: GraphState, _: AppSettings) -> GraphState:
             slide.vlm_summary = "Vision placeholder required for image-heavy slide."
             slide.confidence = 0.1
         updated_slides.append(slide)
+    logger.info("Understood slides", slide_count=len(updated_slides))
     return {"slide_units": updated_slides}
 
 
@@ -276,6 +289,7 @@ def align_slides_to_periods_or_chunks(state: GraphState, _: AppSettings) -> Grap
                 ),
             )
         )
+    logger.info("Aligned slides", alignment_count=len(alignments))
     return {"alignments": alignments}
 
 
@@ -310,6 +324,11 @@ def draft_structured_lecture(state: GraphState, _: AppSettings) -> GraphState:
         },
         generation_metadata={"mode": "skeleton_heuristic"},
     )
+    logger.info(
+        "Drafted structured lecture",
+        section_count=len(sections),
+        chunk_count=len(chunks),
+    )
     return {"structured_lecture": lecture}
 
 
@@ -318,6 +337,7 @@ def validate_lecture(state: GraphState, _: AppSettings) -> GraphState:
     lecture = state.get("structured_lecture")
     if lecture and not lecture.sections:
         issues.append("Structured lecture contains no sections.")
+    logger.info("Validated lecture", issue_count=len(issues))
     return {"validation_issues": issues}
 
 
@@ -357,4 +377,9 @@ def persist_artifacts(state: GraphState, _: AppSettings) -> GraphState:
         issues_path.write_text(json.dumps(issues, ensure_ascii=False, indent=2), encoding="utf-8")
         artifact_paths.append(str(issues_path))
 
+    logger.info(
+        "Persisted artifacts",
+        artifact_count=len(artifact_paths),
+        output_dir=str(output_dir),
+    )
     return {"artifact_paths": artifact_paths}

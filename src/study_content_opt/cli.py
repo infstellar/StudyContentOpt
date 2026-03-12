@@ -8,6 +8,7 @@ from rich.console import Console
 
 from study_content_opt.config import AppSettings
 from study_content_opt.graph.builder import build_graph
+from study_content_opt.logging import setup_logging
 
 app = typer.Typer(add_completion=False)
 console = Console()
@@ -25,14 +26,26 @@ def run(
     output_dir: Annotated[Path | None, typer.Option(file_okay=False)] = None,
 ) -> None:
     settings = AppSettings()
-    graph = build_graph(settings)
     chosen_output_dir = output_dir or settings.output_dir
+    logger = setup_logging(settings, chosen_output_dir)
+    logger.info(
+        "Starting pipeline",
+        transcript=str(transcript),
+        slides=str(slides) if slides else None,
+        output_dir=str(chosen_output_dir),
+    )
+    graph = build_graph(settings)
     state = graph.invoke(
         {
             "transcript_path": str(transcript),
             "slide_path": str(slides) if slides else None,
             "output_dir": str(chosen_output_dir),
         }
+    )
+    logger.info(
+        "Pipeline completed",
+        artifacts=len(state.get("artifact_paths", [])),
+        validation_issues=len(state.get("validation_issues", [])),
     )
     console.print(f"Artifacts written to: {chosen_output_dir}")
     for artifact_path in state.get("artifact_paths", []):

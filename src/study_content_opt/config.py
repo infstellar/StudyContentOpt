@@ -8,6 +8,8 @@ class AppSettings(BaseSettings):
     app_env: str = "dev"
     log_level: str = "INFO"
     output_dir: Path = Path("artifacts")
+    log_json: bool = False
+    log_to_file: bool = True
 
     llm_provider: str = "openai"
     llm_model: str | None = None
@@ -28,4 +30,3 @@ class AppSettings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
-
