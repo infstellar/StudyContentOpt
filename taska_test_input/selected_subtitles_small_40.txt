@@ -1,0 +1,51 @@
+# 2025-11-05第7-8节
+
+**视频信息:**
+- URL: https://video.jw.scut.edu.cn/play/default/2025/11/05/152e2dfff7f11df7cc2faf55ff173acb_1920_1080.mp4
+- 视频ID: 267750
+- 字幕来源: baibuti_info
+
+**字幕内容:**
+
+[00:03:15,490 --> 00:03:19,481] Okay, let's continue to study about Linear Programming.
+[00:03:19,590 --> 00:03:28,439] A short revisit for the gradient descent. Let's recall what the standard form for linear programming is.
+[00:03:33,990 --> 00:03:41,460] Okay, so several issues. (Adjusting lights) I will control the lights.
+[00:03:45,500 --> 00:03:52,414] 后边可能能看清楚吗？对PPT能看清也可以。
+[00:04:06,010 --> 00:04:13,285] So let's see the standard linear programming. In the standard form, we restrict the argument x to be positive.
+[00:04:13,310 --> 00:04:22,012] And also here choose Matrix A to be full row rank.
+[00:04:22,907 --> 00:04:33,724] Maybe we have discussed before details on how to do in several other cases. For example, if the original linear programming problem is not the equality but inequalities first.
+[00:04:33,740 --> 00:04:53,339] Second is that if the argument x is for all numbers. So how to do the translations from original linear programming to this standard form?
+[00:05:07,630 --> 00:05:16,922] I set the computer to control the light according to my voice. I think we can do this after the learning of the last part on neural network.
+[00:05:16,970 --> 00:05:25,430] We can ask GPT to help us to write the code to realize this. This maybe, I guess, is an easy work.
+[00:05:34,840 --> 00:05:45,240] So this is the first case, is less than. If the original problem here is AX less than b.
+[00:05:45,510 --> 00:05:51,926] Actually in this case we can introduce a slack variable S.
+[00:05:52,470 --> 00:06:06,330] Actually in this case I can define the new argument X, S. And similarly for the new C, I define it to be the original c and zero.
+[00:06:20,680 --> 00:06:31,896] I define the new matrix A to be this one, original A plus an Identity Matrix of appropriate dimension.
+[00:06:43,240 --> 00:06:52,916] And you can see the new cost equals to the original cost.
+[00:06:53,180 --> 00:07:13,646] And this actually is subject to Ax plus s equals b. And we also require the slack variable to be positive.
+[00:07:14,110 --> 00:07:27,800] So this is the standard translation. Original problem is less than, I can update new c and a new argument.
+[00:07:27,880 --> 00:07:35,648] With equality constraint and old argument is positive. So this is a reformation of the linear programming to the standard form.
+[00:07:54,170 --> 00:07:58,715] The second case, okay, larger than. In this case, I only need a change here.
+[00:08:14,340 --> 00:08:20,880] And in this case is a surplus variable.
+[00:08:38,230 --> 00:08:51,500] Be careful about this definition. This Identity Matrix.
+[00:09:20,350 --> 00:09:30,760] What is the meaning of such X? That is called the feasible argument.
+[00:09:33,930 --> 00:09:42,090] We choose the minimum one within this sphere, f(x) is minimized.
+[00:10:00,290 --> 00:10:09,970] This actually the solution should be larger than b. So because of this inequality, there should be a difference between these two values.
+[00:10:14,790 --> 00:10:28,817] There is a different vector between these two. So I suppose this to be minus s. So this s is like the Lagrange multiplier.
+[00:10:30,380 --> 00:10:36,698] Just to represent the difference between left and right.
+[00:10:37,960 --> 00:10:54,691] Because as long as the minimum cost is reached, it has nothing to do with the cost. It can be free, but also ensures this inequality.
+[00:11:02,380 --> 00:11:08,550] Okay, from inequality to equation.
+[00:11:30,140 --> 00:11:37,030] The third case is that x is for any argument. Maybe positive, negative, any.
+[00:11:38,000 --> 00:11:42,576] Actually I can write it in this manner.
+[00:13:03,050 --> 00:13:10,110] This is the new definitions for variables x plus and x minus.
+[00:13:15,040 --> 00:13:24,040] So if you can accept this definitions, I let z to be x plus, x minus.
+[00:13:28,940 --> 00:13:35,620] And you can see this means x equals to...
+[00:13:50,580 --> 00:14:05,510] So by this unity, 1 comes n, it means the vector to be one row with all unities.
+[00:14:10,950 --> 00:14:13,890] This is a Matlab function to generate this vector.
+[00:14:22,330 --> 00:14:45,400] Suppose we have an optimization problem here. In this case you can see if this is for all x.
+[00:15:12,045 --> 00:15:22,122] So I define this to be the new C.
+[00:15:26,970 --> 00:15:35,540] And the argument turns from x to x plus, x minus.
+[00:15:37,260 --> 00:15:43,434] So you can see this argument is positive.
+[00:15:46,390 --> 00:15:54,068] And for this one, we can also need a substitution. Because this A...
+
+---

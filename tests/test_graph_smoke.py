@@ -1,11 +1,11 @@
 from pathlib import Path
 
 from study_content_opt.config import AppSettings
-from study_content_opt.graph.builder import build_graph
+from study_content_opt.system_a.builder import build_graph
 
 
 def test_graph_smoke(tmp_path: Path) -> None:
-    graph = build_graph(AppSettings(output_dir=tmp_path))
+    graph = build_graph(AppSettings(output_dir=tmp_path, llm_model=None))
     result = graph.invoke(
         {
             "transcript_path": (

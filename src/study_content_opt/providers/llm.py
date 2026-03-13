@@ -31,6 +31,8 @@ def build_text_model(settings: AppSettings) -> ChatOpenAI:
         api_key=settings.openai_api_key,
         base_url=settings.openai_base_url,
         temperature=0,
+        request_timeout=settings.llm_request_timeout_seconds,
+        max_retries=settings.llm_max_retries,
     )
 
 
@@ -52,4 +54,6 @@ def build_vision_model(settings: AppSettings) -> ChatOpenAI:
         api_key=settings.openai_api_key,
         base_url=settings.openai_base_url,
         temperature=0,
+        request_timeout=settings.llm_request_timeout_seconds,
+        max_retries=settings.llm_max_retries,
     )

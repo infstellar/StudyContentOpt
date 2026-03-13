@@ -14,10 +14,11 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.panel import Panel
 
 from study_content_opt.config import AppSettings
-from study_content_opt.graph.builder import build_graph
 from study_content_opt.logging import setup_logging
+from study_content_opt.system_a.builder import build_graph
 
 app = typer.Typer(add_completion=False)
 console = Console()
@@ -72,6 +73,19 @@ def run(
         artifacts=len(state.get("artifact_paths", [])),
         validation_issues=len(state.get("validation_issues", [])),
     )
+    fallback_issues = [
+        issue
+        for issue in state.get("validation_issues", [])
+        if issue.startswith("CRITICAL FALLBACK USED")
+    ]
+    if fallback_issues:
+        console.print(
+            Panel.fit(
+                "\n".join(fallback_issues),
+                title="CRITICAL FALLBACK",
+                border_style="bold red",
+            )
+        )
     console.print(f"Artifacts written to: {chosen_output_dir}")
     for artifact_path in state.get("artifact_paths", []):
         console.print(f"- {artifact_path}")
