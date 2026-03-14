@@ -35,6 +35,27 @@ ALLOWED_CHUNK_TYPES = {
     "qa_or_clarification",
     "transition",
     "summary",
+    "classroom_chatter",
+    "administrative",
+}
+
+# chunk_type 在语义上分成两层：
+# 第一层是“核心教学内容”，默认会被后续讲义生成重点消费；
+# 第二层是“非核心课堂内容”，会在后续组装阶段被优先过滤或降权。
+CORE_TEACHING_CHUNK_TYPES = {
+    "overview",
+    "definition",
+    "derivation_step",
+    "example",
+    "correction",
+    "qa_or_clarification",
+    "summary",
+}
+
+NON_CORE_CLASSROOM_CHUNK_TYPES = {
+    "transition",
+    "classroom_chatter",
+    "administrative",
 }
 
 
@@ -306,7 +327,7 @@ def _segment_periods_with_llm(
 
 目标：
 1. 每个 period 表示一个相对完整的教学主题。
-2. 优先让 period 时长落在 5 到 20 分钟之间，理想是 8 到 15 分钟。
+2. 优先让 period 时长落在 5 到 20 分钟之间。你也可以自主决定。
 3. 必须按字幕原顺序完整覆盖全部字幕，不能重叠，不能跳过。
 4. 只能使用给定的 subtitle_id 作为边界。
 5. 候选切点只是提示，不是硬约束。
@@ -380,6 +401,41 @@ def _detect_chunk_type(text: str) -> str:
     """基于关键词推断 chunk 类型。"""
 
     lowered = text.lower()
+    if any(
+        keyword in lowered
+        for keyword in (
+            "homework",
+            "assignment",
+            "exam",
+            "midterm",
+            "final",
+            "quiz",
+            "deadline",
+            "due",
+            "office hour",
+            "attendance",
+            "grading",
+            "grade",
+            "submit",
+            "next class",
+            "announcement",
+        )
+    ):
+        return "administrative"
+    if any(
+        keyword in lowered
+        for keyword in (
+            "good morning",
+            "how are you",
+            "thank you",
+            "thanks",
+            "by the way",
+            "joke",
+            "laugh",
+            "funny",
+        )
+    ):
+        return "classroom_chatter"
     if "mistake" in lowered or "correct" in lowered or "sorry" in lowered:
         return "correction"
     if "example" in lowered:
@@ -524,6 +580,9 @@ def _segment_single_period_chunks_with_llm(
     """使用真实 LLM 完成单个 period 的 chunk 切分。"""
 
     model = build_text_model(settings).with_structured_output(LLMChunkResponse)
+    core_chunk_types = ", ".join(sorted(CORE_TEACHING_CHUNK_TYPES))
+    non_core_chunk_types = ", ".join(sorted(NON_CORE_CLASSROOM_CHUNK_TYPES))
+    allowed_chunk_types = ", ".join(sorted(ALLOWED_CHUNK_TYPES))
     prompt = f"""
 你是教学内容切块助手。你的任务是把一个 period 内的字幕继续切成多个 chunk。
 
@@ -533,14 +592,26 @@ def _segment_single_period_chunks_with_llm(
 3. 必须按字幕原顺序完整覆盖全部字幕，不能重叠，不能跳过。
 4. 只能使用给定的 subtitle_id 作为边界。
 
+chunk_type 的语义分两层：
+1. 核心教学内容：
+{core_chunk_types}
+2. 非核心课堂内容：
+{non_core_chunk_types}
+
+分类原则：
+1. 如果内容直接服务于知识讲解、推导、例子、纠错或概念澄清，优先标成核心教学内容。
+2. 如果内容主要是课堂闲话、寒暄、玩笑、与知识主线弱相关的互动，标成 classroom_chatter。
+3. 如果内容主要是作业、考试、出勤、DDL、下次上课安排等教学行政事务，标成 administrative。
+4. transition 只用于简短转场，不要把大量非教学内容都塞进 transition。
+
 可选 chunk_type：
-overview, definition, derivation_step, example, correction,
-qa_or_clarification, transition, summary
+{allowed_chunk_types}
 
 输出要求：
 1. 从当前 period 的第一条字幕开始，到最后一条字幕结束。
 2. 每个 chunk 都要给出 chunk_type、micro_topic、speaker_intent、summary。
 3. micro_topic 和 summary 用中文，尽量简洁。
+4. 如果一个片段明显不适合进入讲义正文，也要正常切块，但要用非核心课堂内容类型标出来。
 
 当前 period：
 - period_id: {period.period_id}
