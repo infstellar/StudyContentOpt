@@ -115,21 +115,57 @@ graphs/segmentation/
 ## 依赖关系（无环）
 
 ```
-constants  ←  schemas（无依赖）
-    ↑
-  prompts  ←  heuristics
-    ↑            ↑
- llm_segmentation
-        ↑
-      nodes  →  builder
+constants ──► prompts
+constants ──► heuristics
+schemas ────► llm_segmentation
+prompts ────► llm_segmentation
+heuristics ─► llm_segmentation
+heuristics ─► nodes
+llm_segmentation ─► nodes
+nodes ──────► builder
 ```
+
+说明：
+- 这里统一使用 `A ─► B` 表示“B 依赖 A / B import A”。
+- `schemas.py` 本身无项目内依赖，但会被 `llm_segmentation.py` 使用。
+- `prompts.py` 与 `heuristics.py` 都依赖 `constants.py`，两者彼此不依赖，避免形成不必要耦合。
 
 ## 修改影响范围
 
 - `segmentation/` 内部重构，对外暴露的节点函数签名不变
 - `builder.py` 只删一个节点注册
 - 项目其他模块（`state.py`、`domain/`、`cli.py`、`scripts/`）零改动
-- 测试文件如果直接 import 了 nodes.py 内部函数需要更新 import 路径
+- 现有 smoke test 理论上只需保持通过，但不足以覆盖拆分后的关键行为
+- 需要新增 segmentation 单测，覆盖启发式分类和 LLM 结果解析的关键约束
+
+## 测试补强
+
+建议新增 `tests/test_segmentation_nodes.py`，至少覆盖以下场景：
+
+1. `detect_chunk_type()` 的 #3 修复
+   - 输入包含 `also`、`some`、`person` 等带有 `so` 子串但不表示推导的文本
+   - 断言不会误判为 `derivation_step`
+   - 输入真正包含 `therefore`、`suppose` 等推导信号时仍能判为 `derivation_step`
+
+2. `normalize_chunk_type()` 的兜底逻辑
+   - LLM 返回非法 `chunk_type` 时，会回退到 `detect_chunk_type()`
+   - LLM 返回合法类型时，能原样保留
+
+3. `resolve_periods_from_llm()` 的连续覆盖校验
+   - 正常 contiguous case 能成功生成 `Period`
+   - 起始 subtitle 不连续、范围倒置、未覆盖到最后一条字幕时会抛 `ValueError`
+
+4. `resolve_chunks_from_llm()` 的连续覆盖校验
+   - 正常 contiguous case 能成功生成 `Chunk`
+   - start/end subtitle 非法、范围倒置、未覆盖完整 period 时会抛 `ValueError`
+
+5. segmentation 子图集成 smoke
+   - 继续复用现有 `tests/test_graph_smoke.py`
+   - 确认删除 `dispatch_periods` 后子图仍能从 `validate_periods` 顺利流向 `segment_chunks_for_period`
+
+说明：
+- 上述单测优先验证“拆分后行为不变”与“#3 bug 确认修复”，而不是追求高覆盖率。
+- 如果测试直接 import 细粒度函数，应从新模块路径导入，而不是继续从 `nodes.py` 导入内部实现。
 
 ## 执行顺序
 
@@ -139,5 +175,14 @@ constants  ←  schemas（无依赖）
 4. 创建 `llm_segmentation.py`（依赖 schemas + prompts + heuristics）
 5. 瘦身 `nodes.py`（改为从新模块导入）
 6. 微调 `builder.py`（删 dispatch_periods）
-7. 更新测试 import（如有）
-8. `ruff check` + `pytest` 验证
+7. 新增 segmentation 单测，并更新测试 import（如有）
+8. 运行 `ruff check`
+9. 运行 `pytest`
+
+## 验收标准
+
+- `segmentation/nodes.py` 只保留图节点薄层和少量状态辅助函数，不再承载 prompt / schema / 具体分段实现
+- `dispatch_periods` 已从代码与 builder 注册中删除
+- `detect_chunk_type()` 不再因为 `"so" in lowered` 误判大量文本
+- 现有 smoke test 通过，新增 segmentation 单测通过
+- `ruff check` 与 `pytest` 均通过
