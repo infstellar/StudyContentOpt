@@ -1,0 +1,231 @@
+"""字幕分段 LLM 实现模块。
+
+作用：
+    封装 period/chunk 的 LLM prompt 调用、结果解析和内部对象转换逻辑。
+
+调用场景：
+    `nodes.py` 在启用 LLM 的情况下会调用这里的函数执行真实分段。
+"""
+
+from __future__ import annotations
+
+from study_content_opt.config import AppSettings
+from study_content_opt.domain.models import BoundaryCandidate, Chunk, Period, SubtitleUnit
+from study_content_opt.providers.llm import build_text_model
+from study_content_opt.system_a.graphs.segmentation.heuristics import normalize_chunk_type
+from study_content_opt.system_a.graphs.segmentation.prompts import (
+    build_chunk_segmentation_prompt,
+    build_period_segmentation_prompt,
+)
+from study_content_opt.system_a.graphs.segmentation.schemas import (
+    LLMChunkItem,
+    LLMChunkResponse,
+    LLMPeriodItem,
+    LLMPeriodResponse,
+)
+
+
+def resolve_periods_from_llm(
+    period_items: list[LLMPeriodItem],
+    subtitle_units: list[SubtitleUnit],
+) -> list[Period]:
+    """把 LLM 返回的 period 规划项转成内部 `Period` 对象。
+
+    作用：
+        校验模型返回的字幕范围是否连续完整，并转换为标准 `Period` 列表。
+
+    关键输入输出：
+        输入为 `LLMPeriodItem` 列表和全量字幕，输出为按顺序排列的 `Period` 列表。
+
+    调用场景：
+        `segment_periods_with_llm()` 在拿到结构化输出后调用。
+    """
+
+    if not period_items:
+        raise ValueError("LLM period response is empty.")
+
+    subtitle_index = {item.subtitle_id: index for index, item in enumerate(subtitle_units)}
+    periods: list[Period] = []
+    expected_start_index = 0
+
+    for period_index, item in enumerate(period_items, start=1):
+        if (
+            item.start_subtitle_id not in subtitle_index
+            or item.end_subtitle_id not in subtitle_index
+        ):
+            raise ValueError("LLM returned unknown subtitle ids for period segmentation.")
+        start_index = subtitle_index[item.start_subtitle_id]
+        end_index = subtitle_index[item.end_subtitle_id]
+        if end_index < start_index:
+            raise ValueError("LLM period segmentation produced an invalid range.")
+        if start_index != expected_start_index:
+            raise ValueError("LLM period segmentation is not contiguous from the expected start.")
+        subtitle_slice = subtitle_units[start_index : end_index + 1]
+        periods.append(
+            Period(
+                period_id=f"period_{period_index:03d}",
+                start_ts=subtitle_slice[0].start_ts,
+                end_ts=subtitle_slice[-1].end_ts,
+                title=item.title.strip() or f"Period {period_index}",
+                teaching_goal=item.teaching_goal.strip() or "LLM generated teaching goal.",
+                topic_tags=item.topic_tags,
+                boundary_reason=item.boundary_reason.strip() or "llm_segmentation",
+                confidence=max(0.0, min(1.0, item.confidence)),
+                subtitle_ids=[subtitle.subtitle_id for subtitle in subtitle_slice],
+            )
+        )
+        expected_start_index = end_index + 1
+
+    if expected_start_index != len(subtitle_units):
+        raise ValueError("LLM period segmentation did not cover all subtitles.")
+
+    return periods
+
+
+def segment_periods_with_llm(
+    subtitle_units: list[SubtitleUnit],
+    candidates: list[BoundaryCandidate],
+    settings: AppSettings,
+) -> list[Period]:
+    """使用真实 LLM 完成全局 period 切分。
+
+    作用：
+        调用文本模型完成整段字幕的教学主题切分。
+
+    关键输入输出：
+        输入为全量字幕、边界候选和配置，输出为 `Period` 列表。
+
+    调用场景：
+        `segment_periods()` 在启用 LLM 时调用。
+    """
+
+    model = build_text_model(settings).with_structured_output(LLMPeriodResponse)
+    prompt = build_period_segmentation_prompt(subtitle_units, candidates)
+    result = model.invoke(prompt)
+    return resolve_periods_from_llm(result.periods, subtitle_units)
+
+
+def resolve_chunks_from_llm(
+    chunk_items: list[LLMChunkItem],
+    period: Period,
+    period_subtitles: list[SubtitleUnit],
+    chunk_offset: int,
+) -> list[Chunk]:
+    """把 LLM 返回的 chunk 规划项转成内部 `Chunk` 对象。
+
+    作用：
+        校验单个 period 内 chunk 范围是否连续完整，并转换为标准 `Chunk` 列表。
+
+    关键输入输出：
+        输入为 `LLMChunkItem` 列表、period 上下文、字幕切片和偏移量，输出为 `Chunk` 列表。
+
+    调用场景：
+        `segment_single_period_chunks_with_llm()` 在拿到结构化输出后调用。
+    """
+
+    if not chunk_items:
+        raise ValueError(f"LLM chunk response is empty for {period.period_id}.")
+
+    subtitle_index = {item.subtitle_id: index for index, item in enumerate(period_subtitles)}
+    chunks: list[Chunk] = []
+    expected_start_index = 0
+
+    for item in chunk_items:
+        if (
+            item.start_subtitle_id not in subtitle_index
+            or item.end_subtitle_id not in subtitle_index
+        ):
+            raise ValueError("LLM returned unknown subtitle ids for chunk segmentation.")
+        start_index = subtitle_index[item.start_subtitle_id]
+        end_index = subtitle_index[item.end_subtitle_id]
+        if end_index < start_index:
+            raise ValueError("LLM chunk segmentation produced an invalid range.")
+        if start_index != expected_start_index:
+            raise ValueError("LLM chunk segmentation is not contiguous from the expected start.")
+        subtitle_slice = period_subtitles[start_index : end_index + 1]
+        seed_text = subtitle_slice[0].text
+        chunks.append(
+            Chunk(
+                chunk_id=f"chunk_{chunk_offset + len(chunks) + 1:04d}",
+                period_id=period.period_id,
+                start_ts=subtitle_slice[0].start_ts,
+                end_ts=subtitle_slice[-1].end_ts,
+                chunk_type=normalize_chunk_type(item.chunk_type, seed_text),
+                micro_topic=item.micro_topic.strip() or seed_text[:80],
+                speaker_intent=item.speaker_intent.strip() or "llm_generated",
+                summary=item.summary.strip() or seed_text[:160],
+                subtitle_ids=[subtitle.subtitle_id for subtitle in subtitle_slice],
+            )
+        )
+        expected_start_index = end_index + 1
+
+    if expected_start_index != len(period_subtitles):
+        raise ValueError(
+            f"LLM chunk segmentation did not cover all subtitles in {period.period_id}."
+        )
+
+    return chunks
+
+
+def segment_single_period_chunks_with_llm(
+    period: Period,
+    period_subtitles: list[SubtitleUnit],
+    period_candidates: list[BoundaryCandidate],
+    settings: AppSettings,
+    chunk_offset: int,
+) -> list[Chunk]:
+    """使用真实 LLM 完成单个 period 的 chunk 切分。
+
+    作用：
+        调用文本模型完成一个 period 内的局部教学切块。
+
+    关键输入输出：
+        输入为当前 period、其字幕切片、局部候选边界、配置和 chunk 偏移量，输出为 `Chunk` 列表。
+
+    调用场景：
+        `segment_chunks_with_llm()` 遍历每个 period 时调用。
+    """
+
+    model = build_text_model(settings).with_structured_output(LLMChunkResponse)
+    prompt = build_chunk_segmentation_prompt(period, period_subtitles, period_candidates)
+    result = model.invoke(prompt)
+    return resolve_chunks_from_llm(result.chunks, period, period_subtitles, chunk_offset)
+
+
+def segment_chunks_with_llm(
+    periods: list[Period],
+    subtitle_lookup: dict[str, SubtitleUnit],
+    candidates: list[BoundaryCandidate],
+    settings: AppSettings,
+) -> list[Chunk]:
+    """使用真实 LLM 完成所有 period 的 chunk 切分。
+
+    作用：
+        遍历所有 period，逐个调用模型完成局部 chunk 切分并汇总结果。
+
+    关键输入输出：
+        输入为 periods、字幕索引、候选边界和配置，输出为全量 `Chunk` 列表。
+
+    调用场景：
+        `segment_chunks_for_period()` 在启用 LLM 时调用。
+    """
+
+    candidate_lookup = {candidate.subtitle_id: candidate for candidate in candidates}
+    all_chunks: list[Chunk] = []
+    for period in periods:
+        period_subtitles = [subtitle_lookup[item_id] for item_id in period.subtitle_ids]
+        period_candidates = [
+            candidate_lookup[item.subtitle_id]
+            for item in period_subtitles
+            if item.subtitle_id in candidate_lookup
+        ]
+        all_chunks.extend(
+            segment_single_period_chunks_with_llm(
+                period=period,
+                period_subtitles=period_subtitles,
+                period_candidates=period_candidates,
+                settings=settings,
+                chunk_offset=len(all_chunks),
+            )
+        )
+    return all_chunks

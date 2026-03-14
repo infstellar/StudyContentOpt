@@ -13,7 +13,6 @@ from langgraph.graph import END, START, StateGraph
 
 from study_content_opt.config import AppSettings
 from study_content_opt.system_a.graphs.segmentation.nodes import (
-    dispatch_periods,
     load_transcript,
     normalize_subtitles,
     propose_boundary_candidates,
@@ -47,7 +46,6 @@ def build_segmentation_subgraph(settings: AppSettings):
             ),
             ("segment_periods", bind_node(segment_periods, settings)),
             ("validate_periods", bind_node(validate_periods, settings)),
-            ("dispatch_periods", bind_node(dispatch_periods, settings)),
             (
                 "segment_chunks_for_period",
                 bind_node(segment_chunks_for_period, settings),

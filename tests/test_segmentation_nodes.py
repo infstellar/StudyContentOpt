@@ -1,0 +1,308 @@
+"""segmentation 拆分后的核心行为测试。
+
+作用：
+    验证启发式分类修复和 LLM 结果解析约束在模块拆分后仍然成立。
+
+调用场景：
+    作为 segmentation 重构的回归测试，在 `pytest` 中执行。
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from study_content_opt.domain.models import Period, SubtitleUnit
+from study_content_opt.system_a.graphs.segmentation.heuristics import (
+    detect_chunk_type,
+    normalize_chunk_type,
+)
+from study_content_opt.system_a.graphs.segmentation.llm_segmentation import (
+    resolve_chunks_from_llm,
+    resolve_periods_from_llm,
+)
+from study_content_opt.system_a.graphs.segmentation.schemas import (
+    LLMChunkItem,
+    LLMPeriodItem,
+)
+
+
+def _build_subtitles() -> list[SubtitleUnit]:
+    """构造一组连续字幕样本。
+
+    作用：
+        为 segmentation 单测提供稳定、可复用的字幕输入。
+
+    关键输入输出：
+        无输入，输出四条按顺序排列的 `SubtitleUnit`。
+
+    调用场景：
+        period/chunk 解析相关测试都会复用。
+    """
+
+    return [
+        SubtitleUnit(
+            subtitle_id="sub_0001",
+            start_ts=0.0,
+            end_ts=10.0,
+            text="We review the problem setting.",
+            raw_index=0,
+        ),
+        SubtitleUnit(
+            subtitle_id="sub_0002",
+            start_ts=10.0,
+            end_ts=20.0,
+            text="Here is an example for the first concept.",
+            raw_index=1,
+        ),
+        SubtitleUnit(
+            subtitle_id="sub_0003",
+            start_ts=20.0,
+            end_ts=30.0,
+            text="Therefore we can derive the next result.",
+            raw_index=2,
+        ),
+        SubtitleUnit(
+            subtitle_id="sub_0004",
+            start_ts=30.0,
+            end_ts=40.0,
+            text="Finally we summarize the conclusion.",
+            raw_index=3,
+        ),
+    ]
+
+
+def _build_period(period_id: str = "period_001") -> Period:
+    """构造一个覆盖全部样本字幕的 period。
+
+    作用：
+        为 chunk 解析测试提供最小可用的 period 上下文。
+
+    关键输入输出：
+        输入为可选的 period_id，输出为引用全部样本字幕的 `Period`。
+
+    调用场景：
+        `resolve_chunks_from_llm()` 相关测试复用。
+    """
+
+    return Period(
+        period_id=period_id,
+        start_ts=0.0,
+        end_ts=40.0,
+        title="测试主题",
+        teaching_goal="测试 chunk 解析",
+        boundary_reason="test",
+        confidence=0.9,
+        subtitle_ids=[subtitle.subtitle_id for subtitle in _build_subtitles()],
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We also discuss the background.",
+        "Some context first.",
+        "One person asks a question.",
+        "Finally we summarize the conclusion.",
+    ],
+)
+def test_detect_chunk_type_does_not_misclassify_so_substrings(text: str) -> None:
+    """带有 `so` 子串的普通文本不应被误判成推导步骤。"""
+
+    assert detect_chunk_type(text) != "derivation_step"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Therefore we conclude the proof.", "Suppose x is positive."],
+)
+def test_detect_chunk_type_keeps_derivation_signals(text: str) -> None:
+    """真正的推导提示词仍应被识别为推导步骤。"""
+
+    assert detect_chunk_type(text) == "derivation_step"
+
+
+def test_normalize_chunk_type_preserves_allowed_value() -> None:
+    """合法的 chunk_type 应被原样保留。"""
+
+    assert normalize_chunk_type("example", "fallback text") == "example"
+
+
+def test_normalize_chunk_type_falls_back_to_heuristic() -> None:
+    """非法的 chunk_type 应回退到启发式分类。"""
+
+    assert normalize_chunk_type("unsupported_type", "Here is an example.") == "example"
+
+
+def test_resolve_periods_from_llm_accepts_contiguous_ranges() -> None:
+    """连续覆盖全部字幕的 period 规划应能成功落地。"""
+
+    subtitles = _build_subtitles()
+    periods = resolve_periods_from_llm(
+        [
+            LLMPeriodItem(
+                start_subtitle_id="sub_0001",
+                end_subtitle_id="sub_0002",
+                title="第一段",
+                teaching_goal="介绍背景",
+                topic_tags=["intro"],
+                boundary_reason="candidate_boundary",
+                confidence=0.8,
+            ),
+            LLMPeriodItem(
+                start_subtitle_id="sub_0003",
+                end_subtitle_id="sub_0004",
+                title="第二段",
+                teaching_goal="完成推导",
+                topic_tags=["derivation"],
+                boundary_reason="llm_segmentation",
+                confidence=0.9,
+            ),
+        ],
+        subtitles,
+    )
+
+    assert [period.period_id for period in periods] == ["period_001", "period_002"]
+    assert periods[0].subtitle_ids == ["sub_0001", "sub_0002"]
+    assert periods[1].subtitle_ids == ["sub_0003", "sub_0004"]
+
+
+@pytest.mark.parametrize(
+    ("period_items", "error_message"),
+    [
+        (
+            [
+                LLMPeriodItem(
+                    start_subtitle_id="sub_0002",
+                    end_subtitle_id="sub_0003",
+                    title="非法起点",
+                    teaching_goal="test",
+                    boundary_reason="test",
+                    confidence=0.5,
+                )
+            ],
+            "not contiguous",
+        ),
+        (
+            [
+                LLMPeriodItem(
+                    start_subtitle_id="sub_0002",
+                    end_subtitle_id="sub_0001",
+                    title="范围倒置",
+                    teaching_goal="test",
+                    boundary_reason="test",
+                    confidence=0.5,
+                )
+            ],
+            "invalid range",
+        ),
+        (
+            [
+                LLMPeriodItem(
+                    start_subtitle_id="sub_0001",
+                    end_subtitle_id="sub_0003",
+                    title="未覆盖最后字幕",
+                    teaching_goal="test",
+                    boundary_reason="test",
+                    confidence=0.5,
+                )
+            ],
+            "did not cover all subtitles",
+        ),
+    ],
+)
+def test_resolve_periods_from_llm_rejects_invalid_ranges(
+    period_items: list[LLMPeriodItem],
+    error_message: str,
+) -> None:
+    """不连续或不完整的 period 规划应被拒绝。"""
+
+    with pytest.raises(ValueError, match=error_message):
+        resolve_periods_from_llm(period_items, _build_subtitles())
+
+
+def test_resolve_chunks_from_llm_accepts_contiguous_ranges() -> None:
+    """连续覆盖一个 period 的 chunk 规划应能成功落地。"""
+
+    subtitles = _build_subtitles()
+    period = _build_period()
+    chunks = resolve_chunks_from_llm(
+        [
+            LLMChunkItem(
+                start_subtitle_id="sub_0001",
+                end_subtitle_id="sub_0002",
+                chunk_type="overview",
+                micro_topic="背景介绍",
+                speaker_intent="introduce",
+                summary="介绍问题背景和例子。",
+            ),
+            LLMChunkItem(
+                start_subtitle_id="sub_0003",
+                end_subtitle_id="sub_0004",
+                chunk_type="summary",
+                micro_topic="推导与总结",
+                speaker_intent="wrap_up",
+                summary="完成推导并总结结论。",
+            ),
+        ],
+        period,
+        subtitles,
+        chunk_offset=0,
+    )
+
+    assert [chunk.chunk_id for chunk in chunks] == ["chunk_0001", "chunk_0002"]
+    assert chunks[0].subtitle_ids == ["sub_0001", "sub_0002"]
+    assert chunks[1].subtitle_ids == ["sub_0003", "sub_0004"]
+
+
+@pytest.mark.parametrize(
+    ("chunk_items", "error_message"),
+    [
+        (
+            [
+                LLMChunkItem(
+                    start_subtitle_id="sub_0002",
+                    end_subtitle_id="sub_0003",
+                    chunk_type="overview",
+                    micro_topic="非法起点",
+                    speaker_intent="test",
+                    summary="test",
+                )
+            ],
+            "not contiguous",
+        ),
+        (
+            [
+                LLMChunkItem(
+                    start_subtitle_id="sub_0003",
+                    end_subtitle_id="sub_0002",
+                    chunk_type="overview",
+                    micro_topic="范围倒置",
+                    speaker_intent="test",
+                    summary="test",
+                )
+            ],
+            "invalid range",
+        ),
+        (
+            [
+                LLMChunkItem(
+                    start_subtitle_id="sub_0001",
+                    end_subtitle_id="sub_0003",
+                    chunk_type="overview",
+                    micro_topic="未覆盖最后字幕",
+                    speaker_intent="test",
+                    summary="test",
+                )
+            ],
+            "did not cover all subtitles",
+        ),
+    ],
+)
+def test_resolve_chunks_from_llm_rejects_invalid_ranges(
+    chunk_items: list[LLMChunkItem],
+    error_message: str,
+) -> None:
+    """不连续或不完整的 chunk 规划应被拒绝。"""
+
+    with pytest.raises(ValueError, match=error_message):
+        resolve_chunks_from_llm(chunk_items, _build_period(), _build_subtitles(), chunk_offset=0)

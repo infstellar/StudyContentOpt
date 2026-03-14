@@ -38,14 +38,25 @@ def understand_slides(state: GraphState, _: AppSettings) -> GraphState:
     for slide in state.get("slide_units", []):
         text = slide.extracted_text.strip()
         if text:
-            slide.slide_type = "timestamped_text_slide"
-            slide.vlm_summary = text.splitlines()[0][:120]
-            slide.confidence = 0.5
+            updated_slides.append(
+                slide.model_copy(
+                    update={
+                        "slide_type": "timestamped_text_slide",
+                        "vlm_summary": text.splitlines()[0][:120],
+                        "confidence": 0.5,
+                    }
+                )
+            )
         else:
-            slide.slide_type = "image_heavy_slide"
-            slide.vlm_summary = "Vision placeholder required for image-heavy slide."
-            slide.confidence = 0.1
-        updated_slides.append(slide)
+            updated_slides.append(
+                slide.model_copy(
+                    update={
+                        "slide_type": "image_heavy_slide",
+                        "vlm_summary": "Vision placeholder required for image-heavy slide.",
+                        "confidence": 0.1,
+                    }
+                )
+            )
     logger.info("Understood slides", slide_count=len(updated_slides))
     return {"slide_units": updated_slides}
 
