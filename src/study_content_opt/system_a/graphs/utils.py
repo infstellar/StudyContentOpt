@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import update_wrapper
 
 from study_content_opt.config import AppSettings
 from study_content_opt.system_a.state import GraphState
@@ -28,4 +29,10 @@ def bind_node(
         各阶段子图注册节点时统一调用。
     """
 
-    return lambda state: node_fn(state, settings)
+    # 用具名闭包替代 lambda，便于在 traceback 和调试输出里保留原节点名。
+    def bound(state: GraphState) -> GraphState:
+        """执行已绑定全局配置的图节点。"""
+
+        return node_fn(state, settings)
+
+    return update_wrapper(bound, node_fn)

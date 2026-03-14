@@ -5,15 +5,15 @@
 | # | 问题 | 优先级 | 状态 |
 |---|------|--------|------|
 | 1 | segmentation/nodes.py God File（~695 行） | P0 | ✅ 已完成 |
-| 2 | chunk_type 是裸字符串，应该用枚举 | P2 | 待处理 |
+| 2 | chunk_type 是裸字符串，应该用枚举 | P2 | ✅ 已完成 |
 | 3 | `_detect_chunk_type` 的 `"so" in lowered` 逻辑 bug | P0 | ✅ 已完成 |
 | 4 | `understand_slides` 原地修改 Pydantic model | P1 | ✅ 已完成 |
 | 5 | GraphState 扁平大 TypedDict | P3 | 待处理 |
-| 6 | LLM fallback 模式重复 | P3 | 待处理 |
+| 6 | LLM fallback 模式重复 | P3 | ✅ 已完成 |
 | 7 | result_protocol.py 返回 dict[str, Any] | P2 | 待处理 |
 | 8 | 魔法数字散落各处 | P3 | 待处理 |
 | 9 | dispatch_periods 死代码 | P1 | ✅ 已完成（随 #1 一起删除） |
-| 10 | bind_node 用 lambda 不利于调试 | P3 | 待处理 |
+| 10 | bind_node 用 lambda 不利于调试 | P3 | ✅ 已完成 |
 
 ## 已完成的修改
 
@@ -43,16 +43,51 @@ graphs/segmentation/
 `slide_processing/nodes.py` 中 `understand_slides` 不再原地修改 slide 对象，
 改为 `slide.model_copy(update={...})` 生成新实例。
 
+### #2 chunk_type 枚举化
+
+新增 `ChunkType(StrEnum)`，`Chunk.chunk_type` 从裸字符串改为枚举。
+
+- 内部运行时统一使用 `ChunkType`
+- `segmentation/constants.py` 的类型集合改为从枚举成员派生
+- `heuristics.py` 和 `llm_segmentation.py` 统一返回 / 消费枚举值
+- `model_dump(mode="json")` 导出的 artifact 仍保持 `"example"` 这类字符串值，兼容现有 JSON 产物格式
+
 ### #9 `dispatch_periods` 死代码删除
 
 从 `nodes.py` 和 `builder.py` 中同步移除。
 
+### #6 LLM fallback 模式去重
+
+`segmentation/nodes.py` 中新增 `_run_with_llm_fallback()`，
+统一封装以下重复逻辑：
+
+- 判断是否启用 LLM
+- 调用 LLM 分段函数
+- 失败后记录 fallback issue
+- 回退到启发式分段
+- 写统一日志与结果字段
+
+`segment_periods()` 和 `segment_chunks_for_period()` 现在只负责准备参数，
+不再各自维护一套重复的 try/except 分支。
+
+### #10 bind_node 调试体验优化
+
+`graphs/utils.py` 中 `bind_node()` 不再返回 `lambda`，
+改为返回具名闭包并用 `update_wrapper()` 保留原节点的：
+
+- `__name__`
+- `__qualname__`
+- `__doc__`
+
+这样 traceback 和调试输出里不再出现 `<lambda>`。
+
 ## 验证结果
 
 - `ruff check .` — All checks passed
-- `pytest -v` — 18 passed in 0.95s
+- `pytest -v` — 21 passed in 0.93s
   - 原有 smoke test 通过（确认删除 dispatch_periods 后子图正常）
-  - 新增 `test_segmentation_nodes.py` 覆盖 #3 修复和 LLM 结果解析约束
+  - `test_segmentation_nodes.py` 现在额外覆盖 chunk_type 枚举序列化兼容性
+  - 新增 `test_graph_utils.py` 覆盖 `bind_node()` 的调用行为和调试元信息
 
 ## 待处理问题详细说明
 

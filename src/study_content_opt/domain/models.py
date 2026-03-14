@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -68,6 +69,28 @@ class Period(BaseModel):
     subtitle_ids: list[str] = Field(default_factory=list)
 
 
+class ChunkType(StrEnum):
+    """讲义内容块类型枚举。
+
+    作用：
+        统一约束 chunk 的分类标签，避免在不同模块间漂移成裸字符串。
+
+    调用场景：
+        segmentation 阶段生成 chunk、后续讲义组装读取 chunk_type 时都应复用该枚举。
+    """
+
+    OVERVIEW = "overview"
+    DEFINITION = "definition"
+    DERIVATION_STEP = "derivation_step"
+    EXAMPLE = "example"
+    CORRECTION = "correction"
+    QA_OR_CLARIFICATION = "qa_or_clarification"
+    TRANSITION = "transition"
+    SUMMARY = "summary"
+    CLASSROOM_CHATTER = "classroom_chatter"
+    ADMINISTRATIVE = "administrative"
+
+
 class Chunk(BaseModel):
     """讲义生成级内容块。
 
@@ -82,7 +105,7 @@ class Chunk(BaseModel):
     period_id: str
     start_ts: float
     end_ts: float
-    chunk_type: str
+    chunk_type: ChunkType
     micro_topic: str
     speaker_intent: str
     summary: str

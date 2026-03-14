@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from loguru import logger
@@ -66,6 +67,51 @@ def _build_fallback_issue(stage_name: str, settings: AppSettings, exc: Exception
         "LLM segmentation failed and heuristic fallback was used | "
         f"error={exc}"
     )
+
+
+def _run_with_llm_fallback(
+    *,
+    state: GraphState,
+    settings: AppSettings,
+    stage_name: str,
+    result_key: str,
+    count_key: str,
+    unit_label: str,
+    llm_fn: Callable[[], Sequence[object]],
+    heuristic_fn: Callable[[], Sequence[object]],
+) -> GraphState:
+    """统一执行带启发式回退的 LLM 分段逻辑。
+
+    作用：
+        抽掉重复的 try/except、日志和 fallback issue 追加流程。
+
+    关键输入输出：
+        输入为阶段名、结果字段名和两套执行函数，输出为可直接合并进图状态的字典。
+
+    调用场景：
+        `segment_periods()` 与 `segment_chunks_for_period()` 会复用该 helper。
+    """
+
+    if not settings.llm_model:
+        heuristic_result = heuristic_fn()
+        logger.info(
+            f"Segmented {unit_label} with heuristic fallback",
+            **{count_key: len(heuristic_result)},
+        )
+        return {result_key: heuristic_result}
+
+    try:
+        llm_result = llm_fn()
+        logger.info(f"Segmented {unit_label} with LLM", **{count_key: len(llm_result)})
+        return {result_key: llm_result}
+    except Exception as exc:
+        fallback_issue = _build_fallback_issue(stage_name, settings, exc)
+        logger.error("!!! {} !!!", fallback_issue)
+        heuristic_result = heuristic_fn()
+        return {
+            result_key: heuristic_result,
+            "validation_issues": _append_issue(state, fallback_issue),
+        }
 
 
 def load_transcript(state: GraphState, _: AppSettings) -> GraphState:
@@ -170,23 +216,16 @@ def segment_periods(state: GraphState, settings: AppSettings) -> GraphState:
     candidates = state.get("boundary_candidates", [])
     if not subtitle_units:
         return {}
-    if not settings.llm_model:
-        periods = segment_periods_heuristic(subtitle_units, candidates, settings)
-        logger.info("Segmented periods with heuristic fallback", period_count=len(periods))
-        return {"periods": periods}
-
-    try:
-        periods = segment_periods_with_llm(subtitle_units, candidates, settings)
-        logger.info("Segmented periods with LLM", period_count=len(periods))
-        return {"periods": periods}
-    except Exception as exc:
-        fallback_issue = _build_fallback_issue("segment_periods", settings, exc)
-        logger.error("!!! {} !!!", fallback_issue)
-        periods = segment_periods_heuristic(subtitle_units, candidates, settings)
-        return {
-            "periods": periods,
-            "validation_issues": _append_issue(state, fallback_issue),
-        }
+    return _run_with_llm_fallback(
+        state=state,
+        settings=settings,
+        stage_name="segment_periods",
+        result_key="periods",
+        count_key="period_count",
+        unit_label="periods",
+        llm_fn=lambda: segment_periods_with_llm(subtitle_units, candidates, settings),
+        heuristic_fn=lambda: segment_periods_heuristic(subtitle_units, candidates, settings),
+    )
 
 
 def validate_periods(state: GraphState, settings: AppSettings) -> GraphState:
@@ -231,23 +270,21 @@ def segment_chunks_for_period(state: GraphState, settings: AppSettings) -> Graph
     candidates = state.get("boundary_candidates", [])
     if not periods:
         return {}
-    if not settings.llm_model:
-        chunks = segment_chunks_heuristic(periods, subtitle_lookup, candidates, settings)
-        logger.info("Segmented chunks with heuristic fallback", chunk_count=len(chunks))
-        return {"chunks": chunks}
-
-    try:
-        chunks = segment_chunks_with_llm(periods, subtitle_lookup, candidates, settings)
-        logger.info("Segmented chunks with LLM", chunk_count=len(chunks))
-        return {"chunks": chunks}
-    except Exception as exc:
-        fallback_issue = _build_fallback_issue("segment_chunks_for_period", settings, exc)
-        logger.error("!!! {} !!!", fallback_issue)
-        chunks = segment_chunks_heuristic(periods, subtitle_lookup, candidates, settings)
-        return {
-            "chunks": chunks,
-            "validation_issues": _append_issue(state, fallback_issue),
-        }
+    return _run_with_llm_fallback(
+        state=state,
+        settings=settings,
+        stage_name="segment_chunks_for_period",
+        result_key="chunks",
+        count_key="chunk_count",
+        unit_label="chunks",
+        llm_fn=lambda: segment_chunks_with_llm(periods, subtitle_lookup, candidates, settings),
+        heuristic_fn=lambda: segment_chunks_heuristic(
+            periods,
+            subtitle_lookup,
+            candidates,
+            settings,
+        ),
+    )
 
 
 def validate_chunks(state: GraphState, settings: AppSettings) -> GraphState:

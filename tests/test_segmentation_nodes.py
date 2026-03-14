@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import pytest
 
-from study_content_opt.domain.models import Period, SubtitleUnit
+from study_content_opt.domain.models import Chunk, ChunkType, Period, SubtitleUnit
 from study_content_opt.system_a.graphs.segmentation.heuristics import (
     detect_chunk_type,
     normalize_chunk_type,
@@ -108,7 +108,7 @@ def _build_period(period_id: str = "period_001") -> Period:
 def test_detect_chunk_type_does_not_misclassify_so_substrings(text: str) -> None:
     """带有 `so` 子串的普通文本不应被误判成推导步骤。"""
 
-    assert detect_chunk_type(text) != "derivation_step"
+    assert detect_chunk_type(text) is not ChunkType.DERIVATION_STEP
 
 
 @pytest.mark.parametrize(
@@ -118,19 +118,36 @@ def test_detect_chunk_type_does_not_misclassify_so_substrings(text: str) -> None
 def test_detect_chunk_type_keeps_derivation_signals(text: str) -> None:
     """真正的推导提示词仍应被识别为推导步骤。"""
 
-    assert detect_chunk_type(text) == "derivation_step"
+    assert detect_chunk_type(text) is ChunkType.DERIVATION_STEP
 
 
 def test_normalize_chunk_type_preserves_allowed_value() -> None:
     """合法的 chunk_type 应被原样保留。"""
 
-    assert normalize_chunk_type("example", "fallback text") == "example"
+    assert normalize_chunk_type("example", "fallback text") is ChunkType.EXAMPLE
 
 
 def test_normalize_chunk_type_falls_back_to_heuristic() -> None:
     """非法的 chunk_type 应回退到启发式分类。"""
 
-    assert normalize_chunk_type("unsupported_type", "Here is an example.") == "example"
+    assert normalize_chunk_type("unsupported_type", "Here is an example.") is ChunkType.EXAMPLE
+
+
+def test_chunk_type_serializes_as_plain_string_in_json_mode() -> None:
+    """内部枚举类型在 JSON 导出时仍应保持字符串兼容。"""
+
+    chunk = Chunk(
+        chunk_id="chunk_0001",
+        period_id="period_001",
+        start_ts=0.0,
+        end_ts=10.0,
+        chunk_type=ChunkType.EXAMPLE,
+        micro_topic="例子",
+        speaker_intent="test",
+        summary="测试枚举序列化。",
+    )
+
+    assert chunk.model_dump(mode="json")["chunk_type"] == "example"
 
 
 def test_resolve_periods_from_llm_accepts_contiguous_ranges() -> None:
@@ -250,6 +267,8 @@ def test_resolve_chunks_from_llm_accepts_contiguous_ranges() -> None:
     )
 
     assert [chunk.chunk_id for chunk in chunks] == ["chunk_0001", "chunk_0002"]
+    assert chunks[0].chunk_type is ChunkType.OVERVIEW
+    assert chunks[1].chunk_type is ChunkType.SUMMARY
     assert chunks[0].subtitle_ids == ["sub_0001", "sub_0002"]
     assert chunks[1].subtitle_ids == ["sub_0003", "sub_0004"]
 

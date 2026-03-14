@@ -136,9 +136,11 @@ def build_chunk_segmentation_prompt(
         `segment_single_period_chunks_with_llm()` 在调用模型前使用。
     """
 
-    core_chunk_types = ", ".join(sorted(CORE_TEACHING_CHUNK_TYPES))
-    non_core_chunk_types = ", ".join(sorted(NON_CORE_CLASSROOM_CHUNK_TYPES))
-    allowed_chunk_types = ", ".join(sorted(ALLOWED_CHUNK_TYPES))
+    core_chunk_types = ", ".join(sorted(item.value for item in CORE_TEACHING_CHUNK_TYPES))
+    non_core_chunk_types = ", ".join(
+        sorted(item.value for item in NON_CORE_CLASSROOM_CHUNK_TYPES)
+    )
+    allowed_chunk_types = ", ".join(sorted(item.value for item in ALLOWED_CHUNK_TYPES))
     return f"""
 你是教学内容切块助手。你的任务是把一个 period 内的字幕继续切成多个 chunk。
 

@@ -12,8 +12,13 @@ from __future__ import annotations
 import re
 
 from study_content_opt.config import AppSettings
-from study_content_opt.domain.models import BoundaryCandidate, Chunk, Period, SubtitleUnit
-from study_content_opt.system_a.graphs.segmentation.constants import ALLOWED_CHUNK_TYPES
+from study_content_opt.domain.models import (
+    BoundaryCandidate,
+    Chunk,
+    ChunkType,
+    Period,
+    SubtitleUnit,
+)
 
 ADMINISTRATIVE_HINT_RE = re.compile(
     r"\b("
@@ -31,14 +36,14 @@ DERIVATION_HINT_RE = re.compile(r"\b(so|therefore|suppose)\b")
 TRANSITION_HINT_RE = re.compile(r"\b(let's turn to|continue)\b")
 
 
-def detect_chunk_type(text: str) -> str:
+def detect_chunk_type(text: str) -> ChunkType:
     """基于关键词推断 chunk 类型。
 
     作用：
         为启发式切块和 LLM 非法输出兜底提供一个低成本类型判断。
 
     关键输入输出：
-        输入为单段字幕文本，输出为允许集合中的 `chunk_type` 字符串。
+        输入为单段字幕文本，输出为允许集合中的 `ChunkType` 枚举值。
 
     调用场景：
         启发式 chunk 切分、`normalize_chunk_type()` 回退逻辑都会调用。
@@ -46,42 +51,42 @@ def detect_chunk_type(text: str) -> str:
 
     lowered = text.lower()
     if ADMINISTRATIVE_HINT_RE.search(lowered):
-        return "administrative"
+        return ChunkType.ADMINISTRATIVE
     if CLASSROOM_CHATTER_HINT_RE.search(lowered):
-        return "classroom_chatter"
+        return ChunkType.CLASSROOM_CHATTER
     if "mistake" in lowered or "correct" in lowered or "sorry" in lowered:
-        return "correction"
+        return ChunkType.CORRECTION
     if EXAMPLE_HINT_RE.search(lowered):
-        return "example"
+        return ChunkType.EXAMPLE
     if OVERVIEW_HINT_RE.search(lowered):
-        return "overview"
+        return ChunkType.OVERVIEW
     if DEFINITION_HINT_RE.search(lowered):
-        return "definition"
+        return ChunkType.DEFINITION
     # 这里统一用词边界匹配，避免把 example / finally / also 等词的子串误伤成别的类型。
     if DERIVATION_HINT_RE.search(lowered):
-        return "derivation_step"
+        return ChunkType.DERIVATION_STEP
     if TRANSITION_HINT_RE.search(lowered):
-        return "transition"
-    return "summary"
+        return ChunkType.TRANSITION
+    return ChunkType.SUMMARY
 
 
-def normalize_chunk_type(value: str, fallback_text: str) -> str:
+def normalize_chunk_type(value: str, fallback_text: str) -> ChunkType:
     """把 LLM 返回的 chunk 类型归一化到允许集合中。
 
     作用：
         先接纳合法的 LLM 分类，再为非法值提供稳定的启发式回退。
 
     关键输入输出：
-        输入为模型输出类型和回退文本，输出为允许集合中的 `chunk_type`。
+        输入为模型输出类型和回退文本，输出为允许集合中的 `ChunkType`。
 
     调用场景：
         `resolve_chunks_from_llm()` 在落地 chunk 前调用。
     """
 
-    normalized = value.strip().lower()
-    if normalized in ALLOWED_CHUNK_TYPES:
-        return normalized
-    return detect_chunk_type(fallback_text)
+    try:
+        return ChunkType(value.strip().lower())
+    except ValueError:
+        return detect_chunk_type(fallback_text)
 
 
 def build_period(
