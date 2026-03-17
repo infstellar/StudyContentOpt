@@ -4,7 +4,7 @@
     读取主运行脚本产出的标准结果目录，并生成独立的评估报告。
 
 调用场景：
-    当一次实验已经完成，希望离线检查结构完整性、运行指标和 fallback 情况时使用。
+    当一次实验已经完成，希望离线检查结构完整性和运行指标时使用。
 """
 
 from __future__ import annotations
@@ -87,11 +87,9 @@ def _build_evaluation_report(run_dir: Path) -> dict[str, Any]:
         "error_message": result_payload.get("error_message"),
         "duration_seconds": result_payload.get("duration_seconds"),
         "llm_model": result_payload.get("llm_model"),
-        "force_heuristic": result_payload.get("force_heuristic"),
         "period_count": len(periods),
         "chunk_count": len(chunks),
         "section_count": len(sections),
-        "fallback_count": result_payload.get("fallback_count", 0),
         "validation_issue_count": len(validation_issues),
         "avg_period_duration_seconds": _safe_average(period_durations),
         "max_period_duration_seconds": max(period_durations) if period_durations else 0.0,
@@ -107,7 +105,6 @@ def _build_evaluation_report(run_dir: Path) -> dict[str, Any]:
             "has_periods": bool(periods),
             "has_chunks": bool(chunks),
             "has_sections": bool(sections),
-            "no_fallback": result_payload.get("fallback_count", 0) == 0,
         },
     }
 
@@ -139,7 +136,6 @@ def run(
     metrics_table.add_row("period_count", str(report["period_count"]))
     metrics_table.add_row("chunk_count", str(report["chunk_count"]))
     metrics_table.add_row("section_count", str(report["section_count"]))
-    metrics_table.add_row("fallback_count", str(report["fallback_count"]))
     metrics_table.add_row(
         "avg_period_duration_seconds", str(report["avg_period_duration_seconds"])
     )

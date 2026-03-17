@@ -30,7 +30,7 @@ class AppSettings(BaseSettings):
     log_to_file: bool = True
 
     llm_provider: str = "openai"
-    llm_model: str | None = None
+    llm_model: str
     vlm_model: str | None = None
     llm_request_timeout_seconds: int = 600
     llm_max_retries: int = 0

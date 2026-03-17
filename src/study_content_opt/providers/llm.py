@@ -24,8 +24,6 @@ def build_text_model(settings: AppSettings) -> ChatOpenAI:
         后续真实文本节点初始化时调用。
     """
 
-    if not settings.llm_model:
-        raise RuntimeError("SCO_LLM_MODEL is not configured.")
     return ChatOpenAI(
         model=settings.llm_model,
         api_key=settings.openai_api_key,
@@ -47,8 +45,6 @@ def build_vision_model(settings: AppSettings) -> ChatOpenAI:
     """
 
     model_name = settings.vlm_model or settings.llm_model
-    if not model_name:
-        raise RuntimeError("SCO_VLM_MODEL or SCO_LLM_MODEL is not configured.")
     return ChatOpenAI(
         model=model_name,
         api_key=settings.openai_api_key,

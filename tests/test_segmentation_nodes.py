@@ -124,11 +124,11 @@ def test_detect_chunk_type_keeps_derivation_signals(text: str) -> None:
 def test_normalize_chunk_type_preserves_allowed_value() -> None:
     """合法的 chunk_type 应被原样保留。"""
 
-    assert normalize_chunk_type("example", "fallback text") is ChunkType.EXAMPLE
+    assert normalize_chunk_type("example", "rule_based_text") is ChunkType.EXAMPLE
 
 
-def test_normalize_chunk_type_falls_back_to_heuristic() -> None:
-    """非法的 chunk_type 应回退到启发式分类。"""
+def test_normalize_chunk_type_uses_rule_based_classification_for_invalid_value() -> None:
+    """非法的 chunk_type 应回退到规则分类。"""
 
     assert normalize_chunk_type("unsupported_type", "Here is an example.") is ChunkType.EXAMPLE
 

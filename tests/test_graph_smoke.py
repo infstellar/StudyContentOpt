@@ -5,7 +5,7 @@ from study_content_opt.system_a.builder import build_graph
 
 
 def test_graph_smoke(tmp_path: Path) -> None:
-    graph = build_graph(AppSettings(output_dir=tmp_path, llm_model=None))
+    graph = build_graph(AppSettings(output_dir=tmp_path))
     result = graph.invoke(
         {
             "transcript_path": (

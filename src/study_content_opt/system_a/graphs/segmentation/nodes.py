@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from loguru import logger
@@ -18,100 +17,11 @@ from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import BoundaryCandidate
 from study_content_opt.io.transcript import parse_subtitles
 from study_content_opt.system_a.graphs.segmentation.constants import BOUNDARY_HINT_RE
-from study_content_opt.system_a.graphs.segmentation.heuristics import (
-    segment_chunks_heuristic,
-    segment_periods_heuristic,
-)
 from study_content_opt.system_a.graphs.segmentation.llm_segmentation import (
     segment_chunks_with_llm,
     segment_periods_with_llm,
 )
 from study_content_opt.system_a.state import GraphState
-
-
-def _append_issue(state: GraphState, issue: str) -> list[str]:
-    """向已有问题列表追加一条新问题。
-
-    作用：
-        统一处理状态里 `validation_issues` 的追加逻辑。
-
-    关键输入输出：
-        输入为当前图状态和待追加问题，输出为新的问题列表副本。
-
-    调用场景：
-        period/chunk 的 LLM 回退逻辑在记录错误时使用。
-    """
-
-    issues = list(state.get("validation_issues", []))
-    issues.append(issue)
-    return issues
-
-
-def _build_fallback_issue(stage_name: str, settings: AppSettings, exc: Exception) -> str:
-    """构造显眼的 fallback 问题描述。
-
-    作用：
-        把 LLM 失败和启发式回退信息整理成一条便于排查的日志文本。
-
-    关键输入输出：
-        输入为阶段名、配置和异常对象，输出为一条完整问题描述字符串。
-
-    调用场景：
-        period/chunk 的 LLM 调用失败时记录到 `validation_issues`。
-    """
-
-    return (
-        "CRITICAL FALLBACK USED | "
-        f"stage={stage_name} | "
-        f"timeout={settings.llm_request_timeout_seconds}s | "
-        "LLM segmentation failed and heuristic fallback was used | "
-        f"error={exc}"
-    )
-
-
-def _run_with_llm_fallback(
-    *,
-    state: GraphState,
-    settings: AppSettings,
-    stage_name: str,
-    result_key: str,
-    count_key: str,
-    unit_label: str,
-    llm_fn: Callable[[], Sequence[object]],
-    heuristic_fn: Callable[[], Sequence[object]],
-) -> GraphState:
-    """统一执行带启发式回退的 LLM 分段逻辑。
-
-    作用：
-        抽掉重复的 try/except、日志和 fallback issue 追加流程。
-
-    关键输入输出：
-        输入为阶段名、结果字段名和两套执行函数，输出为可直接合并进图状态的字典。
-
-    调用场景：
-        `segment_periods()` 与 `segment_chunks_for_period()` 会复用该 helper。
-    """
-
-    if not settings.llm_model:
-        heuristic_result = heuristic_fn()
-        logger.info(
-            f"Segmented {unit_label} with heuristic fallback",
-            **{count_key: len(heuristic_result)},
-        )
-        return {result_key: heuristic_result}
-
-    try:
-        llm_result = llm_fn()
-        logger.info(f"Segmented {unit_label} with LLM", **{count_key: len(llm_result)})
-        return {result_key: llm_result}
-    except Exception as exc:
-        fallback_issue = _build_fallback_issue(stage_name, settings, exc)
-        logger.error("!!! {} !!!", fallback_issue)
-        heuristic_result = heuristic_fn()
-        return {
-            result_key: heuristic_result,
-            "validation_issues": _append_issue(state, fallback_issue),
-        }
 
 
 def load_transcript(state: GraphState, _: AppSettings) -> GraphState:
@@ -203,10 +113,10 @@ def segment_periods(state: GraphState, settings: AppSettings) -> GraphState:
     """把完整字幕流切成 period。
 
     作用：
-        根据配置选择 LLM 或启发式策略，生成教学主题级时间段。
+        调用真实 LLM 生成教学主题级时间段。
 
     关键输入输出：
-        输入为字幕列表和候选边界，输出为 `periods`，失败时会补充问题列表。
+        输入为字幕列表和候选边界，输出为 `periods`。
 
     调用场景：
         boundary 候选生成完成后执行。
@@ -216,16 +126,9 @@ def segment_periods(state: GraphState, settings: AppSettings) -> GraphState:
     candidates = state.get("boundary_candidates", [])
     if not subtitle_units:
         return {}
-    return _run_with_llm_fallback(
-        state=state,
-        settings=settings,
-        stage_name="segment_periods",
-        result_key="periods",
-        count_key="period_count",
-        unit_label="periods",
-        llm_fn=lambda: segment_periods_with_llm(subtitle_units, candidates, settings),
-        heuristic_fn=lambda: segment_periods_heuristic(subtitle_units, candidates, settings),
-    )
+    periods = segment_periods_with_llm(subtitle_units, candidates, settings)
+    logger.info("Segmented periods with LLM", period_count=len(periods))
+    return {"periods": periods}
 
 
 def validate_periods(state: GraphState, settings: AppSettings) -> GraphState:
@@ -256,7 +159,7 @@ def segment_chunks_for_period(state: GraphState, settings: AppSettings) -> Graph
     """在每个 period 内继续切分 chunk。
 
     作用：
-        根据配置选择 LLM 或启发式策略，在每个 period 内生成细粒度教学块。
+        调用真实 LLM 在每个 period 内生成细粒度教学块。
 
     关键输入输出：
         输入为 `periods`、`subtitle_units` 和候选边界，输出为 `chunks`。
@@ -270,21 +173,9 @@ def segment_chunks_for_period(state: GraphState, settings: AppSettings) -> Graph
     candidates = state.get("boundary_candidates", [])
     if not periods:
         return {}
-    return _run_with_llm_fallback(
-        state=state,
-        settings=settings,
-        stage_name="segment_chunks_for_period",
-        result_key="chunks",
-        count_key="chunk_count",
-        unit_label="chunks",
-        llm_fn=lambda: segment_chunks_with_llm(periods, subtitle_lookup, candidates, settings),
-        heuristic_fn=lambda: segment_chunks_heuristic(
-            periods,
-            subtitle_lookup,
-            candidates,
-            settings,
-        ),
-    )
+    chunks = segment_chunks_with_llm(periods, subtitle_lookup, candidates, settings)
+    logger.info("Segmented chunks with LLM", chunk_count=len(chunks))
+    return {"chunks": chunks}
 
 
 def validate_chunks(state: GraphState, settings: AppSettings) -> GraphState:

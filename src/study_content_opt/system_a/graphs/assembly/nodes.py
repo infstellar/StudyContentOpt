@@ -49,7 +49,7 @@ def draft_structured_lecture(state: GraphState, _: AppSettings) -> GraphState:
             "chunk_count": len(chunks),
             "slide_count": len(state.get("slide_units", [])),
         },
-        generation_metadata={"mode": "skeleton_heuristic"},
+        generation_metadata={"mode": "skeleton_pipeline"},
     )
     logger.info(
         "Drafted structured lecture",

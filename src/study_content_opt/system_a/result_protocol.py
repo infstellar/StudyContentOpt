@@ -46,8 +46,7 @@ def build_run_request(
     transcript_path: Path,
     slide_path: Path | None,
     output_dir: Path,
-    llm_model: str | None,
-    force_heuristic: bool,
+    llm_model: str,
 ) -> dict[str, Any]:
     """构造一次运行的输入元信息。
 
@@ -64,7 +63,6 @@ def build_run_request(
         "slide_path": str(slide_path) if slide_path else None,
         "output_dir": str(output_dir),
         "llm_model": llm_model,
-        "force_heuristic": force_heuristic,
         "started_at": datetime.now(UTC).isoformat(),
     }
 
@@ -77,8 +75,7 @@ def build_run_result(
     slide_path: Path | None,
     output_dir: Path,
     duration_seconds: float,
-    llm_model: str | None,
-    force_heuristic: bool,
+    llm_model: str,
 ) -> dict[str, Any]:
     """从最终图状态提取一次运行的核心结果摘要。
 
@@ -90,7 +87,6 @@ def build_run_result(
     """
 
     issues = list(state.get("validation_issues", []))
-    fallback_issues = [issue for issue in issues if issue.startswith("CRITICAL FALLBACK USED")]
     return {
         "sample_size": sample_size,
         "transcript_path": str(transcript_path),
@@ -98,7 +94,6 @@ def build_run_result(
         "output_dir": str(output_dir),
         "duration_seconds": round(duration_seconds, 3),
         "llm_model": llm_model,
-        "force_heuristic": force_heuristic,
         "period_count": len(state.get("periods", [])),
         "chunk_count": len(state.get("chunks", [])),
         "slide_count": len(state.get("slide_units", [])),
@@ -107,8 +102,7 @@ def build_run_result(
         else 0,
         "artifact_paths": list(state.get("artifact_paths", [])),
         "validation_issue_count": len(issues),
-        "fallback_count": len(fallback_issues),
-        "status": "fallback" if fallback_issues else "ok",
+        "status": "ok",
         "finished_at": datetime.now(UTC).isoformat(),
     }
 
@@ -120,8 +114,7 @@ def build_error_result(
     slide_path: Path | None,
     output_dir: Path,
     duration_seconds: float,
-    llm_model: str | None,
-    force_heuristic: bool,
+    llm_model: str,
     error_message: str,
 ) -> dict[str, Any]:
     """构造异常终止时的运行结果摘要。
@@ -140,14 +133,12 @@ def build_error_result(
         "output_dir": str(output_dir),
         "duration_seconds": round(duration_seconds, 3),
         "llm_model": llm_model,
-        "force_heuristic": force_heuristic,
         "period_count": 0,
         "chunk_count": 0,
         "slide_count": 0,
         "section_count": 0,
         "artifact_paths": [],
         "validation_issue_count": 0,
-        "fallback_count": 0,
         "status": "error",
         "error_message": error_message,
         "finished_at": datetime.now(UTC).isoformat(),

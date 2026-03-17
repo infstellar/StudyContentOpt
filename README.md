@@ -79,11 +79,11 @@ The extra environment variable is needed on machines where global pytest plugins
 This repository currently contains a runnable skeleton:
 
 - transcript parsing
-- period and chunk segmentation with `LLM-first, heuristic-fallback`
+- period and chunk segmentation with real LLM execution
 - PDF page extraction placeholders
 - slide understanding placeholders
 - alignment placeholders
 - structured lecture draft assembly
 
-The VLM path is still placeholder-only. The transcript segmentation path can already use a real LLM
-when `SCO_LLM_MODEL` and provider config are set.
+The VLM path is still placeholder-only. The transcript segmentation path requires
+`SCO_LLM_MODEL` and provider config to be set.

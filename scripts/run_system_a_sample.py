@@ -67,9 +67,6 @@ def run(
     base_output_dir: Annotated[
         Path, typer.Option(help="结果目录根路径", file_okay=False)
     ] = DEFAULT_RUN_BASE_DIR,
-    force_heuristic: Annotated[
-        bool, typer.Option(help="强制关闭真实 LLM，直接走启发式分段")
-    ] = False,
 ) -> None:
     """按指定样本规模运行系统 A 并写出标准结果目录。
 
@@ -89,9 +86,6 @@ def run(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     settings = AppSettings()
-    if force_heuristic:
-        # 实验脚本需要显式区分“真实 LLM 路径”和“只跑启发式”两种模式。
-        settings = settings.model_copy(update={"llm_model": None})
 
     write_json(
         output_dir / RUN_REQUEST_FILE_NAME,
@@ -101,7 +95,6 @@ def run(
             slide_path=slides,
             output_dir=output_dir,
             llm_model=settings.llm_model,
-            force_heuristic=force_heuristic,
         ),
     )
 
@@ -113,7 +106,6 @@ def run(
         slides=str(slides),
         output_dir=str(output_dir),
         llm_model=settings.llm_model,
-        force_heuristic=force_heuristic,
     )
 
     started_at = time.perf_counter()
@@ -136,7 +128,6 @@ def run(
             output_dir=output_dir,
             duration_seconds=duration_seconds,
             llm_model=settings.llm_model,
-            force_heuristic=force_heuristic,
         )
     except Exception as exc:
         duration_seconds = time.perf_counter() - started_at
@@ -148,7 +139,6 @@ def run(
             output_dir=output_dir,
             duration_seconds=duration_seconds,
             llm_model=settings.llm_model,
-            force_heuristic=force_heuristic,
             error_message=str(exc),
         )
         write_json(output_dir / RUN_RESULT_FILE_NAME, run_result)
@@ -172,23 +162,8 @@ def run(
     summary_table.add_row("period_count", str(run_result["period_count"]))
     summary_table.add_row("chunk_count", str(run_result["chunk_count"]))
     summary_table.add_row("section_count", str(run_result["section_count"]))
-    summary_table.add_row("fallback_count", str(run_result["fallback_count"]))
     summary_table.add_row("output_dir", str(output_dir))
     console.print(summary_table)
-
-    if run_result["fallback_count"] and state is not None:
-        fallback_issues = [
-            issue
-            for issue in state.get("validation_issues", [])
-            if issue.startswith("CRITICAL FALLBACK USED")
-        ]
-        console.print(
-            Panel.fit(
-                "\n".join(fallback_issues),
-                title="CRITICAL FALLBACK",
-                border_style="bold red",
-            )
-        )
 
     console.print(f"Result directory: {output_dir}")
 
