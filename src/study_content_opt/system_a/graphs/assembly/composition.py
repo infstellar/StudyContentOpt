@@ -14,7 +14,11 @@ from loguru import logger
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import Period
 from study_content_opt.providers.llm import build_text_model
-from study_content_opt.system_a.graphs.assembly.models import ComposedSection, Placement, StrategyFragment
+from study_content_opt.system_a.graphs.assembly.models import (
+    ComposedSection,
+    Placement,
+    StrategyFragment,
+)
 from study_content_opt.system_a.graphs.assembly.prompts import (
     build_within_period_composition_prompt,
     render_fragments_for_composition,
@@ -121,7 +125,10 @@ def compose_within_period_fragments_with_llm(
 
     # 这里保留一个保守回退，避免结构化润色阶段把已生成的内容全部丢失。
     if not sections:
-        msg = f"LLM-B composition returned no sections for period '{period.period_id}', fell back to mechanical mapping."
+        msg = (
+            "LLM-B composition returned no sections for period "
+            f"'{period.period_id}', fell back to mechanical mapping."
+        )
         logger.warning(msg)
         if issues is not None:
             issues.append(msg)

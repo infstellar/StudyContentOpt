@@ -28,13 +28,18 @@ from study_content_opt.system_a.graphs.assembly.models import (
     StrategyFragment,
     StrategyPlan,
 )
-from study_content_opt.system_a.graphs.assembly.nodes import build_content_core, render_artifacts
+from study_content_opt.system_a.graphs.assembly.nodes import (
+    build_content_core,
+    execute_strategies,
+    render_artifacts,
+)
 from study_content_opt.system_a.graphs.assembly.orchestration import normalize_strategy_plan
 from study_content_opt.system_a.graphs.assembly.schemas import (
     LLMPeriodStrategyAssignment,
     LLMStrategyPlanResponse,
 )
 from study_content_opt.system_a.graphs.assembly.strategies.registry import (
+    StrategyRegistry,
     build_default_strategy_registry,
 )
 
@@ -130,6 +135,38 @@ def _build_subtitles() -> list[SubtitleUnit]:
     ]
 
 
+class _RecordingSinglePeriodStrategy:
+    """记录收到的上下文形态，用于验证按策略注入原始字幕。"""
+
+    input_scope = "single_period"
+    output_placement = "within_period"
+    source_tag = "test"
+    description = "test"
+    applicability_hint = "test"
+    integration_hint = "test"
+
+    def __init__(self, *, name: str, requires_raw_transcript: bool) -> None:
+        """保存策略名和上下文需求，并记录运行时收到的字幕状态。"""
+
+        self.name = name
+        self.requires_raw_transcript = requires_raw_transcript
+        self.seen_raw_transcripts: list[str | None] = []
+
+    def run(self, context) -> list[StrategyFragment]:
+        """记录上下文并返回一个最小片段。"""
+
+        self.seen_raw_transcripts.append(context.raw_transcript)
+        return [
+            StrategyFragment(
+                strategy_name=self.name,
+                period_id=context.period.period_id,
+                content_type="测试片段",
+                source_tag=self.source_tag,
+                content="测试内容。",
+            )
+        ]
+
+
 def test_build_content_core_collects_stable_outputs() -> None:
     """内容内核节点应只收集四类稳定输出。"""
 
@@ -202,6 +239,44 @@ def test_build_single_period_context_can_include_raw_transcript() -> None:
     )
 
     assert context.raw_transcript == "First part introduction. First part detail."
+
+
+def test_execute_strategies_injects_raw_transcript_per_strategy(monkeypatch) -> None:
+    """执行层应按策略声明决定是否注入原始字幕。"""
+
+    raw_strategy = _RecordingSinglePeriodStrategy(
+        name="needs_raw",
+        requires_raw_transcript=True,
+    )
+    summary_only_strategy = _RecordingSinglePeriodStrategy(
+        name="summary_only",
+        requires_raw_transcript=False,
+    )
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.build_default_strategy_registry",
+        lambda settings: StrategyRegistry([raw_strategy, summary_only_strategy]),
+    )
+
+    state = execute_strategies(
+        {
+            "content_core": ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1]),
+            "strategy_plan": StrategyPlan(
+                period_strategy_map={
+                    "period_001": ["needs_raw", "summary_only"],
+                },
+                global_strategy_names=[],
+            ),
+            "subtitle_units": _build_subtitles()[:2],
+        },
+        AppSettings(
+            llm_model="test-model",
+            allow_strategy_raw_transcript=True,
+        ),
+    )
+
+    assert len(state["strategy_fragments"]) == 2
+    assert raw_strategy.seen_raw_transcripts == ["First part introduction. First part detail."]
+    assert summary_only_strategy.seen_raw_transcripts == [None]
 
 
 def test_render_artifacts_persists_learning_material(tmp_path: Path) -> None:

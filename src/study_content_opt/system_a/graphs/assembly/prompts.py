@@ -88,6 +88,11 @@ def build_strategy_execution_prompt(
         if isinstance(context, SinglePeriodStrategyContext)
         else render_all_periods_context(context)
     )
+    available_inputs = (
+        "period 摘要、chunk 摘要和原始字幕"
+        if isinstance(context, SinglePeriodStrategyContext) and context.raw_transcript
+        else "已提供的摘要信息"
+    )
     return f"""
 你是一名教学内容策略执行助手。
 
@@ -101,7 +106,7 @@ def build_strategy_execution_prompt(
 {task_instruction}
 
 输出要求：
-1. 只根据提供的摘要和原始字幕生成内容，不引入额外知识点。
+1. 只根据{available_inputs}生成内容，不引入额外知识点。
 2. 返回 1 到 3 个 fragments；如果明确不适用，可以返回空列表。
 3. content_type 用中文短语描述当前片段形态。
 4. content 使用 Markdown。

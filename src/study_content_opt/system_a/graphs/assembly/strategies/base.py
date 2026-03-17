@@ -44,6 +44,7 @@ class TeachingStrategy(Protocol):
     description: str
     applicability_hint: str
     integration_hint: str
+    requires_raw_transcript: bool
 
     def run(self, context: StrategyContext) -> list[StrategyFragment]:
         """执行策略并返回一个或多个策略片段。"""
@@ -66,6 +67,7 @@ class BaseLLMTeachingStrategy(ABC):
     description: str
     applicability_hint: str
     integration_hint: str
+    requires_raw_transcript: bool = False
 
     def __init__(self, settings: AppSettings) -> None:
         """保存全局配置，供运行时创建模型实例。"""

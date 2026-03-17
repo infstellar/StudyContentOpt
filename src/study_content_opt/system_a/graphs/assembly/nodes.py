@@ -23,7 +23,11 @@ from study_content_opt.system_a.graphs.assembly.context_builders import (
     build_chunk_lookup,
     build_single_period_context,
 )
-from study_content_opt.system_a.graphs.assembly.models import ContentCore, LearningMaterial
+from study_content_opt.system_a.graphs.assembly.models import (
+    ContentCore,
+    LearningMaterial,
+    SinglePeriodStrategyContext,
+)
 from study_content_opt.system_a.graphs.assembly.orchestration import plan_strategies_with_llm
 from study_content_opt.system_a.graphs.assembly.strategies.registry import (
     StrategyRegistry,
@@ -74,9 +78,7 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
     strategy_plan = state["strategy_plan"]
     registry = build_default_strategy_registry(settings)
     chunk_lookup = build_chunk_lookup(content_core.chunks)
-    subtitle_lookup = {
-        item.subtitle_id: item for item in state.get("subtitle_units", [])
-    }
+    subtitle_lookup = {item.subtitle_id: item for item in state.get("subtitle_units", [])}
     all_periods_context = build_all_periods_context(content_core)
 
     fragments = []
@@ -88,14 +90,21 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
         strategy_names = strategy_plan.period_strategy_map.get(period.period_id, [])
         if not strategy_names:
             continue
-        context = build_single_period_context(
-            period=period,
-            chunks=chunk_lookup.get(period.period_id, []),
-            subtitle_lookup=subtitle_lookup,
-            include_raw_transcript=settings.strategy_include_raw_transcript,
-        )
+        context_cache: dict[bool, SinglePeriodStrategyContext] = {}
         for strategy_name in strategy_names:
             strategy = registry.get(strategy_name)
+            include_raw_transcript = (
+                settings.allow_strategy_raw_transcript
+                and getattr(strategy, "requires_raw_transcript", False)
+            )
+            if include_raw_transcript not in context_cache:
+                context_cache[include_raw_transcript] = build_single_period_context(
+                    period=period,
+                    chunks=chunk_lookup.get(period.period_id, []),
+                    subtitle_lookup=subtitle_lookup,
+                    include_raw_transcript=include_raw_transcript,
+                )
+            context = context_cache[include_raw_transcript]
             fragments.extend(strategy.run(context))
 
     logger.info(
@@ -125,7 +134,8 @@ def _group_fragments_by_placement(
             continue
         if fragment.period_id is None:
             logger.warning(
-                f"Ignoring within-period fragment without period_id: strategy={fragment.strategy_name}"
+                "Ignoring within-period fragment without period_id: "
+                f"strategy={fragment.strategy_name}"
             )
             continue
         within_period.setdefault(fragment.period_id, []).append(fragment)

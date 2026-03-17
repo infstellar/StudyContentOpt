@@ -22,6 +22,7 @@ class StatementStrategy(BaseLLMTeachingStrategy):
     description = "基于老师的讲解内容，生成简洁、稳定、可直接阅读的陈述性正文。"
     applicability_hint = "适合绝大多数核心知识讲解 period，尤其是定义、推导、总结性内容。"
     integration_hint = "通常作为该 period 的主线正文，可与问题类片段交替出现。"
+    requires_raw_transcript = True
 
     def build_task_instruction(self) -> str:
         """返回陈述策略的专属任务说明。"""
@@ -31,4 +32,3 @@ class StatementStrategy(BaseLLMTeachingStrategy):
 优先保留概念、结论、关键因果和最必要的推导关系。
 不要写成条目堆砌，也不要扩写成教材式长文。
 """.strip()
-
