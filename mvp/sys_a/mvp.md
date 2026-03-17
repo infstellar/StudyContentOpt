@@ -184,6 +184,7 @@ class AllPeriodsStrategyContext:
 ### 3.4 第三层：可变呈现形式
 
 回答"怎么呈现"。纯格式转换，不做内容决策。
+MVP阶段只生产一个最简markdown文档。
 
 ## 4. MVP 范围裁剪
 
