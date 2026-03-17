@@ -5,3 +5,4 @@
 __pycache__/
 artifacts/
 data/bot.db
+class_sub/

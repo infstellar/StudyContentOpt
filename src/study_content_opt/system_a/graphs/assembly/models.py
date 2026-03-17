@@ -1,0 +1,189 @@
+"""系统 A 组装阶段数据模型模块。
+
+作用：
+    定义内容内核、策略上下文、策略产物以及最终学习材料对象，
+    作为第二层“可插拔教学策略”和第三层“可变呈现形式”的共享契约。
+
+调用场景：
+    assembly 子图各节点、策略实现、渲染器和结果协议都会复用这里的模型。
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from study_content_opt.domain.models import Alignment, Chunk, ChunkType, Period, SlideUnit
+
+Placement = Literal["before_all", "within_period", "after_all"]
+InputScope = Literal["single_period", "all_periods"]
+
+
+class ContentCore(BaseModel):
+    """稳定内容内核对象。
+
+    作用：
+        以零策略决策的方式承载 segmentation 和 slide_processing 的稳定输出，
+        回答“教什么”这一层问题。
+
+    关键输入输出：
+        输入由图状态中的 period/chunk/slide/alignment 四类对象组成，
+        输出为策略编排和执行阶段共享的统一内容视图。
+
+    调用场景：
+        `build_content_core()` 节点构造后写入图状态，后续编排器与渲染器都会消费。
+    """
+
+    periods: list[Period] = Field(default_factory=list)
+    chunks: list[Chunk] = Field(default_factory=list)
+    slide_units: list[SlideUnit] = Field(default_factory=list)
+    alignments: list[Alignment] = Field(default_factory=list)
+
+
+class ChunkBrief(BaseModel):
+    """chunk 摘要对象。
+
+    作用：
+        为策略层提供轻量级 chunk 视图，避免把完整 chunk 对象直接暴露给所有 prompt。
+
+    调用场景：
+        单 period 和全局策略上下文都会使用该对象组织摘要信息。
+    """
+
+    chunk_id: str
+    chunk_type: ChunkType
+    summary: str
+
+
+class ContentBriefs(BaseModel):
+    """period 级摘要对象。
+
+    作用：
+        聚合同一个 period 的主题摘要和 chunk 摘要，作为策略输入的最小必要信息。
+
+    调用场景：
+        `SinglePeriodStrategyContext` 和 `PeriodBrief` 共用该抽象。
+    """
+
+    period_summary: str
+    chunk_summaries: list[ChunkBrief] = Field(default_factory=list)
+
+
+class PeriodBrief(BaseModel):
+    """跨 period 浏览对象。
+
+    作用：
+        让 `all_periods` 策略能够按统一格式浏览每个 period 的元信息与摘要。
+
+    调用场景：
+        `AllPeriodsStrategyContext` 中逐项持有。
+    """
+
+    period: Period
+    content_briefs: ContentBriefs
+
+
+class SinglePeriodStrategyContext(BaseModel):
+    """单 period 策略上下文。
+
+    作用：
+        为逐 period 执行的教学策略提供该 period 的元信息、摘要和可选原始字幕。
+
+    调用场景：
+        `input_scope == "single_period"` 的策略在执行时消费该对象。
+    """
+
+    period: Period
+    content_briefs: ContentBriefs
+    raw_transcript: str | None = None
+
+
+class AllPeriodsStrategyContext(BaseModel):
+    """全局策略上下文。
+
+    作用：
+        为跨 period 执行的教学策略提供整门课的 period 摘要视图。
+
+    调用场景：
+        `input_scope == "all_periods"` 的策略在执行时消费该对象。
+    """
+
+    period_briefs: list[PeriodBrief] = Field(default_factory=list)
+
+
+StrategyContext = SinglePeriodStrategyContext | AllPeriodsStrategyContext
+
+
+class StrategyPlan(BaseModel):
+    """策略编排结果对象。
+
+    作用：
+        统一描述逐 period 策略分配和全局策略分配，避免把两类策略硬塞进同一张表。
+
+    调用场景：
+        `orchestrate_strategies()` 节点产出后，`execute_strategies()` 节点据此执行策略。
+    """
+
+    period_strategy_map: dict[str, list[str]] = Field(default_factory=dict)
+    global_strategy_names: list[str] = Field(default_factory=list)
+
+
+class StrategyFragment(BaseModel):
+    """策略片段对象。
+
+    作用：
+        表示单个教学策略生成的一段可组合内容，是第二层到第三层之间的标准交接格式。
+
+    调用场景：
+        策略执行层产出后，由 `compose_fragments()` 节点统一整合。
+    """
+
+    strategy_name: str
+    period_id: str | None = None
+    content_type: str
+    source_tag: str | None = None
+    content: str
+
+
+class ComposedSection(BaseModel):
+    """最终段落对象。
+
+    作用：
+        表示已经完成机械归组和结构性润色的最终内容段落，
+        是渲染层直接消费的统一对象。
+
+    调用场景：
+        `compose_fragments()` 产出后写入图状态，渲染层遍历该对象生成 JSON 与 Markdown。
+    """
+
+    section_id: str
+    placement: Placement
+    period_id: str | None = None
+    order: int
+    content: str
+    fused: bool
+    source_strategy: str | None = None
+    source_tag: str | None = None
+    content_type: str | None = None
+
+
+class LearningMaterial(BaseModel):
+    """最终学习材料对象。
+
+    作用：
+        聚合内容内核、策略编排、策略片段和最终段落，
+        作为系统 A 新版 assembly 阶段的主输出对象。
+
+    调用场景：
+        `render_artifacts()` 节点在落盘前构造该对象，并作为最终状态返回给调用方。
+    """
+
+    material_id: str
+    title: str
+    content_core: ContentCore
+    strategy_plan: StrategyPlan
+    fragments: list[StrategyFragment] = Field(default_factory=list)
+    sections: list[ComposedSection] = Field(default_factory=list)
+    source_coverage: dict[str, int | float] = Field(default_factory=dict)
+    generation_metadata: dict[str, str | int | float | bool] = Field(default_factory=dict)

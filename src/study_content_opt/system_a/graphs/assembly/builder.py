@@ -1,7 +1,7 @@
-"""讲义组装子图构建模块。
+"""学习材料组装子图构建模块。
 
 作用：
-    把讲义组装阶段的节点按顺序组织成一个可复用的子图。
+    把学习材料组装阶段的节点按顺序组织成一个可复用的子图。
 
 调用场景：
     系统 A 主图在最终产物阶段执行该子图。
@@ -13,28 +13,32 @@ from langgraph.graph import END, START, StateGraph
 
 from study_content_opt.config import AppSettings
 from study_content_opt.system_a.graphs.assembly.nodes import (
-    draft_structured_lecture,
-    persist_artifacts,
-    validate_lecture,
+    build_content_core,
+    compose_fragments,
+    execute_strategies,
+    orchestrate_strategies,
+    render_artifacts,
 )
 from study_content_opt.system_a.graphs.utils import bind_node
 from study_content_opt.system_a.state import GraphState
 
 
 def build_assembly_subgraph(settings: AppSettings):
-    """构建讲义组装子图。"""
+    """构建学习材料组装子图。"""
 
     graph = StateGraph(GraphState)
     graph.add_sequence(
         [
             (
-                "draft_structured_lecture",
-                bind_node(draft_structured_lecture, settings),
+                "build_content_core",
+                bind_node(build_content_core, settings),
             ),
-            ("validate_lecture", bind_node(validate_lecture, settings)),
-            ("persist_artifacts", bind_node(persist_artifacts, settings)),
+            ("orchestrate_strategies", bind_node(orchestrate_strategies, settings)),
+            ("execute_strategies", bind_node(execute_strategies, settings)),
+            ("compose_fragments", bind_node(compose_fragments, settings)),
+            ("render_artifacts", bind_node(render_artifacts, settings)),
         ]
     )
-    graph.add_edge(START, "draft_structured_lecture")
-    graph.add_edge("persist_artifacts", END)
+    graph.add_edge(START, "build_content_core")
+    graph.add_edge("render_artifacts", END)
     return graph.compile()

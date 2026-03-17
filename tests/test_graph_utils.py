@@ -36,7 +36,7 @@ def _sample_node(state: GraphState, settings: AppSettings) -> GraphState:
 def test_bind_node_executes_wrapped_node() -> None:
     """绑定后的节点应保持原始调用行为。"""
 
-    bound = bind_node(_sample_node, AppSettings(app_env="test"))
+    bound = bind_node(_sample_node, AppSettings(app_env="test", llm_model="test-model"))
 
     assert bound({"artifact_paths": []}) == {
         "raw_transcript_text": "test",
@@ -47,7 +47,7 @@ def test_bind_node_executes_wrapped_node() -> None:
 def test_bind_node_preserves_debug_friendly_name() -> None:
     """绑定后的节点名不应退化成 `<lambda>`。"""
 
-    bound = bind_node(_sample_node, AppSettings())
+    bound = bind_node(_sample_node, AppSettings(llm_model="test-model"))
 
     assert bound.__name__ == "_sample_node"
     assert "<lambda>" not in bound.__qualname__

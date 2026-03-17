@@ -18,8 +18,14 @@ from study_content_opt.domain.models import (
     Chunk,
     Period,
     SlideUnit,
-    StructuredLecture,
     SubtitleUnit,
+)
+from study_content_opt.system_a.graphs.assembly.models import (
+    ComposedSection,
+    ContentCore,
+    LearningMaterial,
+    StrategyFragment,
+    StrategyPlan,
 )
 
 
@@ -43,7 +49,11 @@ class GraphState(TypedDict, total=False):
     chunks: list[Chunk]
     slide_units: list[SlideUnit]
     alignments: list[Alignment]
-    structured_lecture: StructuredLecture
+    content_core: ContentCore
+    strategy_plan: StrategyPlan
+    strategy_fragments: list[StrategyFragment]
+    composed_sections: list[ComposedSection]
+    learning_material: LearningMaterial
     validation_issues: list[str]
     artifact_paths: list[str]
 

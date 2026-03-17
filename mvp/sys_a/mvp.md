@@ -354,7 +354,7 @@ MVP 受控词表：
 
 | 文件 | 操作 |
 |------|------|
-| `domain/models.py` | 新增 ContentCore, StrategyFragment |
+| `system_a/graphs/assembly/models.py` | 新增 ContentCore, StrategyFragment, ComposedSection, LearningMaterial 等 |
 | `domain/protocols.py` | 新建 — TeachingStrategy, PresentationRenderer 协议 |
 | `config.py` | 新增策略配置字段 |
 | `system_a/state.py` | GraphState 新增 content_core 等字段 |

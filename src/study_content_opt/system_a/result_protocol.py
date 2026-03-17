@@ -97,8 +97,8 @@ def build_run_result(
         "period_count": len(state.get("periods", [])),
         "chunk_count": len(state.get("chunks", [])),
         "slide_count": len(state.get("slide_units", [])),
-        "section_count": len(state.get("structured_lecture").sections)
-        if state.get("structured_lecture")
+        "section_count": len(state.get("learning_material").sections)
+        if state.get("learning_material")
         else 0,
         "artifact_paths": list(state.get("artifact_paths", [])),
         "validation_issue_count": len(issues),

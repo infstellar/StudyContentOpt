@@ -43,6 +43,7 @@ class AppSettings(BaseSettings):
     default_period_max_seconds: int = Field(default=20 * 60)
     default_chunk_target_seconds: int = Field(default=90)
     default_chunk_max_seconds: int = Field(default=3 * 60)
+    strategy_include_raw_transcript: bool = False
 
     model_config = SettingsConfigDict(
         env_prefix="SCO_",
