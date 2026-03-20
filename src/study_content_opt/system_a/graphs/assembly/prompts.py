@@ -31,6 +31,15 @@ def render_single_period_context(context: SinglePeriodStrategyContext) -> str:
         if context.raw_transcript and context.raw_transcript.strip()
         else "未提供原始字幕。"
     )
+    slide_lines: list[str] = []
+    for unit in context.period.slide_units:
+        summary = unit.vlm_summary.strip() or "无课件文字摘要。"
+        slide_lines.append(f"- Page {unit.page_index} [{unit.slide_type}]: {summary}")
+        if unit.visual_entities:
+            slide_lines.append(f"  实体: {', '.join(unit.visual_entities)}")
+        if unit.formula_notes:
+            slide_lines.append(f"  公式: {', '.join(unit.formula_notes)}")
+    slide_block = "\n".join(slide_lines) or "无课件参考。"
     return f"""
 当前 period：
 - period_id: {context.period.period_id}
@@ -40,6 +49,9 @@ def render_single_period_context(context: SinglePeriodStrategyContext) -> str:
 
 chunk 摘要：
 {chunk_lines or "无 chunk 摘要。"}
+
+课件参考：
+{slide_block}
 
 原始字幕：
 {raw_transcript_block}
@@ -88,31 +100,37 @@ def build_strategy_execution_prompt(
         if isinstance(context, SinglePeriodStrategyContext)
         else render_all_periods_context(context)
     )
-    available_inputs = (
-        "period 摘要、chunk 摘要和原始字幕"
-        if isinstance(context, SinglePeriodStrategyContext) and context.raw_transcript
-        else "已提供的摘要信息"
-    )
+    if isinstance(context, SinglePeriodStrategyContext):
+        available_parts = ["period 摘要", "chunk 摘要"]
+        if context.period.slide_units:
+            available_parts.append("课件参考")
+        if context.raw_transcript:
+            available_parts.append("原始字幕")
+        available_inputs = "、".join(available_parts)
+    else:
+        available_inputs = "已提供的摘要信息"
     return f"""
-你是一名教学内容策略执行助手。
+你是一名大学课程教学内容专家。你需要用通俗易懂、全面且详尽的方式来解释和组织教学内容。
+假设学生对所有新概念一无所知，请尽可能详细地解释每一个知识点。如果涉及专业术语，请同时附上易于理解的通俗解释。
 
-当前策略：
+## 当前策略
 - name: {strategy_name}
 - source_tag: {source_tag}
 - description: {description}
 - applicability_hint: {applicability_hint}
 
-任务要求：
+## 任务要求
 {task_instruction}
 
-输出要求：
-1. 只根据{available_inputs}生成内容，不引入额外知识点。
-2. 返回 1 到 3 个 fragments；如果明确不适用，可以返回空列表。
+## 输出要求
+1. 以{available_inputs}为核心素材生成内容，鼓励引入相关的补充知识、背景信息和关联概念来帮助学生更好地理解。
+2. 返回 1 到 8 个 fragments，尽可能充分地覆盖内容，不要吝惜篇幅。如果明确不适用，可以返回空列表。
 3. content_type 用中文短语描述当前片段形态。
-4. content 使用 Markdown。
-5. 不要在正文里解释“这是某某策略产出”。
+4. content 使用 Markdown，内容要详尽、有层次。
+5. 不要在正文里解释"这是某某策略产出"。
+6. 对于每个概念，不仅要给出定义，还要解释其直觉含义、物理意义或实际应用。
 
-上下文：
+## 上下文
 {context_block}
 """.strip()
 
@@ -125,8 +143,8 @@ def build_orchestration_prompt(
     """构造策略编排 prompt。"""
 
     return f"""
-你是教学策略编排器。你的任务是阅读课程内容摘要，并为每个 period 选择合适的教学策略；
-同时判断是否需要执行一次全局策略。
+你是教学策略编排器。你的任务是阅读课程内容摘要，并为每个 period 充分分配教学策略，
+确保学生能从多个维度理解内容；同时判断是否需要执行全局策略。
 
 策略列表：
 {strategy_catalog_text}
@@ -135,8 +153,8 @@ def build_orchestration_prompt(
 1. 只从给定策略列表中选择。
 2. `single_period` 策略放入对应的 period_assignments。
 3. `all_periods` 策略只能放入 global_strategy_names，且只执行一次。
-4. 策略分配应尽量克制，避免所有 period 都机械套满全部策略。
-5. 如果某个 period 的内容过于单薄，可以少分配甚至不分配。
+4. 鼓励为每个 period 充分分配策略，让内容尽可能丰富和多角度。优先保证核心策略（如 statement）覆盖所有 period。
+5. 只有当某个 period 的内容极度单薄（如仅含过渡语）时，才考虑减少分配。
 
 课程摘要：
 {period_brief_text}
@@ -168,13 +186,12 @@ def build_within_period_composition_prompt(
 {fragment_text}
 
 输出要求：
-1. 只做结构性整合：排序、过渡、轻度去重、语气统一。
-2. 不要引入新的知识点，不要扩展原片段中没有的事实。
-3. 可以输出 1 到 3 个最终 sections。
-4. 如果一个 section 融合了多个策略，`fused=true`，并把来源字段留空。
-5. 如果一个 section 基本对应单一片段，`fused=false`，
+1. 做结构性整合：排序、过渡、去重、语气统一，并可补充必要的过渡性解释和衔接内容使行文流畅。
+2. 可以输出 1 到 6 个最终 sections，确保内容充实完整。
+3. 如果一个 section 融合了多个策略，`fused=true`，并把来源字段留空。
+4. 如果一个 section 基本对应单一片段，`fused=false`，
    并保留 `source_strategy/source_tag/content_type`。
-6. `content` 使用 Markdown。
+5. `content` 使用 Markdown，内容要详尽、有层次感。
 """.strip()
 
 

@@ -16,7 +16,7 @@ import typer
 from rich.console import Console
 
 from study_content_opt.config import AppSettings
-from study_content_opt.logging import setup_logging
+from study_content_opt.logging import setup_logging, summarize_mapping_for_logging
 from study_content_opt.system_a.builder import build_graph
 
 app = typer.Typer(add_completion=False)
@@ -59,18 +59,44 @@ def run(
         slides=str(slides) if slides else None,
         output_dir=str(chosen_output_dir),
     )
-    graph = build_graph(settings)
-    state = graph.invoke(
-        {
-            "transcript_path": str(transcript),
-            "slide_path": str(slides) if slides else None,
-            "output_dir": str(chosen_output_dir),
-        }
+    logger.debug(
+        "Resolved runtime settings",
+        settings_summary=summarize_mapping_for_logging(
+            {
+                "app_env": settings.app_env,
+                "log_level": settings.log_level,
+                "llm_provider": settings.llm_provider,
+                "llm_model": settings.llm_model,
+                "vlm_model": settings.vlm_model,
+                "cache_dir": settings.cache_dir,
+                "default_period_target_seconds": settings.default_period_target_seconds,
+                "default_chunk_target_seconds": settings.default_chunk_target_seconds,
+            }
+        ),
     )
+    graph = build_graph(settings)
+    initial_state = {
+        "transcript_path": str(transcript),
+        "slide_path": str(slides) if slides else None,
+        "output_dir": str(chosen_output_dir),
+    }
+    logger.debug(
+        "Invoking compiled graph",
+        initial_state=summarize_mapping_for_logging(initial_state),
+    )
+    try:
+        state = graph.invoke(initial_state)
+    except Exception:
+        logger.exception(
+            "Pipeline execution failed",
+            initial_state=summarize_mapping_for_logging(initial_state),
+        )
+        raise
     logger.info(
         "Pipeline completed",
         artifacts=len(state.get("artifact_paths", [])),
         validation_issues=len(state.get("validation_issues", [])),
+        final_state=summarize_mapping_for_logging(state),
     )
     console.print(f"Artifacts written to: {chosen_output_dir}")
     for artifact_path in state.get("artifact_paths", []):

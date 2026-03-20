@@ -67,6 +67,7 @@ class Period(BaseModel):
     boundary_reason: str
     confidence: float = 0.5
     subtitle_ids: list[str] = Field(default_factory=list)
+    slide_units: list[SlideUnit] = Field(default_factory=list)
 
 
 class ChunkType(StrEnum):
@@ -128,65 +129,12 @@ class SlideUnit(BaseModel):
     start_ts_optional: float | None = None
     end_ts_optional: float | None = None
     source_path: Path | None = None
+    image_path: Path | None = None
     extracted_text: str = ""
-    ocr_text: str = ""
     vlm_summary: str = ""
     visual_entities: list[str] = Field(default_factory=list)
     formula_notes: list[str] = Field(default_factory=list)
     slide_type: str = "unknown"
     confidence: float = 0.0
-
-
-class Alignment(BaseModel):
-    """对齐结果对象。
-
-    作用：
-        表示一页课件和某个 period/chunk 之间的对应关系。
-
-    调用场景：
-        `align_slides_to_periods_or_chunks()` 输出它，供讲义生成和调试使用。
-    """
-
-    alignment_id: str
-    slide_id: str
-    target_type: str
-    target_id: str
-    score: float
-    evidence: str
-
-
-class LectureSection(BaseModel):
-    """讲义章节对象。
-
-    作用：
-        表示最终 Markdown 讲义中的一个 section。
-
-    调用场景：
-        `draft_structured_lecture()` 组装 `StructuredLecture` 时会创建该对象。
-    """
-
-    section_id: str
-    title: str
-    summary: str
-    chunk_ids: list[str] = Field(default_factory=list)
-    citations: list[str] = Field(default_factory=list)
-
-
-class StructuredLecture(BaseModel):
-    """基础结构化讲义对象。
-
-    作用：
-        聚合整条链路的核心结果，是当前 V1 的主要输出对象。
-
-    调用场景：
-        在图末端生成，并被持久化成 JSON 和 Markdown 两种产物。
-    """
-
-    lecture_id: str
-    title: str
-    periods: list[Period] = Field(default_factory=list)
-    chunks: list[Chunk] = Field(default_factory=list)
-    aligned_slides: list[Alignment] = Field(default_factory=list)
-    sections: list[LectureSection] = Field(default_factory=list)
-    source_coverage: dict[str, int | float] = Field(default_factory=dict)
-    generation_metadata: dict[str, str | int | float] = Field(default_factory=dict)
+    alignment_score: float = 0.0
+    alignment_evidence: str = ""

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from langchain_openai import ChatOpenAI
+from loguru import logger
 
 from study_content_opt.config import AppSettings
 
@@ -24,6 +25,13 @@ def build_text_model(settings: AppSettings) -> ChatOpenAI:
         后续真实文本节点初始化时调用。
     """
 
+    logger.debug(
+        "Building text model",
+        provider=settings.llm_provider,
+        model=settings.llm_model,
+        timeout_seconds=settings.llm_request_timeout_seconds,
+        max_retries=settings.llm_max_retries,
+    )
     return ChatOpenAI(
         model=settings.llm_model,
         api_key=settings.openai_api_key,
@@ -45,6 +53,13 @@ def build_vision_model(settings: AppSettings) -> ChatOpenAI:
     """
 
     model_name = settings.vlm_model or settings.llm_model
+    logger.debug(
+        "Building vision model",
+        provider=settings.llm_provider,
+        model=model_name,
+        timeout_seconds=settings.llm_request_timeout_seconds,
+        max_retries=settings.llm_max_retries,
+    )
     return ChatOpenAI(
         model=model_name,
         api_key=settings.openai_api_key,

@@ -42,13 +42,14 @@ def build_content_core(state: GraphState, _: AppSettings) -> GraphState:
     content_core = ContentCore(
         periods=state.get("periods", []),
         chunks=state.get("chunks", []),
-        slide_units=state.get("slide_units", []),
-        alignments=state.get("alignments", []),
     )
+    mounted_slide_count = sum(len(period.slide_units) for period in content_core.periods)
     logger.info(
-        f"Built content core: periods={len(content_core.periods)} "
-        f"chunks={len(content_core.chunks)} slides={len(content_core.slide_units)} "
-        f"alignments={len(content_core.alignments)}"
+        "Built content core",
+        period_count=len(content_core.periods),
+        chunk_count=len(content_core.chunks),
+        raw_slide_count=len(state.get("slide_units", [])),
+        mounted_slide_count=mounted_slide_count,
     )
     return {"content_core": content_core}
 
@@ -58,6 +59,12 @@ def orchestrate_strategies(state: GraphState, settings: AppSettings) -> GraphSta
 
     content_core = state["content_core"]
     registry = build_default_strategy_registry(settings)
+    logger.info(
+        "Starting strategy orchestration",
+        period_count=len(content_core.periods),
+        chunk_count=len(content_core.chunks),
+        strategy_count=len(registry.names()),
+    )
     strategy_plan = plan_strategies_with_llm(
         content_core=content_core,
         registry=registry,
@@ -65,8 +72,12 @@ def orchestrate_strategies(state: GraphState, settings: AppSettings) -> GraphSta
     )
     assigned_count = sum(1 for names in strategy_plan.period_strategy_map.values() if names)
     logger.info(
-        f"Orchestrated strategies: global={len(strategy_plan.global_strategy_names)} "
-        f"assigned_periods={assigned_count}"
+        "Orchestrated strategies",
+        global_strategy_count=len(strategy_plan.global_strategy_names),
+        assigned_period_count=assigned_count,
+        total_period_strategy_count=sum(
+            len(names) for names in strategy_plan.period_strategy_map.values()
+        ),
     )
     return {"strategy_plan": strategy_plan}
 
@@ -80,36 +91,136 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
     chunk_lookup = build_chunk_lookup(content_core.chunks)
     subtitle_lookup = {item.subtitle_id: item for item in state.get("subtitle_units", [])}
     all_periods_context = build_all_periods_context(content_core)
+    logger.info(
+        "Starting strategy execution",
+        global_strategy_count=len(strategy_plan.global_strategy_names),
+        period_count=len(content_core.periods),
+        allow_strategy_raw_transcript=settings.allow_strategy_raw_transcript,
+        allow_strategy_slide_images=settings.allow_strategy_slide_images,
+    )
+    logger.info(
+        "Prepared all-periods strategy context",
+        period_brief_count=len(all_periods_context.period_briefs),
+        period_ids=[item.period.period_id for item in all_periods_context.period_briefs],
+    )
 
     fragments = []
     for strategy_name in strategy_plan.global_strategy_names:
         strategy = registry.get(strategy_name)
-        fragments.extend(strategy.run(all_periods_context))
+        logger.info(
+            "Executing global strategy",
+            strategy_name=strategy_name,
+            input_scope=strategy.input_scope,
+            output_placement=strategy.output_placement,
+            requires_raw_transcript=getattr(strategy, "requires_raw_transcript", False),
+            requires_slide_images=getattr(strategy, "requires_slide_images", False),
+        )
+        produced_fragments = strategy.run(all_periods_context)
+        fragments.extend(produced_fragments)
+        logger.info(
+            "Executed global strategy",
+            strategy_name=strategy_name,
+            fragment_count=len(produced_fragments),
+            cumulative_fragment_count=len(fragments),
+        )
 
     for period in content_core.periods:
         strategy_names = strategy_plan.period_strategy_map.get(period.period_id, [])
         if not strategy_names:
+            logger.debug("No strategies assigned for period", period_id=period.period_id)
             continue
-        context_cache: dict[bool, SinglePeriodStrategyContext] = {}
+        context_cache: dict[tuple[bool, bool], SinglePeriodStrategyContext] = {}
+        logger.info(
+            "Executing period strategies",
+            period_id=period.period_id,
+            period_title=period.title,
+            strategy_names=strategy_names,
+            chunk_count=len(chunk_lookup.get(period.period_id, [])),
+            slide_count=len(period.slide_units),
+            subtitle_count=len(period.subtitle_ids),
+        )
         for strategy_name in strategy_names:
             strategy = registry.get(strategy_name)
             include_raw_transcript = (
                 settings.allow_strategy_raw_transcript
                 and getattr(strategy, "requires_raw_transcript", False)
             )
-            if include_raw_transcript not in context_cache:
-                context_cache[include_raw_transcript] = build_single_period_context(
+            include_slide_images = (
+                settings.allow_strategy_slide_images
+                and getattr(strategy, "requires_slide_images", False)
+            )
+            cache_key = (include_raw_transcript, include_slide_images)
+            if cache_key not in context_cache:
+                logger.info(
+                    "Building strategy context variant",
+                    period_id=period.period_id,
+                    strategy_name=strategy_name,
+                    include_raw_transcript=include_raw_transcript,
+                    include_slide_images=include_slide_images,
+                )
+                context_cache[cache_key] = build_single_period_context(
                     period=period,
                     chunks=chunk_lookup.get(period.period_id, []),
                     subtitle_lookup=subtitle_lookup,
                     include_raw_transcript=include_raw_transcript,
+                    include_slide_images=include_slide_images,
                 )
-            context = context_cache[include_raw_transcript]
-            fragments.extend(strategy.run(context))
+                built_context = context_cache[cache_key]
+                logger.info(
+                    "Built strategy context variant",
+                    period_id=period.period_id,
+                    strategy_name=strategy_name,
+                    include_raw_transcript=include_raw_transcript,
+                    include_slide_images=include_slide_images,
+                    raw_transcript_length=(
+                        len(built_context.raw_transcript)
+                        if built_context.raw_transcript is not None
+                        else 0
+                    ),
+                    chunk_summary_count=len(built_context.content_briefs.chunk_summaries),
+                    slide_count=len(built_context.period.slide_units),
+                )
+            else:
+                logger.info(
+                    "Reusing cached strategy context variant",
+                    period_id=period.period_id,
+                    strategy_name=strategy_name,
+                    include_raw_transcript=include_raw_transcript,
+                    include_slide_images=include_slide_images,
+                )
+            context = context_cache[cache_key]
+            logger.info(
+                "Executing period strategy",
+                period_id=period.period_id,
+                strategy_name=strategy_name,
+                input_scope=strategy.input_scope,
+                output_placement=strategy.output_placement,
+                requires_raw_transcript=getattr(strategy, "requires_raw_transcript", False),
+                requires_slide_images=getattr(strategy, "requires_slide_images", False),
+                include_raw_transcript=include_raw_transcript,
+                include_slide_images=include_slide_images,
+                raw_transcript_length=(
+                    len(context.raw_transcript) if context.raw_transcript is not None else 0
+                ),
+                slide_count=len(context.period.slide_units),
+            )
+            produced_fragments = strategy.run(context)
+            fragments.extend(produced_fragments)
+            logger.info(
+                "Executed period strategy",
+                period_id=period.period_id,
+                strategy_name=strategy_name,
+                fragment_count=len(produced_fragments),
+                cumulative_fragment_count=len(fragments),
+            )
 
     logger.info(
-        f"Executed strategies: fragments={len(fragments)} "
-        f"global_strategies={len(strategy_plan.global_strategy_names)}"
+        "Executed strategies",
+        fragment_count=len(fragments),
+        global_strategy_count=len(strategy_plan.global_strategy_names),
+        period_strategy_count=sum(
+            len(names) for names in strategy_plan.period_strategy_map.values()
+        ),
     )
     return {"strategy_fragments": fragments}
 
@@ -152,6 +263,13 @@ def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
         fragments=fragments,
         registry=registry,
     )
+    logger.info(
+        "Grouped fragments by placement",
+        fragment_count=len(fragments),
+        before_all_count=len(before_all),
+        within_period_group_count=len(within_period),
+        after_all_count=len(after_all),
+    )
 
     issues = list(state.get("validation_issues", []))
 
@@ -162,6 +280,11 @@ def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
         registry=registry,
     )
     for period in content_core.periods:
+        logger.info(
+            "Composing sections for period",
+            period_id=period.period_id,
+            fragment_count=len(within_period.get(period.period_id, [])),
+        )
         sections.extend(
             compose_within_period_fragments_with_llm(
                 period=period,
@@ -181,7 +304,12 @@ def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
     )
     if not sections:
         issues.append("Learning material contains no composed sections.")
-    logger.info(f"Composed fragments: fragments={len(fragments)} sections={len(sections)}")
+    logger.info(
+        "Composed fragments",
+        fragment_count=len(fragments),
+        section_count=len(sections),
+        issue_count=len(issues),
+    )
     return {
         "composed_sections": sections,
         "validation_issues": issues,
@@ -196,7 +324,7 @@ def _build_source_coverage(state: GraphState) -> dict[str, int | float]:
         "subtitle_count": len(state.get("subtitle_units", [])),
         "period_count": len(content_core.periods),
         "chunk_count": len(content_core.chunks),
-        "slide_count": len(content_core.slide_units),
+        "slide_count": len(state.get("slide_units", [])),
     }
 
 
@@ -267,7 +395,11 @@ def render_artifacts(state: GraphState, _: AppSettings) -> GraphState:
         artifact_paths.append(str(issues_path))
 
     logger.info(
-        f"Persisted learning material artifacts: count={len(artifact_paths)} dir={output_dir}"
+        "Persisted learning material artifacts",
+        artifact_count=len(artifact_paths),
+        output_dir=str(output_dir),
+        artifact_paths=artifact_paths,
+        issue_count=len(issues),
     )
     return {
         "learning_material": learning_material,

@@ -56,6 +56,12 @@ def build_mechanical_sections(
     """把片段直接机械映射为最终段落。"""
 
     ordered_items = sort_fragments_by_registry_order(fragments=fragments, registry=registry)
+    logger.info(
+        "Building mechanical sections",
+        placement=placement,
+        fragment_count=len(fragments),
+        period_id=period_id,
+    )
     sections: list[ComposedSection] = []
     for order, fragment in enumerate(ordered_items, start=1):
         sections.append(
@@ -85,6 +91,10 @@ def compose_within_period_fragments_with_llm(
     """使用 LLM-B 对单个 period 的片段做结构性整合。"""
 
     if not fragments:
+        logger.info(
+            "Skipping within-period composition because fragment list is empty",
+            period_id=period.period_id,
+        )
         return []
 
     integration_hints = []
@@ -102,6 +112,12 @@ def compose_within_period_fragments_with_llm(
         integration_hint_text=(
             "\n".join(f"- {item}" for item in integration_hints) or "- 无额外提示。"
         ),
+    )
+    logger.info(
+        "Invoking LLM for within-period composition",
+        period_id=period.period_id,
+        fragment_count=len(fragments),
+        integration_hint_count=len(integration_hints),
     )
     response = model.invoke(prompt)
     sections: list[ComposedSection] = []
@@ -122,6 +138,12 @@ def compose_within_period_fragments_with_llm(
                 content_type=item.content_type,
             )
         )
+    logger.info(
+        "Completed within-period composition",
+        period_id=period.period_id,
+        section_count=len(sections),
+        llm_section_count=len(response.sections),
+    )
 
     # 这里保留一个保守回退，避免结构化润色阶段把已生成的内容全部丢失。
     if not sections:

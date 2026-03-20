@@ -18,7 +18,7 @@ from pypdf import PdfReader
 from study_content_opt.domain.models import SlideUnit
 
 TIME_RANGE_RE = re.compile(
-    r"(\d{2}:\d{2}:\d{2})\s*-\s*(\d{2}:\d{2}:\d{2}|END)",
+    r"(\d{2}:\d{2}:\d{2})\s*[-—–~]\s*(\d{2}:\d{2}:\d{2}|END)",
     flags=re.IGNORECASE,
 )
 
@@ -84,7 +84,22 @@ def render_slide_page(path: Path, page_index: int) -> bytes:
     """
 
     # 后续接入 VLM 时直接复用这个 PNG 字节串，不必重复写临时文件。
-    document = fitz.open(path)
-    page = document.load_page(page_index - 1)
-    pixmap = page.get_pixmap()
-    return pixmap.tobytes("png")
+    with fitz.open(path) as document:
+        page = document.load_page(page_index - 1)
+        pixmap = page.get_pixmap()
+        return pixmap.tobytes("png")
+
+
+def load_slide_image(unit: SlideUnit) -> bytes | None:
+    """从缓存目录读取 slide PNG 文件。
+
+    作用：
+        为对齐阶段和策略执行阶段提供统一的图片读取入口，避免两边各自处理路径判空。
+
+    调用场景：
+        `align_slides_to_periods_or_chunks()` 和多模态教学策略在需要 slide 图片时调用。
+    """
+
+    if unit.image_path and unit.image_path.exists():
+        return unit.image_path.read_bytes()
+    return None

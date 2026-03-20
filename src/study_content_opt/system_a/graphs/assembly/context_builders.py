@@ -76,6 +76,7 @@ def build_single_period_context(
     chunks: list[Chunk],
     subtitle_lookup: dict[str, SubtitleUnit],
     include_raw_transcript: bool,
+    include_slide_images: bool,
 ) -> SinglePeriodStrategyContext:
     """构造单 period 策略上下文。"""
 
@@ -85,6 +86,7 @@ def build_single_period_context(
         raw_transcript=(
             build_raw_transcript(period, subtitle_lookup) if include_raw_transcript else None
         ),
+        include_slide_images=include_slide_images,
     )
 
 

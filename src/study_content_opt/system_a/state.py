@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import TypedDict
 
 from study_content_opt.domain.models import (
-    Alignment,
     BoundaryCandidate,
     Chunk,
     Period,
@@ -48,7 +47,6 @@ class GraphState(TypedDict, total=False):
     periods: list[Period]
     chunks: list[Chunk]
     slide_units: list[SlideUnit]
-    alignments: list[Alignment]
     content_core: ContentCore
     strategy_plan: StrategyPlan
     strategy_fragments: list[StrategyFragment]

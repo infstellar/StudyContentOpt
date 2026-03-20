@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from langgraph.graph import END, START, StateGraph
+from loguru import logger
 
 from study_content_opt.config import AppSettings
 from study_content_opt.system_a.graphs.assembly.builder import build_assembly_subgraph
@@ -30,6 +31,11 @@ def build_graph(settings: AppSettings):
         CLI 在真正执行系统 A pipeline 之前调用一次，然后复用返回的编译图。
     """
 
+    logger.debug(
+        "Building System A graph",
+        llm_model=settings.llm_model,
+        vlm_model=settings.vlm_model or settings.llm_model,
+    )
     segmentation_subgraph = build_segmentation_subgraph(settings)
     slide_processing_subgraph = build_slide_processing_subgraph(settings)
     assembly_subgraph = build_assembly_subgraph(settings)
@@ -44,4 +50,10 @@ def build_graph(settings: AppSettings):
     graph.add_edge("slide_processing", "assembly")
     graph.add_edge("assembly", END)
 
-    return graph.compile()
+    compiled_graph = graph.compile()
+    logger.info(
+        "Compiled System A graph",
+        stage_count=3,
+        stages=["segmentation", "slide_processing", "assembly"],
+    )
+    return compiled_graph

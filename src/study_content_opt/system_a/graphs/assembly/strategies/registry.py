@@ -11,6 +11,10 @@ from __future__ import annotations
 
 from study_content_opt.config import AppSettings
 from study_content_opt.system_a.graphs.assembly.strategies.base import TeachingStrategy
+from study_content_opt.system_a.graphs.assembly.strategies.faq import FAQStrategy
+from study_content_opt.system_a.graphs.assembly.strategies.multi_perspective import (
+    MultiPerspectiveStrategy,
+)
 from study_content_opt.system_a.graphs.assembly.strategies.overview import OverviewStrategy
 from study_content_opt.system_a.graphs.assembly.strategies.rhetorical_question import (
     RhetoricalQuestionStrategy,
@@ -83,6 +87,8 @@ def build_default_strategy_registry(settings: AppSettings) -> StrategyRegistry:
         [
             StatementStrategy(settings),
             RhetoricalQuestionStrategy(settings),
+            MultiPerspectiveStrategy(settings),
+            FAQStrategy(settings),
             OverviewStrategy(settings),
         ]
     )

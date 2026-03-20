@@ -14,7 +14,6 @@ from pathlib import Path
 
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import (
-    Alignment,
     Chunk,
     ChunkType,
     Period,
@@ -145,17 +144,26 @@ class _RecordingSinglePeriodStrategy:
     applicability_hint = "test"
     integration_hint = "test"
 
-    def __init__(self, *, name: str, requires_raw_transcript: bool) -> None:
+    def __init__(
+        self,
+        *,
+        name: str,
+        requires_raw_transcript: bool,
+        requires_slide_images: bool,
+    ) -> None:
         """保存策略名和上下文需求，并记录运行时收到的字幕状态。"""
 
         self.name = name
         self.requires_raw_transcript = requires_raw_transcript
+        self.requires_slide_images = requires_slide_images
         self.seen_raw_transcripts: list[str | None] = []
+        self.seen_include_slide_images: list[bool] = []
 
     def run(self, context) -> list[StrategyFragment]:
         """记录上下文并返回一个最小片段。"""
 
         self.seen_raw_transcripts.append(context.raw_transcript)
+        self.seen_include_slide_images.append(context.include_slide_images)
         return [
             StrategyFragment(
                 strategy_name=self.name,
@@ -168,37 +176,32 @@ class _RecordingSinglePeriodStrategy:
 
 
 def test_build_content_core_collects_stable_outputs() -> None:
-    """内容内核节点应只收集四类稳定输出。"""
+    """内容内核节点应只保留 period/chunk 两类稳定输出。"""
 
-    state = build_content_core(
-        {
-            "periods": _build_periods(),
-            "chunks": _build_chunks(),
+    periods = _build_periods()
+    periods[0] = periods[0].model_copy(
+        update={
             "slide_units": [
                 SlideUnit(
                     slide_id="slide_001",
                     page_index=1,
                     extracted_text="Slide text",
                 )
-            ],
-            "alignments": [
-                Alignment(
-                    alignment_id="align_0001",
-                    slide_id="slide_001",
-                    target_type="period",
-                    target_id="period_001",
-                    score=0.8,
-                    evidence="test",
-                )
-            ],
+            ]
+        }
+    )
+
+    state = build_content_core(
+        {
+            "periods": periods,
+            "chunks": _build_chunks(),
         },
         AppSettings(llm_model="test-model"),
     )
 
     assert state["content_core"].periods
     assert len(state["content_core"].chunks) == 2
-    assert len(state["content_core"].slide_units) == 1
-    assert len(state["content_core"].alignments) == 1
+    assert len(state["content_core"].periods[0].slide_units) == 1
 
 
 def test_normalize_strategy_plan_separates_period_and_global_assignments() -> None:
@@ -225,7 +228,7 @@ def test_normalize_strategy_plan_separates_period_and_global_assignments() -> No
 
 
 def test_build_single_period_context_can_include_raw_transcript() -> None:
-    """单 period 上下文在启用开关时应注入原始字幕拼接文本。"""
+    """单 period 上下文在启用开关时应注入原始字幕拼接文本和图片标记。"""
 
     period = _build_periods()[0]
     chunks = _build_chunks()[:1]
@@ -236,30 +239,47 @@ def test_build_single_period_context_can_include_raw_transcript() -> None:
         chunks=chunks,
         subtitle_lookup=subtitle_lookup,
         include_raw_transcript=True,
+        include_slide_images=True,
     )
 
     assert context.raw_transcript == "First part introduction. First part detail."
+    assert context.include_slide_images is True
 
 
 def test_execute_strategies_injects_raw_transcript_per_strategy(monkeypatch) -> None:
-    """执行层应按策略声明决定是否注入原始字幕。"""
+    """执行层应按策略声明决定是否注入原始字幕和 slide 图片标记。"""
 
     raw_strategy = _RecordingSinglePeriodStrategy(
         name="needs_raw",
         requires_raw_transcript=True,
+        requires_slide_images=True,
     )
     summary_only_strategy = _RecordingSinglePeriodStrategy(
         name="summary_only",
         requires_raw_transcript=False,
+        requires_slide_images=False,
     )
     monkeypatch.setattr(
         "study_content_opt.system_a.graphs.assembly.nodes.build_default_strategy_registry",
         lambda settings: StrategyRegistry([raw_strategy, summary_only_strategy]),
     )
 
+    periods = _build_periods()[:1]
+    periods[0] = periods[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(
+                    slide_id="slide_001",
+                    page_index=1,
+                    vlm_summary="Slide summary",
+                )
+            ]
+        }
+    )
+
     state = execute_strategies(
         {
-            "content_core": ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1]),
+            "content_core": ContentCore(periods=periods, chunks=_build_chunks()[:1]),
             "strategy_plan": StrategyPlan(
                 period_strategy_map={
                     "period_001": ["needs_raw", "summary_only"],
@@ -271,12 +291,15 @@ def test_execute_strategies_injects_raw_transcript_per_strategy(monkeypatch) -> 
         AppSettings(
             llm_model="test-model",
             allow_strategy_raw_transcript=True,
+            allow_strategy_slide_images=True,
         ),
     )
 
     assert len(state["strategy_fragments"]) == 2
     assert raw_strategy.seen_raw_transcripts == ["First part introduction. First part detail."]
     assert summary_only_strategy.seen_raw_transcripts == [None]
+    assert raw_strategy.seen_include_slide_images == [True]
+    assert summary_only_strategy.seen_include_slide_images == [False]
 
 
 def test_render_artifacts_persists_learning_material(tmp_path: Path) -> None:

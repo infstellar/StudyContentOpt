@@ -26,6 +26,7 @@ class AppSettings(BaseSettings):
     app_env: str = "dev"
     log_level: str = "INFO"
     output_dir: Path = Path("artifacts")
+    cache_dir: Path = Path(".cache")
     log_json: bool = False
     log_to_file: bool = True
 
@@ -44,6 +45,7 @@ class AppSettings(BaseSettings):
     default_chunk_target_seconds: int = Field(default=90)
     default_chunk_max_seconds: int = Field(default=3 * 60)
     allow_strategy_raw_transcript: bool = True
+    allow_strategy_slide_images: bool = True
 
     model_config = SettingsConfigDict(
         env_prefix="SCO_",

@@ -14,7 +14,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from study_content_opt.domain.models import Alignment, Chunk, ChunkType, Period, SlideUnit
+from study_content_opt.domain.models import Chunk, ChunkType, Period
 
 Placement = Literal["before_all", "within_period", "after_all"]
 InputScope = Literal["single_period", "all_periods"]
@@ -28,7 +28,8 @@ class ContentCore(BaseModel):
         回答“教什么”这一层问题。
 
     关键输入输出：
-        输入由图状态中的 period/chunk/slide/alignment 四类对象组成，
+        输入由图状态中的 period/chunk 两类稳定对象组成，
+        其中 slide 数据通过 `period.slide_units` 间接可达，
         输出为策略编排和执行阶段共享的统一内容视图。
 
     调用场景：
@@ -37,8 +38,6 @@ class ContentCore(BaseModel):
 
     periods: list[Period] = Field(default_factory=list)
     chunks: list[Chunk] = Field(default_factory=list)
-    slide_units: list[SlideUnit] = Field(default_factory=list)
-    alignments: list[Alignment] = Field(default_factory=list)
 
 
 class ChunkBrief(BaseModel):
@@ -88,7 +87,8 @@ class SinglePeriodStrategyContext(BaseModel):
     """单 period 策略上下文。
 
     作用：
-        为逐 period 执行的教学策略提供该 period 的元信息、摘要和可选原始字幕。
+        为逐 period 执行的教学策略提供该 period 的元信息、摘要、
+        可选原始字幕以及 slide 图片开关标记。
 
     调用场景：
         `input_scope == "single_period"` 的策略在执行时消费该对象。
@@ -97,6 +97,7 @@ class SinglePeriodStrategyContext(BaseModel):
     period: Period
     content_briefs: ContentBriefs
     raw_transcript: str | None = None
+    include_slide_images: bool = False
 
 
 class AllPeriodsStrategyContext(BaseModel):

@@ -9,11 +9,16 @@
 
 from __future__ import annotations
 
+import base64
 from abc import ABC, abstractmethod
 from typing import Protocol, runtime_checkable
 
+from langchain_core.messages import HumanMessage
+from loguru import logger
+
 from study_content_opt.config import AppSettings
-from study_content_opt.providers.llm import build_text_model
+from study_content_opt.io.slides import load_slide_image
+from study_content_opt.providers.llm import build_text_model, build_vision_model
 from study_content_opt.system_a.graphs.assembly.models import (
     AllPeriodsStrategyContext,
     InputScope,
@@ -45,6 +50,7 @@ class TeachingStrategy(Protocol):
     applicability_hint: str
     integration_hint: str
     requires_raw_transcript: bool
+    requires_slide_images: bool
 
     def run(self, context: StrategyContext) -> list[StrategyFragment]:
         """执行策略并返回一个或多个策略片段。"""
@@ -68,6 +74,7 @@ class BaseLLMTeachingStrategy(ABC):
     applicability_hint: str
     integration_hint: str
     requires_raw_transcript: bool = False
+    requires_slide_images: bool = False
 
     def __init__(self, settings: AppSettings) -> None:
         """保存全局配置，供运行时创建模型实例。"""
@@ -88,7 +95,6 @@ class BaseLLMTeachingStrategy(ABC):
         if self.input_scope == "all_periods" and not isinstance(context, AllPeriodsStrategyContext):
             raise TypeError(f"{self.name} requires AllPeriodsStrategyContext.")
 
-        model = build_text_model(self.settings).with_structured_output(LLMStrategyFragmentResponse)
         prompt = build_strategy_execution_prompt(
             strategy_name=self.name,
             description=self.description,
@@ -97,16 +103,109 @@ class BaseLLMTeachingStrategy(ABC):
             task_instruction=self.build_task_instruction(),
             context=context,
         )
-        result = model.invoke(prompt)
         period_id = (
             context.period.period_id
             if isinstance(context, SinglePeriodStrategyContext)
             else None
         )
+        prompt_length = len(prompt)
+        slide_images: list[bytes] = []
+        requested_slide_image_count = 0
+        available_slide_image_count = 0
+        missing_slide_image_units: list[str] = []
+        if isinstance(context, SinglePeriodStrategyContext) and context.include_slide_images:
+            requested_slide_image_count = len(context.period.slide_units)
+            for unit in context.period.slide_units:
+                image_bytes = load_slide_image(unit)
+                if image_bytes is None:
+                    missing_slide_image_units.append(unit.slide_id)
+                    continue
+                slide_images.append(image_bytes)
+            available_slide_image_count = len(slide_images)
+
+        logger.info(
+            "Starting strategy model invocation",
+            strategy_name=self.name,
+            input_scope=self.input_scope,
+            output_placement=self.output_placement,
+            period_id=period_id,
+            prompt_length=prompt_length,
+            requires_raw_transcript=self.requires_raw_transcript,
+            requires_slide_images=self.requires_slide_images,
+            include_raw_transcript=(
+                isinstance(context, SinglePeriodStrategyContext)
+                and context.raw_transcript is not None
+            ),
+            include_slide_images=(
+                isinstance(context, SinglePeriodStrategyContext) and context.include_slide_images
+            ),
+            requested_slide_image_count=requested_slide_image_count,
+            available_slide_image_count=available_slide_image_count,
+            missing_slide_image_count=len(missing_slide_image_units),
+            missing_slide_image_units=missing_slide_image_units[:10],
+        )
+
+        if slide_images:
+            logger.info(
+                "Using vision strategy execution path",
+                strategy_name=self.name,
+                period_id=period_id,
+                prompt_length=prompt_length,
+                image_count=len(slide_images),
+            )
+            model = build_vision_model(self.settings).with_structured_output(
+                LLMStrategyFragmentResponse
+            )
+            content_blocks: list[dict[str, object]] = [{"type": "text", "text": prompt}]
+            for image_bytes in slide_images:
+                encoded = base64.b64encode(image_bytes).decode("ascii")
+                content_blocks.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{encoded}"},
+                    }
+                )
+            logger.info(
+                "Invoking vision model for strategy",
+                strategy_name=self.name,
+                period_id=period_id,
+                content_block_count=len(content_blocks),
+                image_count=len(slide_images),
+            )
+            result = model.invoke([HumanMessage(content=content_blocks)])
+        else:
+            logger.info(
+                "Using text strategy execution path",
+                strategy_name=self.name,
+                period_id=period_id,
+                prompt_length=prompt_length,
+            )
+            model = build_text_model(self.settings).with_structured_output(
+                LLMStrategyFragmentResponse
+            )
+            logger.info(
+                "Invoking text model for strategy",
+                strategy_name=self.name,
+                period_id=period_id,
+                prompt_length=prompt_length,
+            )
+            result = model.invoke(prompt)
+        logger.info(
+            "Received strategy model response",
+            strategy_name=self.name,
+            period_id=period_id,
+            raw_fragment_count=len(result.fragments),
+        )
         fragments: list[StrategyFragment] = []
         for item in result.fragments:
             content = item.content.strip()
             if not content:
+                logger.info(
+                    "Skipping empty strategy fragment",
+                    strategy_name=self.name,
+                    period_id=period_id,
+                    content_type=item.content_type,
+                )
                 continue
             fragments.append(
                 StrategyFragment(
@@ -117,4 +216,11 @@ class BaseLLMTeachingStrategy(ABC):
                     content=content,
                 )
             )
+        logger.info(
+            "Completed strategy execution",
+            strategy_name=self.name,
+            period_id=period_id,
+            fragment_count=len(fragments),
+            content_types=[fragment.content_type for fragment in fragments],
+        )
         return fragments

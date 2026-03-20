@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from loguru import logger
+
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import BoundaryCandidate, Chunk, Period, SubtitleUnit
 from study_content_opt.providers.llm import build_text_model
@@ -47,6 +49,11 @@ def resolve_periods_from_llm(
     subtitle_index = {item.subtitle_id: index for index, item in enumerate(subtitle_units)}
     periods: list[Period] = []
     expected_start_index = 0
+    logger.debug(
+        "Resolving period plan from LLM output",
+        period_item_count=len(period_items),
+        subtitle_count=len(subtitle_units),
+    )
 
     for period_index, item in enumerate(period_items, start=1):
         if (
@@ -73,6 +80,14 @@ def resolve_periods_from_llm(
                 confidence=max(0.0, min(1.0, item.confidence)),
                 subtitle_ids=[subtitle.subtitle_id for subtitle in subtitle_slice],
             )
+        )
+        logger.debug(
+            "Resolved period from LLM output",
+            period_id=periods[-1].period_id,
+            start_subtitle_id=item.start_subtitle_id,
+            end_subtitle_id=item.end_subtitle_id,
+            subtitle_count=len(subtitle_slice),
+            duration_seconds=subtitle_slice[-1].end_ts - subtitle_slice[0].start_ts,
         )
         expected_start_index = end_index + 1
 
@@ -101,7 +116,16 @@ def segment_periods_with_llm(
 
     model = build_text_model(settings).with_structured_output(LLMPeriodResponse)
     prompt = build_period_segmentation_prompt(subtitle_units, candidates)
+    logger.info(
+        "Invoking LLM for period segmentation",
+        subtitle_count=len(subtitle_units),
+        candidate_count=len(candidates),
+    )
     result = model.invoke(prompt)
+    logger.info(
+        "Received LLM period segmentation response",
+        period_item_count=len(result.periods),
+    )
     return resolve_periods_from_llm(result.periods, subtitle_units)
 
 
@@ -129,6 +153,12 @@ def resolve_chunks_from_llm(
     subtitle_index = {item.subtitle_id: index for index, item in enumerate(period_subtitles)}
     chunks: list[Chunk] = []
     expected_start_index = 0
+    logger.debug(
+        "Resolving chunk plan from LLM output",
+        period_id=period.period_id,
+        chunk_item_count=len(chunk_items),
+        subtitle_count=len(period_subtitles),
+    )
 
     for item in chunk_items:
         if (
@@ -156,6 +186,16 @@ def resolve_chunks_from_llm(
                 summary=item.summary.strip() or seed_text[:160],
                 subtitle_ids=[subtitle.subtitle_id for subtitle in subtitle_slice],
             )
+        )
+        logger.debug(
+            "Resolved chunk from LLM output",
+            period_id=period.period_id,
+            chunk_id=chunks[-1].chunk_id,
+            start_subtitle_id=item.start_subtitle_id,
+            end_subtitle_id=item.end_subtitle_id,
+            subtitle_count=len(subtitle_slice),
+            duration_seconds=subtitle_slice[-1].end_ts - subtitle_slice[0].start_ts,
+            chunk_type=str(chunks[-1].chunk_type),
         )
         expected_start_index = end_index + 1
 
@@ -188,7 +228,19 @@ def segment_single_period_chunks_with_llm(
 
     model = build_text_model(settings).with_structured_output(LLMChunkResponse)
     prompt = build_chunk_segmentation_prompt(period, period_subtitles, period_candidates)
+    logger.debug(
+        "Invoking LLM for chunk segmentation",
+        period_id=period.period_id,
+        subtitle_count=len(period_subtitles),
+        candidate_count=len(period_candidates),
+        chunk_offset=chunk_offset,
+    )
     result = model.invoke(prompt)
+    logger.info(
+        "Received LLM chunk segmentation response",
+        period_id=period.period_id,
+        chunk_item_count=len(result.chunks),
+    )
     return resolve_chunks_from_llm(result.chunks, period, period_subtitles, chunk_offset)
 
 
@@ -212,6 +264,11 @@ def segment_chunks_with_llm(
 
     candidate_lookup = {candidate.subtitle_id: candidate for candidate in candidates}
     all_chunks: list[Chunk] = []
+    logger.debug(
+        "Starting multi-period chunk segmentation",
+        period_count=len(periods),
+        candidate_count=len(candidates),
+    )
     for period in periods:
         period_subtitles = [subtitle_lookup[item_id] for item_id in period.subtitle_ids]
         period_candidates = [
@@ -219,6 +276,13 @@ def segment_chunks_with_llm(
             for item in period_subtitles
             if item.subtitle_id in candidate_lookup
         ]
+        logger.debug(
+            "Segmenting chunks for period",
+            period_id=period.period_id,
+            subtitle_count=len(period_subtitles),
+            candidate_count=len(period_candidates),
+            existing_chunk_count=len(all_chunks),
+        )
         all_chunks.extend(
             segment_single_period_chunks_with_llm(
                 period=period,
@@ -228,4 +292,8 @@ def segment_chunks_with_llm(
                 chunk_offset=len(all_chunks),
             )
         )
+    logger.info(
+        "Finished multi-period chunk segmentation",
+        total_chunk_count=len(all_chunks),
+    )
     return all_chunks

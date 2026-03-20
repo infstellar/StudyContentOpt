@@ -33,6 +33,12 @@ def normalize_strategy_plan(
 
     valid_period_ids = {period.period_id for period in content_core.periods}
     period_strategy_map = {period.period_id: [] for period in content_core.periods}
+    logger.info(
+        "Normalizing strategy plan",
+        raw_period_assignment_count=len(response.period_assignments),
+        raw_global_strategy_count=len(response.global_strategy_names),
+        valid_period_count=len(valid_period_ids),
+    )
 
     for assignment in response.period_assignments:
         if assignment.period_id not in valid_period_ids:
@@ -79,6 +85,12 @@ def normalize_strategy_plan(
         for period in content_core.periods:
             period_strategy_map[period.period_id] = ["statement"]
 
+    logger.info(
+        "Normalized strategy plan",
+        assigned_period_count=sum(1 for names in period_strategy_map.values() if names),
+        total_period_strategy_count=sum(len(names) for names in period_strategy_map.values()),
+        global_strategy_count=len(global_strategy_names),
+    )
     return StrategyPlan(
         period_strategy_map=period_strategy_map,
         global_strategy_names=global_strategy_names,
@@ -97,11 +109,22 @@ def plan_strategies_with_llm(
     period_brief_text = "\n\n".join(
         render_period_brief(item) for item in build_period_briefs(content_core)
     ) or "无 period 摘要。"
+    logger.info(
+        "Invoking LLM for strategy orchestration",
+        period_count=len(content_core.periods),
+        chunk_count=len(content_core.chunks),
+        strategy_count=len(registry.names()),
+    )
     prompt = build_orchestration_prompt(
         period_brief_text=period_brief_text,
         strategy_catalog_text=registry.build_catalog_for_prompt(),
     )
     response = model.invoke(prompt)
+    logger.info(
+        "Received LLM strategy orchestration response",
+        period_assignment_count=len(response.period_assignments),
+        global_strategy_count=len(response.global_strategy_names),
+    )
     return normalize_strategy_plan(
         content_core=content_core,
         registry=registry,
