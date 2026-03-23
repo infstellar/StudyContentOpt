@@ -14,6 +14,7 @@ from loguru import logger
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import BoundaryCandidate, Chunk, Period, SubtitleUnit
 from study_content_opt.providers.llm import build_text_model
+from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
 from study_content_opt.system_a.graphs.segmentation.heuristics import normalize_chunk_type
 from study_content_opt.system_a.graphs.segmentation.prompts import (
     build_chunk_segmentation_prompt,
@@ -114,14 +115,23 @@ def segment_periods_with_llm(
         `segment_periods()` 在启用 LLM 时调用。
     """
 
-    model = build_text_model(settings).with_structured_output(LLMPeriodResponse)
     prompt = build_period_segmentation_prompt(subtitle_units, candidates)
     logger.info(
         "Invoking LLM for period segmentation",
         subtitle_count=len(subtitle_units),
         candidate_count=len(candidates),
     )
-    result = model.invoke(prompt)
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMPeriodResponse,
+        model_factory=build_text_model,
+        invoke_input=prompt,
+        operation_name="period_segmentation",
+        model_role="text",
+        cache_input_payload={
+            "prompt": prompt,
+        },
+    )
     logger.info(
         "Received LLM period segmentation response",
         period_item_count=len(result.periods),
@@ -226,7 +236,6 @@ def segment_single_period_chunks_with_llm(
         `segment_chunks_with_llm()` 遍历每个 period 时调用。
     """
 
-    model = build_text_model(settings).with_structured_output(LLMChunkResponse)
     prompt = build_chunk_segmentation_prompt(period, period_subtitles, period_candidates)
     logger.debug(
         "Invoking LLM for chunk segmentation",
@@ -235,7 +244,18 @@ def segment_single_period_chunks_with_llm(
         candidate_count=len(period_candidates),
         chunk_offset=chunk_offset,
     )
-    result = model.invoke(prompt)
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMChunkResponse,
+        model_factory=build_text_model,
+        invoke_input=prompt,
+        operation_name="chunk_segmentation",
+        model_role="text",
+        cache_input_payload={
+            "period_id": period.period_id,
+            "prompt": prompt,
+        },
+    )
     logger.info(
         "Received LLM chunk segmentation response",
         period_id=period.period_id,

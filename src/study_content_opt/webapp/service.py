@@ -1,0 +1,301 @@
+"""渲染层产物读取与 DTO 适配服务模块。
+
+作用：
+    读取 `artifacts` 目录中的学习材料 JSON，
+    并把原始产物转换成前端直接可用的 viewer DTO。
+
+调用场景：
+    FastAPI 路由在返回材料列表、详情和资源文件时会复用这里的服务。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from urllib.parse import quote
+
+from fastapi import HTTPException, status
+
+from study_content_opt.system_a.graphs.assembly.models import LearningMaterial
+from study_content_opt.webapp.models import (
+    InteractionContext,
+    ViewerMaterial,
+    ViewerMaterialSummary,
+    ViewerPeriod,
+    ViewerSection,
+    ViewerSlide,
+)
+
+
+class ArtifactMaterialService:
+    """离线产物读取服务。
+
+    作用：
+        统一封装材料列表扫描、单个材料读取、viewer DTO 组装和静态资源路径解析。
+
+    核心字段含义：
+        `artifacts_dir` 指向学习材料产物根目录；
+        `project_root` 用于把相对路径资源解析到仓库范围内，避免前端拿到不可访问的本地路径。
+
+    调用场景：
+        FastAPI 应用启动后创建一个服务实例，并在每次请求中复用。
+    """
+
+    def __init__(self, *, artifacts_dir: Path, project_root: Path) -> None:
+        """初始化产物读取服务。
+
+        作用：
+            保存产物根目录和仓库根目录，作为后续所有读取与路径校验的基础。
+
+        关键输入输出：
+            输入为两个目录路径；输出为完成初始化的服务对象。
+
+        调用场景：
+            `create_webapp()` 在应用启动时调用一次。
+        """
+
+        self.artifacts_dir = artifacts_dir.resolve()
+        self.project_root = project_root.resolve()
+
+    def list_materials(self) -> list[ViewerMaterialSummary]:
+        """扫描可用学习材料列表。
+
+        作用：
+            遍历产物根目录下的 `learning_material.json` 文件，
+            并返回适合前端列表页展示的轻量摘要。
+
+        关键输入输出：
+            无显式输入；输出为按 key 排序的材料摘要列表。
+
+        调用场景：
+            材料列表接口调用。
+        """
+
+        material_paths = sorted(self.artifacts_dir.rglob("learning_material.json"))
+        summaries: list[ViewerMaterialSummary] = []
+        for material_path in material_paths:
+            key = material_path.parent.relative_to(self.artifacts_dir).as_posix()
+            learning_material = self._load_learning_material(material_path)
+            summaries.append(
+                ViewerMaterialSummary(
+                    key=key,
+                    title=learning_material.title,
+                    period_count=len(learning_material.content_core.periods),
+                    section_count=len(learning_material.sections),
+                )
+            )
+        return summaries
+
+    def load_viewer_material(self, material_key: str) -> ViewerMaterial:
+        """读取单个材料并转换为 viewer DTO。
+
+        作用：
+            根据材料 key 加载原始学习材料对象，并输出按阅读页面组织好的详情结构。
+
+        关键输入输出：
+            输入为材料 key；输出为一个 `ViewerMaterial`。
+
+        调用场景：
+            材料详情接口调用。
+        """
+
+        material_path = self._resolve_material_json_path(material_key)
+        learning_material = self._load_learning_material(material_path)
+        sections_by_period_id = self._group_sections_by_period(learning_material)
+        before_all_sections = [
+            self._build_viewer_section(
+                section=section,
+                material_id=learning_material.material_id,
+            )
+            for section in learning_material.sections
+            if section.placement == "before_all"
+        ]
+        after_all_sections = [
+            self._build_viewer_section(
+                section=section,
+                material_id=learning_material.material_id,
+            )
+            for section in learning_material.sections
+            if section.placement == "after_all"
+        ]
+        periods = [
+            ViewerPeriod(
+                period_id=period.period_id,
+                title=period.title,
+                teaching_goal=period.teaching_goal,
+                topic_tags=list(period.topic_tags),
+                sections=[
+                    self._build_viewer_section(
+                        section=section,
+                        material_id=learning_material.material_id,
+                    )
+                    for section in sections_by_period_id.get(period.period_id, [])
+                ],
+                slides=[
+                    self._build_viewer_slide(
+                        period_id=period.period_id,
+                        material_id=learning_material.material_id,
+                        slide_index=slide_index,
+                        slide_unit=slide_unit,
+                    )
+                    for slide_index, slide_unit in enumerate(period.slide_units)
+                ],
+            )
+            for period in learning_material.content_core.periods
+        ]
+        return ViewerMaterial(
+            material_key=material_key,
+            material_id=learning_material.material_id,
+            title=learning_material.title,
+            before_all_sections=before_all_sections,
+            periods=periods,
+            after_all_sections=after_all_sections,
+            source_coverage=dict(learning_material.source_coverage),
+            generation_metadata=dict(learning_material.generation_metadata),
+        )
+
+    def load_raw_material(self, material_key: str) -> dict[str, object]:
+        """读取单个材料的原始 JSON。
+
+        作用：
+            返回未做 viewer DTO 适配的原始学习材料内容，便于调试和对照。
+
+        关键输入输出：
+            输入为材料 key；输出为 JSON 对象字典。
+
+        调用场景：
+            原始材料调试接口调用。
+        """
+
+        material_path = self._resolve_material_json_path(material_key)
+        return json.loads(material_path.read_text(encoding="utf-8"))
+
+    def resolve_asset_path(self, asset_path: str) -> Path:
+        """把资源路径字符串解析为仓库内安全文件路径。
+
+        作用：
+            支持前端通过相对路径访问图片或源文件，同时阻止越界访问仓库外路径。
+
+        关键输入输出：
+            输入为资源路径字符串；输出为经过校验的绝对路径。
+
+        调用场景：
+            资源文件接口调用。
+        """
+
+        candidate = Path(asset_path)
+        resolved = candidate if candidate.is_absolute() else (self.project_root / candidate)
+        resolved = resolved.resolve()
+        if not resolved.is_relative_to(self.project_root):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Asset path must stay within the project root.",
+            )
+        if not resolved.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Asset file not found.",
+            )
+        return resolved
+
+    def _resolve_material_json_path(self, material_key: str) -> Path:
+        """把材料 key 解析为 JSON 文件路径。"""
+
+        candidate = (self.artifacts_dir / material_key / "learning_material.json").resolve()
+        if not candidate.is_relative_to(self.artifacts_dir):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Material key must stay within the artifacts directory.",
+            )
+        if not candidate.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Learning material not found.",
+            )
+        return candidate
+
+    def _load_learning_material(self, material_path: Path) -> LearningMaterial:
+        """读取并校验单个学习材料文件。"""
+
+        return LearningMaterial.model_validate_json(material_path.read_text(encoding="utf-8"))
+
+    def _group_sections_by_period(self, learning_material: LearningMaterial) -> dict[str, list]:
+        """按 period 把正文段落归组。"""
+
+        grouped: dict[str, list] = {}
+        for section in learning_material.sections:
+            if section.placement != "within_period" or section.period_id is None:
+                continue
+            grouped.setdefault(section.period_id, []).append(section)
+        return grouped
+
+    def _build_viewer_section(self, *, section, material_id: str) -> ViewerSection:
+        """把原始 section 转换为 viewer section。"""
+
+        renderer_type = (
+            "raw_material_restatement"
+            if section.source_tag == "raw_material_restatement"
+            else "markdown_default"
+        )
+        return ViewerSection(
+            section_id=section.section_id,
+            period_id=section.period_id,
+            placement=section.placement,
+            order=section.order,
+            content=section.content,
+            renderer_type=renderer_type,
+            default_collapsed=section.source_tag == "raw_material_restatement",
+            source_tag=section.source_tag,
+            content_type=section.content_type,
+            interaction_context=InteractionContext(
+                material_id=material_id,
+                period_id=section.period_id,
+                section_id=section.section_id,
+                anchor_type="section",
+            ),
+        )
+
+    def _build_viewer_slide(
+        self,
+        *,
+        period_id: str,
+        material_id: str,
+        slide_index: int,
+        slide_unit,
+    ) -> ViewerSlide:
+        """把原始 slide 转换为 viewer slide。"""
+
+        slide_instance_id = f"{period_id}:{slide_unit.slide_id}:{slide_index}"
+        return ViewerSlide(
+            slide_instance_id=slide_instance_id,
+            period_id=period_id,
+            slide_id=slide_unit.slide_id,
+            page_index=slide_unit.page_index,
+            image_url=self._build_asset_url(slide_unit.image_path),
+            source_file_url=self._build_asset_url(slide_unit.source_path),
+            slide_type=slide_unit.slide_type,
+            visual_content_type=str(slide_unit.visual_content_type),
+            extracted_text=slide_unit.extracted_text,
+            vlm_summary=slide_unit.vlm_summary,
+            visual_entities=list(slide_unit.visual_entities),
+            formula_notes=list(slide_unit.formula_notes),
+            interaction_context=InteractionContext(
+                material_id=material_id,
+                period_id=period_id,
+                slide_instance_id=slide_instance_id,
+                slide_id=slide_unit.slide_id,
+                anchor_type="slide",
+            ),
+        )
+
+    def _build_asset_url(self, path_value: Path | None) -> str | None:
+        """把本地路径转换成前端可访问的资源 URL。"""
+
+        if path_value is None:
+            return None
+        if path_value.is_absolute():
+            relative_path = path_value.resolve().relative_to(self.project_root)
+        else:
+            relative_path = path_value
+        return f"/api/assets?path={quote(relative_path.as_posix())}"
+

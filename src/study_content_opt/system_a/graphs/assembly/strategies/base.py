@@ -17,8 +17,10 @@ from langchain_core.messages import HumanMessage
 from loguru import logger
 
 from study_content_opt.config import AppSettings
+from study_content_opt.domain.models import SlideVisualContentType
 from study_content_opt.io.slides import load_slide_image
 from study_content_opt.providers.llm import build_text_model, build_vision_model
+from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
 from study_content_opt.system_a.graphs.assembly.models import (
     AllPeriodsStrategyContext,
     InputScope,
@@ -102,6 +104,7 @@ class BaseLLMTeachingStrategy(ABC):
             source_tag=self.source_tag,
             task_instruction=self.build_task_instruction(),
             context=context,
+            style_instruction=self.settings.llm_writing_style_prompt,
         )
         period_id = (
             context.period.period_id
@@ -111,11 +114,17 @@ class BaseLLMTeachingStrategy(ABC):
         prompt_length = len(prompt)
         slide_images: list[bytes] = []
         requested_slide_image_count = 0
+        eligible_slide_image_count = 0
         available_slide_image_count = 0
+        skipped_text_only_slide_units: list[str] = []
         missing_slide_image_units: list[str] = []
         if isinstance(context, SinglePeriodStrategyContext) and context.include_slide_images:
             requested_slide_image_count = len(context.period.slide_units)
             for unit in context.period.slide_units:
+                if unit.visual_content_type != SlideVisualContentType.GRAPHIC_RICH:
+                    skipped_text_only_slide_units.append(unit.slide_id)
+                    continue
+                eligible_slide_image_count += 1
                 image_bytes = load_slide_image(unit)
                 if image_bytes is None:
                     missing_slide_image_units.append(unit.slide_id)
@@ -140,7 +149,10 @@ class BaseLLMTeachingStrategy(ABC):
                 isinstance(context, SinglePeriodStrategyContext) and context.include_slide_images
             ),
             requested_slide_image_count=requested_slide_image_count,
+            eligible_slide_image_count=eligible_slide_image_count,
             available_slide_image_count=available_slide_image_count,
+            skipped_text_only_slide_count=len(skipped_text_only_slide_units),
+            skipped_text_only_slide_units=skipped_text_only_slide_units[:10],
             missing_slide_image_count=len(missing_slide_image_units),
             missing_slide_image_units=missing_slide_image_units[:10],
         )
@@ -152,9 +164,6 @@ class BaseLLMTeachingStrategy(ABC):
                 period_id=period_id,
                 prompt_length=prompt_length,
                 image_count=len(slide_images),
-            )
-            model = build_vision_model(self.settings).with_structured_output(
-                LLMStrategyFragmentResponse
             )
             content_blocks: list[dict[str, object]] = [{"type": "text", "text": prompt}]
             for image_bytes in slide_images:
@@ -172,7 +181,20 @@ class BaseLLMTeachingStrategy(ABC):
                 content_block_count=len(content_blocks),
                 image_count=len(slide_images),
             )
-            result = model.invoke([HumanMessage(content=content_blocks)])
+            result = invoke_structured_output_with_cache(
+                settings=self.settings,
+                schema=LLMStrategyFragmentResponse,
+                model_factory=build_vision_model,
+                invoke_input=[HumanMessage(content=content_blocks)],
+                operation_name=f"strategy_execution_vision_{self.name}",
+                model_role="vision",
+                cache_input_payload={
+                    "strategy_name": self.name,
+                    "period_id": period_id,
+                    "prompt": prompt,
+                    "slide_images": slide_images,
+                },
+            )
         else:
             logger.info(
                 "Using text strategy execution path",
@@ -180,16 +202,25 @@ class BaseLLMTeachingStrategy(ABC):
                 period_id=period_id,
                 prompt_length=prompt_length,
             )
-            model = build_text_model(self.settings).with_structured_output(
-                LLMStrategyFragmentResponse
-            )
             logger.info(
                 "Invoking text model for strategy",
                 strategy_name=self.name,
                 period_id=period_id,
                 prompt_length=prompt_length,
             )
-            result = model.invoke(prompt)
+            result = invoke_structured_output_with_cache(
+                settings=self.settings,
+                schema=LLMStrategyFragmentResponse,
+                model_factory=build_text_model,
+                invoke_input=prompt,
+                operation_name=f"strategy_execution_text_{self.name}",
+                model_role="text",
+                cache_input_payload={
+                    "strategy_name": self.name,
+                    "period_id": period_id,
+                    "prompt": prompt,
+                },
+            )
         logger.info(
             "Received strategy model response",
             strategy_name=self.name,

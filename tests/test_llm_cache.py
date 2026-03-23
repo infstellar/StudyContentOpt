@@ -1,0 +1,276 @@
+"""LLM 调用缓存行为测试模块。
+
+作用：
+    验证统一 LLM 缓存层在文本结构化调用和多模态策略调用中都能稳定命中。
+
+调用场景：
+    作为 providers 层缓存改造后的最小回归测试，在 `pytest` 中执行。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from study_content_opt.config import AppSettings
+from study_content_opt.domain.models import (
+    Chunk,
+    ChunkType,
+    Period,
+    SlideUnit,
+    SlideVisualContentType,
+    SubtitleUnit,
+)
+from study_content_opt.system_a.graphs.assembly.composition import (
+    compose_within_period_fragments_with_llm,
+)
+from study_content_opt.system_a.graphs.assembly.context_builders import build_single_period_context
+from study_content_opt.system_a.graphs.assembly.models import StrategyFragment
+from study_content_opt.system_a.graphs.assembly.schemas import (
+    LLMComposedSectionResponse,
+    LLMStrategyFragmentResponse,
+)
+from study_content_opt.system_a.graphs.assembly.strategies.base import BaseLLMTeachingStrategy
+from study_content_opt.system_a.graphs.assembly.strategies.registry import (
+    build_default_strategy_registry,
+)
+
+
+class _FakeTextModel:
+    """最小文本模型桩对象。
+
+    作用：
+        模拟 `with_structured_output().invoke()` 调用链，并记录真实调用次数。
+
+    调用场景：
+        文本缓存命中测试通过 monkeypatch 注入该对象。
+    """
+
+    def __init__(self) -> None:
+        """初始化文本模型调用计数。"""
+
+        self.invoke_calls = 0
+
+    def with_structured_output(self, schema):
+        """保持与 LangChain 接口一致并返回自身。"""
+
+        return self
+
+    def invoke(self, prompt: str) -> LLMComposedSectionResponse:
+        """返回固定的结构化润色结果。"""
+
+        self.invoke_calls += 1
+        return LLMComposedSectionResponse(
+            sections=[
+                {
+                    "content": f"缓存命中文本结果：{prompt[:12]}",
+                    "fused": True,
+                    "source_strategy": "statement",
+                    "source_tag": "cached",
+                    "content_type": "正文",
+                }
+            ]
+        )
+
+
+class _FakeVisionModel:
+    """最小视觉模型桩对象。
+
+    作用：
+        模拟带结构化输出的多模态模型，并记录真实调用次数。
+
+    调用场景：
+        多模态策略缓存命中测试通过 monkeypatch 注入该对象。
+    """
+
+    def __init__(self) -> None:
+        """初始化视觉模型调用计数。"""
+
+        self.invoke_calls = 0
+
+    def with_structured_output(self, schema):
+        """保持与 LangChain 接口一致并返回自身。"""
+
+        return self
+
+    def invoke(self, messages) -> LLMStrategyFragmentResponse:
+        """返回固定的策略片段结果。"""
+
+        self.invoke_calls += 1
+        return LLMStrategyFragmentResponse(
+            fragments=[
+                {
+                    "content_type": "讲解",
+                    "content": "缓存命中的多模态策略结果。",
+                }
+            ]
+        )
+
+
+class _VisionCacheStrategy(BaseLLMTeachingStrategy):
+    """用于验证多模态缓存命中的最小策略实现。"""
+
+    name = "vision_cache_strategy"
+    input_scope = "single_period"
+    output_placement = "within_period"
+    source_tag = "test"
+    description = "test"
+    applicability_hint = "test"
+    integration_hint = "test"
+    requires_slide_images = True
+
+    def build_task_instruction(self) -> str:
+        """返回最小任务说明。"""
+
+        return "生成缓存测试内容。"
+
+
+def _build_period() -> Period:
+    """构造最小 period 样本。"""
+
+    return Period(
+        period_id="period_001",
+        start_ts=0.0,
+        end_ts=20.0,
+        title="第一段",
+        teaching_goal="介绍核心概念",
+        boundary_reason="test",
+        confidence=0.9,
+        subtitle_ids=["sub_0001", "sub_0002"],
+    )
+
+
+def _build_chunk() -> Chunk:
+    """构造与 period 对应的最小 chunk 样本。"""
+
+    return Chunk(
+        chunk_id="chunk_0001",
+        period_id="period_001",
+        start_ts=0.0,
+        end_ts=20.0,
+        chunk_type=ChunkType.OVERVIEW,
+        micro_topic="概念引入",
+        speaker_intent="introduce",
+        summary="介绍核心概念。",
+        subtitle_ids=["sub_0001", "sub_0002"],
+    )
+
+
+def _build_subtitles() -> list[SubtitleUnit]:
+    """构造与样本 period 对应的字幕对象。"""
+
+    return [
+        SubtitleUnit(
+            subtitle_id="sub_0001",
+            start_ts=0.0,
+            end_ts=10.0,
+            text="First part introduction.",
+            raw_index=0,
+        ),
+        SubtitleUnit(
+            subtitle_id="sub_0002",
+            start_ts=10.0,
+            end_ts=20.0,
+            text="First part detail.",
+            raw_index=1,
+        ),
+    ]
+
+
+def test_text_llm_cache_hits_without_rebuilding_model(monkeypatch, tmp_path: Path) -> None:
+    """相同文本输入的第二次调用应直接命中缓存。"""
+
+    fake_model = _FakeTextModel()
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_period()
+    registry = build_default_strategy_registry(settings)
+    fragments = [
+        StrategyFragment(
+            strategy_name="statement",
+            period_id=period.period_id,
+            content_type="正文",
+            source_tag="test",
+            content="这是一个需要润色的片段。",
+        )
+    ]
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.build_text_model",
+        lambda settings: fake_model,
+    )
+
+    first_sections = compose_within_period_fragments_with_llm(
+        period=period,
+        fragments=fragments,
+        registry=registry,
+        settings=settings,
+    )
+
+    assert fake_model.invoke_calls == 1
+    assert first_sections[0].content.startswith("缓存命中文本结果")
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.build_text_model",
+        lambda settings: pytest.fail("缓存命中时不应再次构建文本模型"),
+    )
+
+    second_sections = compose_within_period_fragments_with_llm(
+        period=period,
+        fragments=fragments,
+        registry=registry,
+        settings=settings,
+    )
+
+    assert second_sections[0].content == first_sections[0].content
+
+
+def test_vision_llm_cache_hits_without_rebuilding_model(monkeypatch, tmp_path: Path) -> None:
+    """相同多模态输入的第二次策略执行应直接命中缓存。"""
+
+    fake_model = _FakeVisionModel()
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_period().model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(
+                    slide_id="slide_001",
+                    page_index=1,
+                    extracted_text="Graphic slide",
+                    visual_content_type=SlideVisualContentType.GRAPHIC_RICH,
+                    image_path=tmp_path / "slide_001.png",
+                )
+            ]
+        }
+    )
+    context = build_single_period_context(
+        period=period,
+        chunks=[_build_chunk()],
+        subtitle_lookup={item.subtitle_id: item for item in _build_subtitles()},
+        include_raw_transcript=False,
+        include_slide_images=True,
+    )
+    strategy = _VisionCacheStrategy(settings)
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.strategies.base.build_vision_model",
+        lambda settings: fake_model,
+    )
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.strategies.base.load_slide_image",
+        lambda unit: b"same-image-bytes",
+    )
+
+    first_fragments = strategy.run(context)
+
+    assert fake_model.invoke_calls == 1
+    assert first_fragments[0].content == "缓存命中的多模态策略结果。"
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.strategies.base.build_vision_model",
+        lambda settings: pytest.fail("缓存命中时不应再次构建视觉模型"),
+    )
+
+    second_fragments = strategy.run(context)
+
+    assert second_fragments[0].content == first_fragments[0].content

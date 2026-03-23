@@ -53,3 +53,26 @@ class LLMComposedSectionResponse(BaseModel):
     """LLM-B 润色器的结构化输出。"""
 
     sections: list[LLMComposedSectionItem] = Field(default_factory=list)
+
+
+class LLMRawMaterialSubtitleCoverageItem(BaseModel):
+    """单条字幕引用覆盖项。"""
+
+    subtitle_id: str
+    explanation: str | None = None
+    omission_reason: str | None = None
+
+
+class LLMRawMaterialSlideCoverageItem(BaseModel):
+    """单页 PPT 引用覆盖项。"""
+
+    slide_id: str
+    explanation: str | None = None
+    omission_reason: str | None = None
+
+
+class LLMRawMaterialRestatementResponse(BaseModel):
+    """原始课程资料重述策略的结构化输出。"""
+
+    subtitle_coverages: list[LLMRawMaterialSubtitleCoverageItem] = Field(default_factory=list)
+    slide_coverages: list[LLMRawMaterialSlideCoverageItem] = Field(default_factory=list)

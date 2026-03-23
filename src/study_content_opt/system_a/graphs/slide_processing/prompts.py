@@ -41,8 +41,12 @@ slide 元信息：
 2. `visual_entities` 只列关键实体，如概念名、图表名、坐标轴、变量名、关键词。
 3. `formula_notes` 只列应保留的数学公式，优先使用 LaTeX。
 4. `slide_type` 从 title/content/diagram/formula/example/summary/other 中选择最贴近的一类。
-5. `confidence` 返回 0 到 1 的小数。
-6. 只根据图片和给定文本层作答，不要臆造页面里不存在的内容。
+5. `visual_content_type` 只能从 text_only/graphic_rich 中二选一：
+   - `text_only`：页面主要由标题、段落、项目符号、表格、公式或简单排版构成，文本层和文字摘要已经足以表达主要信息。
+   - `graphic_rich`：页面包含图形、示意图、流程图、关系图、坐标图、几何图、电路图、结构图等，视觉布局或图形本身对理解有关键作用。
+   - 如果只是普通文字排版或公式展示，而不是依赖图形关系表达含义，优先选择 `text_only`。
+6. `confidence` 返回 0 到 1 的小数。
+7. 只根据图片和给定文本层作答，不要臆造页面里不存在的内容。
 """.strip()
 
 

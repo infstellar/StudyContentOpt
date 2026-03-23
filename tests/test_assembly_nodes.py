@@ -10,7 +10,11 @@
 
 from __future__ import annotations
 
+import base64
+import time
 from pathlib import Path
+
+from langchain_core.messages import HumanMessage
 
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import (
@@ -18,6 +22,7 @@ from study_content_opt.domain.models import (
     ChunkType,
     Period,
     SlideUnit,
+    SlideVisualContentType,
     SubtitleUnit,
 )
 from study_content_opt.system_a.graphs.assembly.context_builders import build_single_period_context
@@ -29,17 +34,29 @@ from study_content_opt.system_a.graphs.assembly.models import (
 )
 from study_content_opt.system_a.graphs.assembly.nodes import (
     build_content_core,
+    compose_fragments,
     execute_strategies,
     render_artifacts,
 )
 from study_content_opt.system_a.graphs.assembly.orchestration import normalize_strategy_plan
+from study_content_opt.system_a.graphs.assembly.prompts import (
+    build_raw_material_restatement_prompt,
+    build_strategy_execution_prompt,
+    build_within_period_composition_prompt,
+)
 from study_content_opt.system_a.graphs.assembly.schemas import (
     LLMPeriodStrategyAssignment,
+    LLMRawMaterialRestatementResponse,
+    LLMStrategyFragmentResponse,
     LLMStrategyPlanResponse,
 )
+from study_content_opt.system_a.graphs.assembly.strategies.base import BaseLLMTeachingStrategy
 from study_content_opt.system_a.graphs.assembly.strategies.registry import (
     StrategyRegistry,
     build_default_strategy_registry,
+)
+from study_content_opt.system_a.graphs.assembly.strategies.raw_material_restatement import (
+    RawMaterialRestatementStrategy,
 )
 
 
@@ -175,6 +192,76 @@ class _RecordingSinglePeriodStrategy:
         ]
 
 
+class _RecordingVisionModel:
+    """记录多模态消息内容块的最小视觉模型桩对象。"""
+
+    def __init__(self) -> None:
+        self.last_messages = None
+
+    def with_structured_output(self, schema):
+        return self
+
+    def invoke(self, messages):
+        self.last_messages = messages
+        return LLMStrategyFragmentResponse(
+            fragments=[
+                {
+                    "content_type": "测试片段",
+                    "content": "测试内容。",
+                }
+            ]
+        )
+
+
+class _ImageAwareStrategy(BaseLLMTeachingStrategy):
+    """用于验证视觉类 slide 过滤逻辑的最小策略实现。"""
+
+    name = "image_aware"
+    input_scope = "single_period"
+    output_placement = "within_period"
+    source_tag = "test"
+    description = "test"
+    applicability_hint = "test"
+    integration_hint = "test"
+    requires_slide_images = True
+
+    def build_task_instruction(self) -> str:
+        return "生成测试内容。"
+
+
+class _DelayedSinglePeriodStrategy:
+    """用于验证并行执行后仍保持结果顺序的最小策略桩。"""
+
+    input_scope = "single_period"
+    output_placement = "within_period"
+    source_tag = "test"
+    description = "test"
+    applicability_hint = "test"
+    integration_hint = "test"
+    requires_raw_transcript = False
+    requires_slide_images = False
+
+    def __init__(self, *, name: str, delay_by_period_id: dict[str, float]) -> None:
+        """保存策略名和不同 period 的延迟配置。"""
+
+        self.name = name
+        self.delay_by_period_id = delay_by_period_id
+
+    def run(self, context) -> list[StrategyFragment]:
+        """按配置制造乱序完成，再返回可识别的片段内容。"""
+
+        time.sleep(self.delay_by_period_id.get(context.period.period_id, 0.0))
+        return [
+            StrategyFragment(
+                strategy_name=self.name,
+                period_id=context.period.period_id,
+                content_type="测试片段",
+                source_tag=self.source_tag,
+                content=f"{self.name}:{context.period.period_id}",
+            )
+        ]
+
+
 def test_build_content_core_collects_stable_outputs() -> None:
     """内容内核节点应只保留 period/chunk 两类稳定输出。"""
 
@@ -205,7 +292,7 @@ def test_build_content_core_collects_stable_outputs() -> None:
 
 
 def test_normalize_strategy_plan_separates_period_and_global_assignments() -> None:
-    """编排结果清洗时应正确过滤作用域不匹配的策略。"""
+    """编排结果清洗时应过滤无效项，并为每个 period 补齐必选重述策略。"""
 
     registry = build_default_strategy_registry(AppSettings(llm_model="test-model"))
     plan = normalize_strategy_plan(
@@ -222,9 +309,12 @@ def test_normalize_strategy_plan_separates_period_and_global_assignments() -> No
         ),
     )
 
-    assert plan.period_strategy_map["period_001"] == ["statement"]
-    assert plan.period_strategy_map["period_002"] == []
-    assert plan.global_strategy_names == ["overview"]
+    assert plan.period_strategy_map["period_001"] == [
+        "raw_material_restatement",
+        "statement",
+    ]
+    assert plan.period_strategy_map["period_002"] == ["raw_material_restatement"]
+    assert plan.global_strategy_names == []
 
 
 def test_build_single_period_context_can_include_raw_transcript() -> None:
@@ -243,7 +333,84 @@ def test_build_single_period_context_can_include_raw_transcript() -> None:
     )
 
     assert context.raw_transcript == "First part introduction. First part detail."
+    assert [item.subtitle_id for item in context.subtitle_units] == ["sub_0001", "sub_0002"]
     assert context.include_slide_images is True
+
+
+def test_raw_material_restatement_strategy_renders_quote_blocks_and_omissions(
+    monkeypatch,
+) -> None:
+    """原始资料重述策略应把结构化覆盖结果渲染成引用块，并自动补遗漏说明。"""
+
+    period = _build_periods()[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(
+                    slide_id="slide_001",
+                    page_index=1,
+                    vlm_summary="第一页在介绍核心概念。",
+                    extracted_text="Core concept",
+                ),
+                SlideUnit(
+                    slide_id="slide_002",
+                    page_index=2,
+                    vlm_summary="第二页是一个过渡页。",
+                    extracted_text="Transition",
+                ),
+            ]
+        }
+    )
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    context = build_single_period_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+    strategy = RawMaterialRestatementStrategy(
+        AppSettings(
+            llm_model="test-model",
+            llm_cache_enabled=False,
+        )
+    )
+
+    def _fake_invoke(**kwargs):
+        return LLMRawMaterialRestatementResponse(
+            subtitle_coverages=[
+                {
+                    "subtitle_id": "sub_0001",
+                    "explanation": "这里在解释老师如何引出核心概念。",
+                },
+                {
+                    "subtitle_id": "sub_0002",
+                    "omission_reason": "这条与上一条高度重复，略去单独展开。",
+                },
+            ],
+            slide_coverages=[
+                {
+                    "slide_id": "slide_001",
+                    "explanation": "这一页用来配合老师定义核心概念。",
+                }
+            ],
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.strategies.raw_material_restatement.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    fragments = strategy.run(context)
+
+    assert len(fragments) == 1
+    content = fragments[0].content
+    assert "### 原始课程资料重述" in content
+    assert "> [字幕 sub_0001 | 00:00-00:10] First part introduction." in content
+    assert "这里在解释老师如何引出核心概念。" in content
+    assert "_未展开原因：这条与上一条高度重复，略去单独展开。_" in content
+    assert "> [PPT 第 1 页 | slide_001]" in content
+    assert "这一页用来配合老师定义核心概念。" in content
+    assert "- PPT 第 2 页 `slide_002`：模型未返回该 PPT 页的解释或略讲原因，已自动标记为遗漏。" in content
 
 
 def test_execute_strategies_injects_raw_transcript_per_strategy(monkeypatch) -> None:
@@ -300,6 +467,164 @@ def test_execute_strategies_injects_raw_transcript_per_strategy(monkeypatch) -> 
     assert summary_only_strategy.seen_raw_transcripts == [None]
     assert raw_strategy.seen_include_slide_images == [True]
     assert summary_only_strategy.seen_include_slide_images == [False]
+
+
+def test_execute_strategies_preserves_fragment_order_when_parallel(monkeypatch) -> None:
+    """并行执行 single-period 策略后，片段顺序仍应与原串行顺序一致。"""
+
+    slow_strategy = _DelayedSinglePeriodStrategy(
+        name="ordered_strategy",
+        delay_by_period_id={
+            "period_001": 0.05,
+            "period_002": 0.0,
+        },
+    )
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.build_default_strategy_registry",
+        lambda settings: StrategyRegistry([slow_strategy]),
+    )
+
+    state = execute_strategies(
+        {
+            "content_core": ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+            "strategy_plan": StrategyPlan(
+                period_strategy_map={
+                    "period_001": ["ordered_strategy"],
+                    "period_002": ["ordered_strategy"],
+                },
+                global_strategy_names=[],
+            ),
+            "subtitle_units": _build_subtitles(),
+        },
+        AppSettings(llm_model="test-model", llm_max_parallel_calls=2),
+    )
+
+    assert [fragment.content for fragment in state["strategy_fragments"]] == [
+        "ordered_strategy:period_001",
+        "ordered_strategy:period_002",
+    ]
+
+
+def test_execute_strategies_builds_same_context_variant_once_per_period(monkeypatch) -> None:
+    """同一 period 内多个策略需要同类上下文时，只应构建一次。"""
+
+    first_strategy = _RecordingSinglePeriodStrategy(
+        name="first",
+        requires_raw_transcript=True,
+        requires_slide_images=True,
+    )
+    second_strategy = _RecordingSinglePeriodStrategy(
+        name="second",
+        requires_raw_transcript=True,
+        requires_slide_images=True,
+    )
+    build_calls: list[tuple[bool, bool]] = []
+    original_builder = build_single_period_context
+
+    def _recording_builder(
+        *,
+        period,
+        chunks,
+        subtitle_lookup,
+        include_raw_transcript,
+        include_slide_images,
+    ):
+        build_calls.append((include_raw_transcript, include_slide_images))
+        return original_builder(
+            period=period,
+            chunks=chunks,
+            subtitle_lookup=subtitle_lookup,
+            include_raw_transcript=include_raw_transcript,
+            include_slide_images=include_slide_images,
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.build_default_strategy_registry",
+        lambda settings: StrategyRegistry([first_strategy, second_strategy]),
+    )
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.build_single_period_context",
+        _recording_builder,
+    )
+
+    execute_strategies(
+        {
+            "content_core": ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1]),
+            "strategy_plan": StrategyPlan(
+                period_strategy_map={"period_001": ["first", "second"]},
+                global_strategy_names=[],
+            ),
+            "subtitle_units": _build_subtitles()[:2],
+        },
+        AppSettings(llm_model="test-model", llm_max_parallel_calls=2),
+    )
+
+    assert build_calls == [(True, True)]
+
+
+def test_base_strategy_only_attaches_graphic_rich_slide_images(monkeypatch) -> None:
+    """策略执行时只应附带图形类 slide 图片。"""
+
+    period = _build_periods()[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(
+                    slide_id="slide_text",
+                    page_index=1,
+                    vlm_summary="Text slide",
+                    visual_content_type=SlideVisualContentType.TEXT_ONLY,
+                    image_path=Path("/tmp/slide_text.png"),
+                ),
+                SlideUnit(
+                    slide_id="slide_graphic",
+                    page_index=2,
+                    vlm_summary="Graphic slide",
+                    visual_content_type=SlideVisualContentType.GRAPHIC_RICH,
+                    image_path=Path("/tmp/slide_graphic.png"),
+                ),
+            ]
+        }
+    )
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    context = build_single_period_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=False,
+        include_slide_images=True,
+    )
+    fake_model = _RecordingVisionModel()
+    strategy = _ImageAwareStrategy(
+        AppSettings(
+            llm_model="test-model",
+            llm_cache_enabled=False,
+        )
+    )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.strategies.base.build_vision_model",
+        lambda settings: fake_model,
+    )
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.strategies.base.load_slide_image",
+        lambda unit: f"bytes-for-{unit.slide_id}".encode("utf-8"),
+    )
+
+    fragments = strategy.run(context)
+
+    assert len(fragments) == 1
+    assert fake_model.last_messages is not None
+    message = fake_model.last_messages[0]
+    assert isinstance(message, HumanMessage)
+    assert isinstance(message.content, list)
+    image_blocks = [block for block in message.content if block["type"] == "image_url"]
+    assert len(image_blocks) == 1
+    encoded_graphic_bytes = base64.b64encode(b"bytes-for-slide_graphic").decode("ascii")
+    assert image_blocks[0]["image_url"]["url"] == f"data:image/png;base64,{encoded_graphic_bytes}"
+    prompt_text_blocks = [block for block in message.content if block["type"] == "text"]
+    assert len(prompt_text_blocks) == 1
+    assert "Text slide" in prompt_text_blocks[0]["text"]
+    assert "Graphic slide" in prompt_text_blocks[0]["text"]
 
 
 def test_render_artifacts_persists_learning_material(tmp_path: Path) -> None:
@@ -360,3 +685,145 @@ def test_render_artifacts_persists_learning_material(tmp_path: Path) -> None:
     assert (tmp_path / "learning_material.json").exists()
     assert (tmp_path / "learning_material.md").exists()
     assert "课程导读。" in (tmp_path / "learning_material.md").read_text(encoding="utf-8")
+
+
+def test_compose_fragments_collects_period_local_issues_in_order(monkeypatch) -> None:
+    """period 级结构润色并行后，仍应按 period 顺序归并段落和局部问题。"""
+
+    periods = _build_periods()
+    fragments = [
+        StrategyFragment(
+            strategy_name="statement",
+            period_id="period_001",
+            content_type="基础陈述",
+            source_tag="statement",
+            content="第一段片段。",
+        ),
+        StrategyFragment(
+            strategy_name="statement",
+            period_id="period_002",
+            content_type="基础陈述",
+            source_tag="statement",
+            content="第二段片段。",
+        ),
+    ]
+
+    def _fake_compose(*, period, fragments, registry, settings, issues):
+        if period.period_id == "period_001":
+            issues.append("period_001 回退到机械映射。")
+        return [
+            ComposedSection(
+                section_id=f"section_{period.period_id}_001",
+                placement="within_period",
+                period_id=period.period_id,
+                order=1,
+                content=f"{period.period_id}: {fragments[0].content}",
+                fused=False,
+                source_strategy="statement",
+                source_tag="statement",
+                content_type="基础陈述",
+            )
+        ]
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.compose_within_period_fragments_with_llm",
+        _fake_compose,
+    )
+
+    state = compose_fragments(
+        {
+            "content_core": ContentCore(periods=periods, chunks=_build_chunks()),
+            "strategy_fragments": fragments,
+            "validation_issues": ["已有问题"],
+        },
+        AppSettings(llm_model="test-model", llm_max_parallel_calls=2),
+    )
+
+    assert [section.period_id for section in state["composed_sections"]] == [
+        "period_001",
+        "period_002",
+    ]
+    assert state["validation_issues"] == [
+        "已有问题",
+        "period_001 回退到机械映射。",
+    ]
+
+
+def test_build_strategy_execution_prompt_includes_style_instruction() -> None:
+    """策略执行 prompt 应拼接可配置的文风约束。"""
+
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    context = build_single_period_context(
+        period=_build_periods()[0],
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+
+    prompt = build_strategy_execution_prompt(
+        strategy_name="statement",
+        description="test",
+        applicability_hint="test",
+        source_tag="test",
+        task_instruction="生成测试内容。",
+        context=context,
+        style_instruction="不要分点回复，写成有层次的一段话。",
+    )
+
+    assert "## 文风要求" in prompt
+    assert "不要分点回复，写成有层次的一段话。" in prompt
+
+
+def test_build_within_period_composition_prompt_includes_style_instruction() -> None:
+    """结构润色 prompt 应复用文风约束，并显式要求重述片段排在最前面。"""
+
+    prompt = build_within_period_composition_prompt(
+        period_id="period_001",
+        period_title="第一段",
+        teaching_goal="介绍核心概念",
+        fragment_text="测试片段",
+        integration_hint_text="- 统一语气",
+        style_instruction="不要使用破折号，不要频繁使用双引号。",
+    )
+
+    assert "## 文风要求" in prompt
+    assert "不要使用破折号，不要频繁使用双引号。" in prompt
+    assert "source_strategy=raw_material_restatement" in prompt
+    assert "第一个 section" in prompt
+
+
+def test_build_raw_material_restatement_prompt_requires_full_coverage() -> None:
+    """原始资料重述 prompt 应明确要求逐字幕和逐页覆盖，并说明 omissions。"""
+
+    period = _build_periods()[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(
+                    slide_id="slide_001",
+                    page_index=1,
+                    vlm_summary="第一页摘要",
+                )
+            ]
+        }
+    )
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    context = build_single_period_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+
+    prompt = build_raw_material_restatement_prompt(
+        context=context,
+        style_instruction="解释要平实、清楚。",
+    )
+
+    assert "逐条覆盖每个字幕单元" in prompt
+    assert "逐页覆盖每个 PPT 页面" in prompt
+    assert "要么给出解释，要么给出 omission_reason" in prompt
+    assert "subtitle_id: sub_0001" in prompt
+    assert "slide_id: slide_001" in prompt
+    assert "解释要平实、清楚。" in prompt

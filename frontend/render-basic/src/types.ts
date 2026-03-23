@@ -1,0 +1,80 @@
+/**
+ * 作用：
+ *   定义前端读取 viewer API 时使用的最小类型，
+ *   让页面渲染逻辑保持简单且类型清晰。
+ *
+ * 调用场景：
+ *   API 请求封装、主页面状态和 Markdown/slide 渲染都会复用这里的类型。
+ */
+
+export interface ViewerMaterialSummary {
+  key: string;
+  title: string;
+  period_count: number;
+  section_count: number;
+}
+
+export interface InteractionContext {
+  material_id: string;
+  period_id?: string | null;
+  section_id?: string | null;
+  slide_instance_id?: string | null;
+  slide_id?: string | null;
+  anchor_type: "section" | "slide" | "material";
+}
+
+export interface ViewerSection {
+  section_id: string;
+  period_id?: string | null;
+  placement: string;
+  order: number;
+  content: string;
+  renderer_type: string;
+  default_collapsed: boolean;
+  source_tag?: string | null;
+  content_type?: string | null;
+  interaction_context: InteractionContext;
+}
+
+export interface ViewerSlide {
+  slide_instance_id: string;
+  period_id: string;
+  slide_id: string;
+  page_index: number;
+  image_url?: string | null;
+  source_file_url?: string | null;
+  slide_type: string;
+  visual_content_type: string;
+  extracted_text: string;
+  vlm_summary: string;
+  visual_entities: string[];
+  formula_notes: string[];
+  renderer_type: string;
+  interaction_context: InteractionContext;
+}
+
+export interface ViewerPeriod {
+  period_id: string;
+  title: string;
+  teaching_goal: string;
+  topic_tags: string[];
+  sections: ViewerSection[];
+  slides: ViewerSlide[];
+}
+
+export interface ViewerMaterial {
+  api_version: string;
+  material_key: string;
+  material_id: string;
+  title: string;
+  capabilities: {
+    question: boolean;
+    feedback: boolean;
+    annotation: boolean;
+  };
+  before_all_sections: ViewerSection[];
+  periods: ViewerPeriod[];
+  after_all_sections: ViewerSection[];
+  source_coverage: Record<string, string | number | boolean>;
+  generation_metadata: Record<string, string | number | boolean>;
+}

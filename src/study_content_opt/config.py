@@ -35,6 +35,13 @@ class AppSettings(BaseSettings):
     vlm_model: str | None = None
     llm_request_timeout_seconds: int = 600
     llm_max_retries: int = 0
+    llm_max_parallel_calls: int = 4
+    llm_cache_enabled: bool = True
+    llm_cache_subdir: str = "llm_calls"
+    llm_cache_version: str = "v1"
+    llm_cache_minify_prompt_whitespace: bool = False
+    llm_cache_ignore_temperature_in_key: bool = False
+    llm_writing_style_prompt: str = ""
 
     openai_api_key: str | None = None
     openai_base_url: str | None = None

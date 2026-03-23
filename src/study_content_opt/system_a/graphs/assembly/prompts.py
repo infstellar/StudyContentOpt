@@ -9,12 +9,35 @@
 
 from __future__ import annotations
 
+from study_content_opt.domain.models import SlideUnit, SubtitleUnit
 from study_content_opt.system_a.graphs.assembly.models import (
     AllPeriodsStrategyContext,
     PeriodBrief,
     SinglePeriodStrategyContext,
     StrategyFragment,
 )
+
+
+def render_writing_style_requirements(style_instruction: str) -> str:
+    """渲染写作风格约束文本。
+
+    作用：
+        将环境配置中的文风提示整理成 prompt 中可直接拼接的独立段落。
+
+    关键输入输出：
+        输入为原始配置字符串；若为空则返回空串，否则返回带标题的约束块。
+
+    调用场景：
+        正文生成和结构润色阶段都会复用，确保模型遵循统一文风。
+    """
+
+    normalized = style_instruction.strip()
+    if not normalized:
+        return ""
+    return f"""
+## 文风要求
+{normalized}
+""".strip()
 
 
 def render_single_period_context(context: SinglePeriodStrategyContext) -> str:
@@ -58,6 +81,69 @@ chunk 摘要：
 """.strip()
 
 
+def _format_timestamp(seconds: float) -> str:
+    """把秒数格式化为 `MM:SS` 形式的引用时间戳。"""
+
+    total_seconds = max(int(seconds), 0)
+    minutes, remain_seconds = divmod(total_seconds, 60)
+    return f"{minutes:02d}:{remain_seconds:02d}"
+
+
+def render_subtitle_units_for_reference(subtitle_units: list[SubtitleUnit]) -> str:
+    """把字幕单元渲染成逐条引用列表。
+
+    作用：
+        为需要精确引用字幕的策略提供稳定、可追踪的原始输入视图。
+
+    关键输入输出：
+        输入为按原顺序排列的字幕对象列表；输出为包含 id、时间戳和原文的文本块。
+
+    调用场景：
+        `raw_material_restatement` 等覆盖型引用策略在构造 prompt 时使用。
+    """
+
+    if not subtitle_units:
+        return "无可引用字幕。"
+    return "\n".join(
+        (
+            f"- subtitle_id: {item.subtitle_id} | "
+            f"time: {_format_timestamp(item.start_ts)}-{_format_timestamp(item.end_ts)} | "
+            f"text: {item.text.strip() or '（空字幕）'}"
+        )
+        for item in subtitle_units
+    )
+
+
+def render_slide_units_for_reference(slide_units: list[SlideUnit]) -> str:
+    """把 PPT 页渲染成逐页引用列表。
+
+    作用：
+        为需要逐页覆盖 PPT 的策略提供统一的页级文本输入视图。
+
+    关键输入输出：
+        输入为 period 关联的 slide 列表；输出为包含页码、slide_id 和文字摘要的文本块。
+
+    调用场景：
+        `raw_material_restatement` 等需要逐页解释课件的策略在构造 prompt 时使用。
+    """
+
+    if not slide_units:
+        return "无可引用 PPT 页。"
+
+    rendered_lines: list[str] = []
+    for unit in slide_units:
+        rendered_lines.append(
+            f"- slide_id: {unit.slide_id} | page_index: {unit.page_index} | slide_type: {unit.slide_type}"
+        )
+        rendered_lines.append(f"  vlm_summary: {unit.vlm_summary.strip() or '无 VLM 摘要。'}")
+        rendered_lines.append(f"  extracted_text: {unit.extracted_text.strip() or '无抽取文字。'}")
+        if unit.visual_entities:
+            rendered_lines.append(f"  visual_entities: {', '.join(unit.visual_entities)}")
+        if unit.formula_notes:
+            rendered_lines.append(f"  formula_notes: {', '.join(unit.formula_notes)}")
+    return "\n".join(rendered_lines)
+
+
 def render_period_brief(period_brief: PeriodBrief) -> str:
     """把单个 period 概览渲染成紧凑文本。"""
 
@@ -92,6 +178,7 @@ def build_strategy_execution_prompt(
     source_tag: str,
     task_instruction: str,
     context: SinglePeriodStrategyContext | AllPeriodsStrategyContext,
+    style_instruction: str = "",
 ) -> str:
     """构造教学策略执行 prompt。"""
 
@@ -109,6 +196,7 @@ def build_strategy_execution_prompt(
         available_inputs = "、".join(available_parts)
     else:
         available_inputs = "已提供的摘要信息"
+    writing_style_block = render_writing_style_requirements(style_instruction)
     return f"""
 你是一名大学课程教学内容专家。你需要用通俗易懂、全面且详尽的方式来解释和组织教学内容。
 假设学生对所有新概念一无所知，请尽可能详细地解释每一个知识点。如果涉及专业术语，请同时附上易于理解的通俗解释。
@@ -130,8 +218,67 @@ def build_strategy_execution_prompt(
 5. 不要在正文里解释"这是某某策略产出"。
 6. 对于每个概念，不仅要给出定义，还要解释其直觉含义、物理意义或实际应用。
 
+{writing_style_block}
+
 ## 上下文
 {context_block}
+""".strip()
+
+
+def build_raw_material_restatement_prompt(
+    *,
+    context: SinglePeriodStrategyContext,
+    style_instruction: str = "",
+) -> str:
+    """构造“原始课程资料重述”策略的专用 prompt。
+
+    作用：
+        指导模型按字幕单元与 PPT 页逐条覆盖原始资料，并返回可机械校验的结构化结果。
+
+    关键输入输出：
+        输入为单个 period 上下文与可选文风要求；
+        输出为专供 `raw_material_restatement` 使用的 prompt 字符串。
+
+    调用场景：
+        `RawMaterialRestatementStrategy.run()` 在调用结构化模型前使用。
+    """
+
+    writing_style_block = render_writing_style_requirements(style_instruction)
+    return f"""
+你是一名课程资料引用解说助手。你的任务是把当前 period 的原始课程资料整理成“逐条引用 + 解说”的覆盖结果。
+
+## 当前 period
+- period_id: {context.period.period_id}
+- title: {context.period.title}
+- teaching_goal: {context.period.teaching_goal}
+- period_summary: {context.content_briefs.period_summary}
+
+## 工作目标
+1. 逐条覆盖每个字幕单元，而不是按自然语言自由拆句。
+2. 逐页覆盖每个 PPT 页面。
+3. 对于每一条字幕或每一页 PPT，要么给出解释，要么给出 omission_reason。
+4. 允许对纯重复、寒暄、过渡句或与当前 period 弱相关的 PPT 不展开，但必须明确说明原因。
+5. 不要使用原始图片信息，只能依据这里提供的字幕原文与 PPT 文字化信息。
+
+## 结构化输出要求
+1. `subtitle_coverages` 中必须覆盖下面出现的每个 `subtitle_id`，且每个 id 只出现一次。
+2. `slide_coverages` 中必须覆盖下面出现的每个 `slide_id`，且每个 id 只出现一次。
+3. 如果某项需要解释：
+   - `explanation` 写清“这句话/这一页在讲什么、为什么重要、该如何理解”。
+   - `omission_reason` 留空。
+4. 如果某项不展开：
+   - `explanation` 留空。
+   - `omission_reason` 必须具体说明为什么略过，例如“与上一条重复”“仅为课堂寒暄”“只是章节过渡”“与当前 period 弱相关”。
+5. 不要遗漏任何输入项，不要新增列表外的 id。
+6. 解释要忠实于原始资料，可以整理表达，但不要引入原始资料中没有根据的新事实。
+
+{writing_style_block}
+
+## 字幕单元列表
+{render_subtitle_units_for_reference(context.subtitle_units)}
+
+## PPT 页列表
+{render_slide_units_for_reference(context.period.slide_units)}
 """.strip()
 
 
@@ -168,9 +315,23 @@ def build_within_period_composition_prompt(
     teaching_goal: str,
     fragment_text: str,
     integration_hint_text: str,
+    style_instruction: str = "",
 ) -> str:
-    """构造 period 内部结构性润色 prompt。"""
+    """构造 period 内部结构性润色 prompt。
 
+    作用：
+        告诉润色器如何在单个 period 内融合多策略片段，
+        并对特殊片段类型施加稳定的排序与保留规则。
+
+    关键输入输出：
+        输入为 period 元信息、片段文本、融合提示与可选文风要求；
+        输出为可直接送入 LLM-B 的完整 prompt 字符串。
+
+    调用场景：
+        `compose_within_period_fragments_with_llm()` 在调用结构性润色模型前使用。
+    """
+
+    writing_style_block = render_writing_style_requirements(style_instruction)
     return f"""
 你是教学内容结构性润色器。你的任务是把同一个 period 下的多个策略片段整合成最终段落。
 
@@ -188,10 +349,16 @@ def build_within_period_composition_prompt(
 输出要求：
 1. 做结构性整合：排序、过渡、去重、语气统一，并可补充必要的过渡性解释和衔接内容使行文流畅。
 2. 可以输出 1 到 6 个最终 sections，确保内容充实完整。
-3. 如果一个 section 融合了多个策略，`fused=true`，并把来源字段留空。
-4. 如果一个 section 基本对应单一片段，`fused=false`，
+3. 如果输入片段中存在 `source_strategy=raw_material_restatement` 或 `source_tag=raw_material_restatement`，
+   必须把它整理为当前 period 的第一个 section，且这一段只承担“原始课程资料重述/导入”作用，不要与后续策略内容混写。
+4. 上述“原始课程资料重述” section 应尽量保持单独成段，优先使用 `fused=false`，
+   并保留其来源字段，方便渲染层识别这是段首重述。
+5. 如果一个 section 融合了多个策略，`fused=true`，并把来源字段留空。
+6. 如果一个 section 基本对应单一片段，`fused=false`，
    并保留 `source_strategy/source_tag/content_type`。
-5. `content` 使用 Markdown，内容要详尽、有层次感。
+7. `content` 使用 Markdown，内容要详尽、有层次感。
+
+{writing_style_block}
 """.strip()
 
 

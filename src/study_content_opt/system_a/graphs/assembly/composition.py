@@ -14,6 +14,7 @@ from loguru import logger
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import Period
 from study_content_opt.providers.llm import build_text_model
+from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
 from study_content_opt.system_a.graphs.assembly.models import (
     ComposedSection,
     Placement,
@@ -103,7 +104,6 @@ def compose_within_period_fragments_with_llm(
         if hint not in integration_hints:
             integration_hints.append(hint)
 
-    model = build_text_model(settings).with_structured_output(LLMComposedSectionResponse)
     prompt = build_within_period_composition_prompt(
         period_id=period.period_id,
         period_title=period.title,
@@ -112,6 +112,7 @@ def compose_within_period_fragments_with_llm(
         integration_hint_text=(
             "\n".join(f"- {item}" for item in integration_hints) or "- 无额外提示。"
         ),
+        style_instruction=settings.llm_writing_style_prompt,
     )
     logger.info(
         "Invoking LLM for within-period composition",
@@ -119,7 +120,18 @@ def compose_within_period_fragments_with_llm(
         fragment_count=len(fragments),
         integration_hint_count=len(integration_hints),
     )
-    response = model.invoke(prompt)
+    response = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=build_text_model,
+        invoke_input=prompt,
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload={
+            "period_id": period.period_id,
+            "prompt": prompt,
+        },
+    )
     sections: list[ComposedSection] = []
     for order, item in enumerate(response.sections, start=1):
         content = item.content.strip()

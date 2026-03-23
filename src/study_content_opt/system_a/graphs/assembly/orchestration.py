@@ -13,6 +13,7 @@ from loguru import logger
 
 from study_content_opt.config import AppSettings
 from study_content_opt.providers.llm import build_text_model
+from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
 from study_content_opt.system_a.graphs.assembly.context_builders import build_period_briefs
 from study_content_opt.system_a.graphs.assembly.models import ContentCore, StrategyPlan
 from study_content_opt.system_a.graphs.assembly.prompts import (
@@ -20,7 +21,41 @@ from study_content_opt.system_a.graphs.assembly.prompts import (
     render_period_brief,
 )
 from study_content_opt.system_a.graphs.assembly.schemas import LLMStrategyPlanResponse
-from study_content_opt.system_a.graphs.assembly.strategies.registry import StrategyRegistry
+from study_content_opt.system_a.graphs.assembly.strategies.registry import (
+    MANDATORY_PERIOD_STRATEGY_NAMES,
+    StrategyRegistry,
+)
+
+
+def _ensure_mandatory_period_strategies(
+    *,
+    period_strategy_map: dict[str, list[str]],
+    registry: StrategyRegistry,
+) -> None:
+    """为每个 period 补齐必须执行的基线策略。
+
+    作用：
+        保证像“原始课程资料重述”这类基础策略不会因 LLM-A 漏分配而缺失，
+        同时通过前插顺序让它们在单个 period 内先执行。
+
+    关键输入输出：
+        输入为已经清洗过的 `period_strategy_map` 与策略注册表；
+        该函数原地修改映射，把已注册的必选单 period 策略插入到每个 period 的列表首位。
+
+    调用场景：
+        `normalize_strategy_plan()` 在完成 LLM 输出过滤与兜底策略后调用。
+    """
+
+    for strategy_name in reversed(MANDATORY_PERIOD_STRATEGY_NAMES):
+        if strategy_name not in registry.names():
+            continue
+        strategy = registry.get(strategy_name)
+        if strategy.input_scope != "single_period":
+            continue
+        for period_id, strategy_names in period_strategy_map.items():
+            if strategy_name in strategy_names:
+                strategy_names.remove(strategy_name)
+            strategy_names.insert(0, strategy_name)
 
 
 def normalize_strategy_plan(
@@ -85,6 +120,11 @@ def normalize_strategy_plan(
         for period in content_core.periods:
             period_strategy_map[period.period_id] = ["statement"]
 
+    _ensure_mandatory_period_strategies(
+        period_strategy_map=period_strategy_map,
+        registry=registry,
+    )
+
     logger.info(
         "Normalized strategy plan",
         assigned_period_count=sum(1 for names in period_strategy_map.values() if names),
@@ -105,7 +145,6 @@ def plan_strategies_with_llm(
 ) -> StrategyPlan:
     """使用 LLM-A 生成策略编排计划。"""
 
-    model = build_text_model(settings).with_structured_output(LLMStrategyPlanResponse)
     period_brief_text = "\n\n".join(
         render_period_brief(item) for item in build_period_briefs(content_core)
     ) or "无 period 摘要。"
@@ -119,7 +158,17 @@ def plan_strategies_with_llm(
         period_brief_text=period_brief_text,
         strategy_catalog_text=registry.build_catalog_for_prompt(),
     )
-    response = model.invoke(prompt)
+    response = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyPlanResponse,
+        model_factory=build_text_model,
+        invoke_input=prompt,
+        operation_name="strategy_orchestration",
+        model_role="text",
+        cache_input_payload={
+            "prompt": prompt,
+        },
+    )
     logger.info(
         "Received LLM strategy orchestration response",
         period_assignment_count=len(response.period_assignments),

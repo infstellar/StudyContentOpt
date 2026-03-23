@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from study_content_opt.domain.models import SlideVisualContentType
+
 
 class SlideUnderstandingResult(BaseModel):
     """单页 slide 理解结果。"""
@@ -19,6 +21,7 @@ class SlideUnderstandingResult(BaseModel):
     visual_entities: list[str] = Field(default_factory=list)
     formula_notes: list[str] = Field(default_factory=list)
     slide_type: str = "other"
+    visual_content_type: SlideVisualContentType = SlideVisualContentType.UNKNOWN
     confidence: float = 0.0
 
 

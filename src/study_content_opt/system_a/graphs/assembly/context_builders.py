@@ -78,7 +78,26 @@ def build_single_period_context(
     include_raw_transcript: bool,
     include_slide_images: bool,
 ) -> SinglePeriodStrategyContext:
-    """构造单 period 策略上下文。"""
+    """构造单 period 策略上下文。
+
+    作用：
+        为单个 period 收集摘要、原始字幕拼接文本和可追踪的字幕单元列表，
+        供策略按需选择“全文视角”或“逐条引用视角”。
+
+    关键输入输出：
+        输入为 period、chunk、字幕索引和注入开关；
+        输出为 `SinglePeriodStrategyContext`，其中 `subtitle_units`
+        会在启用原始字幕注入时按 period 顺序带上原始字幕对象。
+
+    调用场景：
+        `execute_strategies()` 在为逐 period 策略准备上下文变体时调用。
+    """
+
+    subtitle_units = (
+        [subtitle_lookup[item_id] for item_id in period.subtitle_ids if item_id in subtitle_lookup]
+        if include_raw_transcript
+        else []
+    )
 
     return SinglePeriodStrategyContext(
         period=period,
@@ -86,6 +105,7 @@ def build_single_period_context(
         raw_transcript=(
             build_raw_transcript(period, subtitle_lookup) if include_raw_transcript else None
         ),
+        subtitle_units=subtitle_units,
         include_slide_images=include_slide_images,
     )
 

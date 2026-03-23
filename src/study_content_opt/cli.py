@@ -16,8 +16,10 @@ import typer
 from rich.console import Console
 
 from study_content_opt.config import AppSettings
+from study_content_opt.course_cache import build_course_cache_key
 from study_content_opt.logging import setup_logging, summarize_mapping_for_logging
 from study_content_opt.system_a.builder import build_graph
+from study_content_opt.webapp.main import create_webapp
 
 app = typer.Typer(add_completion=False)
 console = Console()
@@ -52,12 +54,17 @@ def run(
 
     settings = AppSettings()
     chosen_output_dir = output_dir or settings.output_dir
+    course_cache_key = build_course_cache_key(
+        transcript_path=transcript,
+        slide_path=slides,
+    )
     logger = setup_logging(settings, chosen_output_dir)
     logger.info(
         "Starting pipeline",
         transcript=str(transcript),
         slides=str(slides) if slides else None,
         output_dir=str(chosen_output_dir),
+        course_cache_key=course_cache_key,
     )
     logger.debug(
         "Resolved runtime settings",
@@ -79,6 +86,7 @@ def run(
         "transcript_path": str(transcript),
         "slide_path": str(slides) if slides else None,
         "output_dir": str(chosen_output_dir),
+        "course_cache_key": course_cache_key,
     }
     logger.debug(
         "Invoking compiled graph",
@@ -105,6 +113,39 @@ def run(
         console.print("Validation issues:")
         for issue in state["validation_issues"]:
             console.print(f"- {issue}")
+
+
+@app.command()
+def webapp(
+    artifacts_dir: Annotated[Path | None, typer.Option(file_okay=False)] = None,
+    host: Annotated[str, typer.Option()] = "127.0.0.1",
+    port: Annotated[int, typer.Option(min=1, max=65535)] = 8000,
+) -> None:
+    """启动最小渲染层 Web 服务。
+
+    作用：
+        启动 FastAPI viewer/BFF 服务，用于本地联调学习材料渲染层。
+
+    关键输入输出：
+        输入为可选产物目录、监听地址和端口；
+        输出为启动中的 Web 服务进程。
+
+    调用场景：
+        开发者需要联调 FastAPI + Vue3 渲染层时调用。
+    """
+
+    import uvicorn
+
+    resolved_artifacts_dir = artifacts_dir or Path("artifacts")
+    console.print(
+        f"Starting viewer API on http://{host}:{port} "
+        f"(artifacts: {resolved_artifacts_dir})"
+    )
+    uvicorn.run(
+        create_webapp(artifacts_dir=resolved_artifacts_dir),
+        host=host,
+        port=port,
+    )
 
 
 if __name__ == "__main__":

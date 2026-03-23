@@ -1,0 +1,166 @@
+"""渲染层 FastAPI 接口测试模块。
+
+作用：
+    验证最小 viewer/BFF 服务能正确列出材料、返回详情并提供资源文件访问。
+
+调用场景：
+    渲染层开发时通过 pytest 运行，确保最基本的 API 契约没有回退。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from study_content_opt.webapp.main import create_webapp
+
+
+def _write_sample_material(project_root: Path) -> None:
+    """写入一份最小学习材料样例。
+
+    作用：
+        为测试生成一份包含单个 period、单个 section 和单个 slide 的最小合法材料。
+
+    关键输入输出：
+        输入为临时项目根目录；输出为写入到磁盘的样例文件和资源文件。
+
+    调用场景：
+        每个测试在构造临时 app 前调用。
+    """
+
+    artifacts_dir = project_root / "artifacts" / "sample_course"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = project_root / ".cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    image_path = cache_dir / "slide_0001.png"
+    image_path.write_bytes(b"fake-image")
+    source_pdf = project_root / "courses" / "sample.pdf"
+    source_pdf.parent.mkdir(parents=True, exist_ok=True)
+    source_pdf.write_bytes(b"%PDF-1.4\n")
+    material_payload = {
+        "material_id": "material_test",
+        "title": "Viewer Sample Material",
+        "content_core": {
+            "periods": [
+                {
+                    "period_id": "period_001",
+                    "start_ts": 0.0,
+                    "end_ts": 120.0,
+                    "title": "示例 Period",
+                    "teaching_goal": "验证 viewer 渲染层的基础数据流。",
+                    "topic_tags": ["viewer", "test"],
+                    "boundary_reason": "测试数据。",
+                    "confidence": 0.9,
+                    "subtitle_ids": ["sub_0001"],
+                    "slide_units": [
+                        {
+                            "slide_id": "slide_0001",
+                            "page_index": 1,
+                            "start_ts_optional": 0.0,
+                            "end_ts_optional": 60.0,
+                            "source_path": "courses/sample.pdf",
+                            "image_path": ".cache/slide_0001.png",
+                            "extracted_text": "Test slide text",
+                            "vlm_summary": "测试用 slide 摘要。",
+                            "visual_entities": ["entity_a"],
+                            "formula_notes": ["E=mc^2"],
+                            "slide_type": "summary",
+                            "visual_content_type": "text_only",
+                            "confidence": 0.8,
+                            "alignment_score": 1.0,
+                            "alignment_evidence": "test",
+                        }
+                    ],
+                }
+            ],
+            "chunks": [],
+        },
+        "strategy_plan": {
+            "period_strategy_map": {"period_001": ["statement"]},
+            "global_strategy_names": [],
+        },
+        "fragments": [],
+        "sections": [
+            {
+                "section_id": "section_period_001_001",
+                "placement": "within_period",
+                "period_id": "period_001",
+                "order": 1,
+                "content": "### 原始课程资料重述\n\n测试正文。",
+                "fused": False,
+                "source_strategy": "statement",
+                "source_tag": "raw_material_restatement",
+                "content_type": "原始课程资料重述",
+            }
+        ],
+        "source_coverage": {
+            "subtitle_count": 1,
+            "period_count": 1,
+            "chunk_count": 0,
+            "slide_count": 1,
+        },
+        "generation_metadata": {
+            "mode": "test",
+            "fragment_count": 0,
+            "section_count": 1,
+        },
+    }
+    (artifacts_dir / "learning_material.json").write_text(
+        json.dumps(material_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def test_list_materials_returns_available_items(tmp_path: Path) -> None:
+    """验证材料列表接口会返回临时产物目录中的样例材料。"""
+
+    _write_sample_material(tmp_path)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload == [
+        {
+            "key": "sample_course",
+            "title": "Viewer Sample Material",
+            "period_count": 1,
+            "section_count": 1,
+        }
+    ]
+
+
+def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
+    """验证材料详情接口会返回按阅读视图组织好的 DTO。"""
+
+    _write_sample_material(tmp_path)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["material_key"] == "sample_course"
+    assert payload["periods"][0]["period_id"] == "period_001"
+    assert payload["periods"][0]["slides"][0]["slide_id"] == "slide_0001"
+    assert payload["periods"][0]["slides"][0]["slide_instance_id"].startswith(
+        "period_001:slide_0001"
+    )
+    assert payload["periods"][0]["sections"][0]["renderer_type"] == "raw_material_restatement"
+    assert payload["periods"][0]["sections"][0]["default_collapsed"] is True
+
+
+def test_get_asset_serves_project_file(tmp_path: Path) -> None:
+    """验证资源接口会返回仓库内的相对路径文件。"""
+
+    _write_sample_material(tmp_path)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/assets", params={"path": ".cache/slide_0001.png"})
+
+    assert response.status_code == 200
+    assert response.content == b"fake-image"
+

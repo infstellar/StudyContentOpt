@@ -7,3 +7,6 @@ artifacts/
 data/bot.db
 class_sub/
 .cache/
+courses/
+frontend/render-basic/node_modules/
+trashbin/

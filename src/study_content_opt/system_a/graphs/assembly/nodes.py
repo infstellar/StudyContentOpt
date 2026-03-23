@@ -10,10 +10,13 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from loguru import logger
 
 from study_content_opt.config import AppSettings
+from study_content_opt.providers.parallel import run_parallel
 from study_content_opt.system_a.graphs.assembly.composition import (
     build_mechanical_sections,
     compose_within_period_fragments_with_llm,
@@ -24,9 +27,11 @@ from study_content_opt.system_a.graphs.assembly.context_builders import (
     build_single_period_context,
 )
 from study_content_opt.system_a.graphs.assembly.models import (
+    ComposedSection,
     ContentCore,
     LearningMaterial,
     SinglePeriodStrategyContext,
+    StrategyFragment,
 )
 from study_content_opt.system_a.graphs.assembly.orchestration import plan_strategies_with_llm
 from study_content_opt.system_a.graphs.assembly.strategies.registry import (
@@ -34,6 +39,62 @@ from study_content_opt.system_a.graphs.assembly.strategies.registry import (
     build_default_strategy_registry,
 )
 from study_content_opt.system_a.state import GraphState, resolve_output_dir
+
+if TYPE_CHECKING:
+    from study_content_opt.domain.models import Chunk, Period, SubtitleUnit
+    from study_content_opt.system_a.graphs.assembly.strategies.base import TeachingStrategy
+
+
+@dataclass(frozen=True)
+class _PeriodCompositionTaskResult:
+    """承载单个 period 结构润色任务的结果。
+
+    作用：
+        让并行任务把段落结果与局部校验问题一起返回，避免线程间共享可变列表。
+
+    调用场景：
+        `compose_fragments()` 并行执行 period 级结构润色后，用该对象统一归并结果。
+    """
+
+    sections: list[ComposedSection]
+    issues: list[str]
+
+
+@dataclass(frozen=True)
+class _PeriodStrategyTaskSpec:
+    """承载单个 period 策略任务的执行规格。
+
+    作用：
+        在主线程中先完成上下文构建与顺序编号，再把无共享写入依赖的执行信息传给 worker。
+
+    调用场景：
+        `execute_strategies()` 构造单 period 策略任务列表后，使用该对象生成并行任务。
+    """
+
+    period_index: int
+    strategy_index: int
+    period_id: str
+    strategy_name: str
+    strategy: TeachingStrategy
+    context: SinglePeriodStrategyContext
+
+
+@dataclass(frozen=True)
+class _PeriodStrategyTaskResult:
+    """承载单个 period 策略任务的执行结果。
+
+    作用：
+        让 worker 只返回自身生成的片段与顺序元数据，最终由主线程按既定顺序统一合并。
+
+    调用场景：
+        `execute_strategies()` 在并行执行 single-period 策略后使用该对象归并结果。
+    """
+
+    period_index: int
+    strategy_index: int
+    period_id: str
+    strategy_name: str
+    fragments: list[StrategyFragment]
 
 
 def build_content_core(state: GraphState, _: AppSettings) -> GraphState:
@@ -83,7 +144,17 @@ def orchestrate_strategies(state: GraphState, settings: AppSettings) -> GraphSta
 
 
 def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
-    """按照策略计划执行全部教学策略。"""
+    """按照策略计划执行全部教学策略。
+
+    作用：
+        先串行执行全局策略，再对 single-period 策略做可控并行执行，同时保留原有结果顺序。
+
+    关键输入输出：
+        输入为内容内核、策略计划与字幕/slide 辅助数据，输出为按既定顺序归并后的策略片段列表。
+
+    调用场景：
+        assembly 子图在完成 LLM-A 编排后调用，是策略产物进入后续结构润色前的主执行节点。
+    """
 
     content_core = state["content_core"]
     strategy_plan = state["strategy_plan"]
@@ -97,6 +168,7 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
         period_count=len(content_core.periods),
         allow_strategy_raw_transcript=settings.allow_strategy_raw_transcript,
         allow_strategy_slide_images=settings.allow_strategy_slide_images,
+        max_parallel_calls=settings.llm_max_parallel_calls,
     )
     logger.info(
         "Prepared all-periods strategy context",
@@ -124,14 +196,15 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
             cumulative_fragment_count=len(fragments),
         )
 
-    for period in content_core.periods:
+    period_task_specs: list[_PeriodStrategyTaskSpec] = []
+    for period_index, period in enumerate(content_core.periods):
         strategy_names = strategy_plan.period_strategy_map.get(period.period_id, [])
         if not strategy_names:
             logger.debug("No strategies assigned for period", period_id=period.period_id)
             continue
         context_cache: dict[tuple[bool, bool], SinglePeriodStrategyContext] = {}
         logger.info(
-            "Executing period strategies",
+            "Preparing period strategies for parallel execution",
             period_id=period.period_id,
             period_title=period.title,
             strategy_names=strategy_names,
@@ -139,7 +212,7 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
             slide_count=len(period.slide_units),
             subtitle_count=len(period.subtitle_ids),
         )
-        for strategy_name in strategy_names:
+        for strategy_index, strategy_name in enumerate(strategy_names):
             strategy = registry.get(strategy_name)
             include_raw_transcript = (
                 settings.allow_strategy_raw_transcript
@@ -190,7 +263,7 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
                 )
             context = context_cache[cache_key]
             logger.info(
-                "Executing period strategy",
+                "Queueing period strategy",
                 period_id=period.period_id,
                 strategy_name=strategy_name,
                 input_scope=strategy.input_scope,
@@ -204,15 +277,40 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
                 ),
                 slide_count=len(context.period.slide_units),
             )
-            produced_fragments = strategy.run(context)
-            fragments.extend(produced_fragments)
-            logger.info(
-                "Executed period strategy",
-                period_id=period.period_id,
-                strategy_name=strategy_name,
-                fragment_count=len(produced_fragments),
-                cumulative_fragment_count=len(fragments),
+            period_task_specs.append(
+                _PeriodStrategyTaskSpec(
+                    period_index=period_index,
+                    strategy_index=strategy_index,
+                    period_id=period.period_id,
+                    strategy_name=strategy_name,
+                    strategy=strategy,
+                    context=context,
+                )
             )
+
+    # 第一档并行方案直接复用 registry 中的策略实例，默认假设策略对象是可重入的。
+    # 已知缺陷：如果某个策略在 `self` 上保存运行时可变状态，跨 period 并行时可能互相污染。
+    # 第二档更稳的方案是把 registry 改为工厂化注册表，为每个任务提供独立策略实例。
+    period_results = run_parallel(
+        tasks=[
+            lambda spec=spec: _execute_single_period_strategy_task(spec)
+            for spec in period_task_specs
+        ],
+        max_workers=settings.llm_max_parallel_calls,
+    )
+    ordered_period_results = sorted(
+        period_results,
+        key=lambda item: (item.period_index, item.strategy_index),
+    )
+    for result in ordered_period_results:
+        fragments.extend(result.fragments)
+        logger.info(
+            "Executed period strategy",
+            period_id=result.period_id,
+            strategy_name=result.strategy_name,
+            fragment_count=len(result.fragments),
+            cumulative_fragment_count=len(fragments),
+        )
 
     logger.info(
         "Executed strategies",
@@ -223,6 +321,31 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
         ),
     )
     return {"strategy_fragments": fragments}
+
+
+def _execute_single_period_strategy_task(
+    spec: _PeriodStrategyTaskSpec,
+) -> _PeriodStrategyTaskResult:
+    """执行单个 period 策略任务。
+
+    作用：
+        让 worker 只负责调用策略并返回结果，避免并行阶段直接修改主线程的片段列表。
+
+    关键输入输出：
+        输入为已经准备好的策略任务规格，输出为带顺序元数据的片段执行结果。
+
+    调用场景：
+        `execute_strategies()` 在 single-period 策略阶段并行执行任务时调用。
+    """
+
+    produced_fragments = spec.strategy.run(spec.context)
+    return _PeriodStrategyTaskResult(
+        period_index=spec.period_index,
+        strategy_index=spec.strategy_index,
+        period_id=spec.period_id,
+        strategy_name=spec.strategy_name,
+        fragments=produced_fragments,
+    )
 
 
 def _group_fragments_by_placement(
@@ -253,6 +376,37 @@ def _group_fragments_by_placement(
     return before_all, within_period, after_all
 
 
+def _compose_single_period_sections(
+    *,
+    period,
+    fragments,
+    registry: StrategyRegistry,
+    settings: AppSettings,
+) -> _PeriodCompositionTaskResult:
+    """执行单个 period 的结构润色并返回局部问题列表。
+
+    作用：
+        把 LLM-B 调用与问题收集封装成独立任务，便于 `compose_fragments()` 以并行方式调度。
+
+    关键输入输出：
+        输入为单个 period、该 period 的策略片段、注册表与全局配置，
+        输出为当前 period 的最终段落和局部校验问题。
+
+    调用场景：
+        `compose_fragments()` 在按 period 拆分任务后调用。
+    """
+
+    local_issues: list[str] = []
+    sections = compose_within_period_fragments_with_llm(
+        period=period,
+        fragments=fragments,
+        registry=registry,
+        settings=settings,
+        issues=local_issues,
+    )
+    return _PeriodCompositionTaskResult(sections=sections, issues=local_issues)
+
+
 def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
     """把策略片段整合为最终段落对象。"""
 
@@ -272,28 +426,35 @@ def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
     )
 
     issues = list(state.get("validation_issues", []))
-
     sections = build_mechanical_sections(
         fragments=before_all,
         placement="before_all",
         section_id_prefix="section_before_all",
         registry=registry,
     )
+    period_tasks = []
     for period in content_core.periods:
+        period_fragments = within_period.get(period.period_id, [])
         logger.info(
             "Composing sections for period",
             period_id=period.period_id,
-            fragment_count=len(within_period.get(period.period_id, [])),
+            fragment_count=len(period_fragments),
         )
-        sections.extend(
-            compose_within_period_fragments_with_llm(
+        period_tasks.append(
+            lambda period=period, period_fragments=period_fragments: _compose_single_period_sections(
                 period=period,
-                fragments=within_period.get(period.period_id, []),
+                fragments=period_fragments,
                 registry=registry,
                 settings=settings,
-                issues=issues,
             )
         )
+    period_results = run_parallel(
+        tasks=period_tasks,
+        max_workers=settings.llm_max_parallel_calls,
+    )
+    for result in period_results:
+        sections.extend(result.sections)
+        issues.extend(result.issues)
     sections.extend(
         build_mechanical_sections(
             fragments=after_all,

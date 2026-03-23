@@ -92,6 +92,21 @@ class ChunkType(StrEnum):
     ADMINISTRATIVE = "administrative"
 
 
+class SlideVisualContentType(StrEnum):
+    """slide 视觉内容类型枚举。
+
+    作用：
+        区分纯文字页与图形信息占主导的页面，供后续策略执行阶段决定是否附带整张图片。
+
+    调用场景：
+        `understand_slides()` 在 VLM 理解后写入 `SlideUnit`，策略执行时复用该字段过滤附图。
+    """
+
+    TEXT_ONLY = "text_only"
+    GRAPHIC_RICH = "graphic_rich"
+    UNKNOWN = "unknown"
+
+
 class Chunk(BaseModel):
     """讲义生成级内容块。
 
@@ -135,6 +150,7 @@ class SlideUnit(BaseModel):
     visual_entities: list[str] = Field(default_factory=list)
     formula_notes: list[str] = Field(default_factory=list)
     slide_type: str = "unknown"
+    visual_content_type: SlideVisualContentType = SlideVisualContentType.UNKNOWN
     confidence: float = 0.0
     alignment_score: float = 0.0
     alignment_evidence: str = ""

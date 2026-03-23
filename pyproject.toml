@@ -9,6 +9,7 @@ description = "System A V1 skeleton for transcript-first structured lecture gene
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+  "fastapi>=0.115.0",
   "langgraph>=0.6.0",
   "langchain-openai>=0.3.0",
   "loguru>=0.7.2",
@@ -19,6 +20,7 @@ dependencies = [
   "python-dotenv>=1.0.1",
   "rich>=13.9.0",
   "typer>=0.15.0",
+  "uvicorn>=0.34.0",
 ]
 
 [project.optional-dependencies]

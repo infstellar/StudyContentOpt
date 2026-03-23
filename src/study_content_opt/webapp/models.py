@@ -1,0 +1,160 @@
+"""渲染层接口数据模型模块。
+
+作用：
+    定义 FastAPI viewer/BFF 对外暴露的 DTO，
+    让前端读取的结构更接近阅读页面，而不是直接复用原始产物模型。
+
+调用场景：
+    `study_content_opt.webapp` 在列表、详情和后续交互接口中都会复用这里的模型。
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class ViewerCapabilities(BaseModel):
+    """viewer 能力开关对象。
+
+    作用：
+        用统一字段告诉前端当前后端支持哪些交互能力，
+        避免前端通过猜测接口是否存在来决定 UI 展示。
+
+    调用场景：
+        材料详情接口返回时附带该对象，供前端按能力渐进展示功能入口。
+    """
+
+    question: bool = False
+    feedback: bool = False
+    annotation: bool = False
+
+
+class InteractionContext(BaseModel):
+    """交互定位上下文对象。
+
+    作用：
+        把当前用户操作所在的材料、period、section 或 slide 实例位置标准化，
+        便于前端后续直接回传给提问、反馈等写接口。
+
+    调用场景：
+        section 和 slide 的 viewer DTO 都会附带该对象。
+    """
+
+    material_id: str
+    period_id: str | None = None
+    section_id: str | None = None
+    slide_instance_id: str | None = None
+    slide_id: str | None = None
+    anchor_type: Literal["section", "slide", "material"]
+
+
+class ViewerSection(BaseModel):
+    """viewer 段落对象。
+
+    作用：
+        表示前端正文阅读区使用的单个 section，
+        除正文外还补充渲染提示和交互上下文。
+
+    调用场景：
+        材料详情接口中的前置段落、period 段落和后置段落都会使用该对象。
+    """
+
+    section_id: str
+    period_id: str | None = None
+    placement: str
+    order: int
+    content: str
+    renderer_type: str = "markdown_default"
+    default_collapsed: bool = False
+    source_tag: str | None = None
+    content_type: str | None = None
+    interaction_context: InteractionContext
+
+
+class ViewerSlide(BaseModel):
+    """viewer slide 对象。
+
+    作用：
+        表示某个 period 阅读上下文中的单个 slide 挂载实例，
+        同时保留物理页身份和 viewer 实例身份。
+
+    调用场景：
+        前端侧栏或抽屉中的 slide 卡片列表读取该对象。
+    """
+
+    slide_instance_id: str
+    period_id: str
+    slide_id: str
+    page_index: int
+    image_url: str | None = None
+    source_file_url: str | None = None
+    slide_type: str
+    visual_content_type: str
+    extracted_text: str
+    vlm_summary: str
+    visual_entities: list[str] = Field(default_factory=list)
+    formula_notes: list[str] = Field(default_factory=list)
+    renderer_type: str = "slide_card"
+    interaction_context: InteractionContext
+
+
+class ViewerPeriod(BaseModel):
+    """viewer period 对象。
+
+    作用：
+        把 period 基础信息、正文段落和 slide 列表组织到一起，
+        让前端可以直接按阅读单元渲染。
+
+    调用场景：
+        材料详情接口返回的 `periods` 列表使用该对象。
+    """
+
+    period_id: str
+    title: str
+    teaching_goal: str
+    topic_tags: list[str] = Field(default_factory=list)
+    sections: list[ViewerSection] = Field(default_factory=list)
+    slides: list[ViewerSlide] = Field(default_factory=list)
+
+
+class ViewerMaterialSummary(BaseModel):
+    """viewer 材料摘要对象。
+
+    作用：
+        为材料列表页提供轻量级索引数据，
+        避免前端为了展示列表而加载完整详情。
+
+    调用场景：
+        材料列表接口返回该对象列表。
+    """
+
+    key: str
+    title: str
+    period_count: int
+    section_count: int
+
+
+class ViewerMaterial(BaseModel):
+    """viewer 材料详情对象。
+
+    作用：
+        表示前端阅读页的主数据载体，
+        聚合前置段落、period 列表、后置段落和调试统计信息。
+
+    调用场景：
+        材料详情接口返回该对象。
+    """
+
+    api_version: str = "v1"
+    material_key: str
+    material_id: str
+    title: str
+    capabilities: ViewerCapabilities = Field(default_factory=ViewerCapabilities)
+    before_all_sections: list[ViewerSection] = Field(default_factory=list)
+    periods: list[ViewerPeriod] = Field(default_factory=list)
+    after_all_sections: list[ViewerSection] = Field(default_factory=list)
+    source_coverage: dict[str, int | float] = Field(default_factory=dict)
+    generation_metadata: dict[str, str | int | float | bool] = Field(default_factory=dict)
+

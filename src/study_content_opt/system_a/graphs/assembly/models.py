@@ -14,7 +14,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from study_content_opt.domain.models import Chunk, ChunkType, Period
+from study_content_opt.domain.models import Chunk, ChunkType, Period, SubtitleUnit
 
 Placement = Literal["before_all", "within_period", "after_all"]
 InputScope = Literal["single_period", "all_periods"]
@@ -97,6 +97,7 @@ class SinglePeriodStrategyContext(BaseModel):
     period: Period
     content_briefs: ContentBriefs
     raw_transcript: str | None = None
+    subtitle_units: list[SubtitleUnit] = Field(default_factory=list)
     include_slide_images: bool = False
 
 
