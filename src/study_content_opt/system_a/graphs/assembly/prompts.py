@@ -347,27 +347,42 @@ def build_within_period_composition_prompt(
 {fragment_text}
 
 输出要求：
-1. 做结构性整合：排序、过渡、去重、语气统一，并可补充必要的过渡性解释和衔接内容使行文流畅。
-2. 可以输出 1 到 6 个最终 sections，确保内容充实完整。
-3. 如果输入片段中存在 `source_strategy=raw_material_restatement` 或 `source_tag=raw_material_restatement`，
-   必须把它整理为当前 period 的第一个 section，且这一段只承担“原始课程资料重述/导入”作用，不要与后续策略内容混写。
-4. 上述“原始课程资料重述” section 应尽量保持单独成段，优先使用 `fused=false`，
-   并保留其来源字段，方便渲染层识别这是段首重述。
-5. 如果一个 section 融合了多个策略，`fused=true`，并把来源字段留空。
-6. 如果一个 section 基本对应单一片段，`fused=false`，
-   并保留 `source_strategy/source_tag/content_type`。
-7. `content` 使用 Markdown，内容要详尽、有层次感。
+1. 你只能做结构性整合：重排序、分组、补充少量过渡句和小标题，使行文更顺畅。
+2. 允许去除不同策略之间明显重复或近重复的句子、段落与问答，但只能删除重复表达，不能删除独有信息。
+3. 如果多个片段表达的是同一个意思，请融合保留信息，保证信息完整、清楚。并在该段结尾保留所有相关来源的cite。
+4. 除“重复内容去重”之外，禁止删减、概括、压缩、摘要化改写或省略输入片段中的独有信息；不要把多句内容浓缩成一句总结。
+5. 如果需要调整结构，只能搬动原句位置，或在句子之间插入少量过渡句；过渡句应服务于衔接，不要喧宾夺主。
+6. section 数量由内容需要决定，不要为了压缩篇幅或压缩 section 数量而合并过多片段。
+7. 你只需要在 `content` 中输出 Markdown 正文，并在每个自然段末尾追加 cite 标记，格式为 `[cite:F0001]` 或 `[cite:F0001,F0002]`。
+8. 每个自然段至少以一个 cite 结尾；cite 覆盖范围是“从上一个 cite 之后到当前 cite 为止”的文本。
+9. cite 只能引用输入片段里已经给出的 `cite_id`，禁止编造新的 cite id。
+10. 一个 cite 片段允许引用多个来源；如果一段内容综合了多个输入片段，请在该段结尾同时列出多个 cite id。
+11. `content_type` 使用中文短语描述当前 section 的主要内容形态。
+12. `content` 必须使用有层次的 Markdown 输出。每个 section 应有清晰标题，必要时使用 `###` 小标题、列表或引用块组织内容，避免整段平铺。
+13. Markdown 层次要服务于阅读清晰度：先总述，再分点展开，再给必要的例子或说明。
+14. `content` 要详尽、有层次感，并完整保留去重后的关键信息。
 
 {writing_style_block}
 """.strip()
 
 
 def render_fragments_for_composition(fragments: list[StrategyFragment]) -> str:
-    """把策略片段渲染成融合 prompt 所需文本。"""
+    """把策略片段渲染成融合 prompt 所需文本。
+
+    作用：
+        为 LLM-B 提供带 cite id 的稳定输入视图，让模型只负责引用现有来源 id。
+
+    关键输入输出：
+        输入为已经分配 cite id 的策略片段列表；输出为带元数据的 prompt 文本块。
+
+    调用场景：
+        `build_within_period_composition_prompt()` 在组织输入片段时调用。
+    """
 
     return "\n\n".join(
         (
-            f"- strategy_name: {item.strategy_name}\n"
+            f"- cite_id: {item.cite_id}\n"
+            f"  strategy_name: {item.strategy_name}\n"
             f"  source_tag: {item.source_tag}\n"
             f"  content_type: {item.content_type}\n"
             f"  content:\n{item.content}"

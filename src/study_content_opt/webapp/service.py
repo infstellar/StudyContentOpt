@@ -11,14 +11,17 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import HTTPException, status
 
-from study_content_opt.system_a.graphs.assembly.models import LearningMaterial
+from study_content_opt.system_a.graphs.assembly.models import LearningMaterial, StrategyFragment
 from study_content_opt.webapp.models import (
     InteractionContext,
+    ViewerCitationSpan,
+    ViewerCitationSource,
     ViewerMaterial,
     ViewerMaterialSummary,
     ViewerPeriod,
@@ -101,11 +104,17 @@ class ArtifactMaterialService:
 
         material_path = self._resolve_material_json_path(material_key)
         learning_material = self._load_learning_material(material_path)
+        fragment_lookup = {
+            fragment.cite_id: fragment
+            for fragment in learning_material.fragments
+            if fragment.cite_id is not None
+        }
         sections_by_period_id = self._group_sections_by_period(learning_material)
         before_all_sections = [
             self._build_viewer_section(
                 section=section,
                 material_id=learning_material.material_id,
+                fragment_lookup=fragment_lookup,
             )
             for section in learning_material.sections
             if section.placement == "before_all"
@@ -114,6 +123,7 @@ class ArtifactMaterialService:
             self._build_viewer_section(
                 section=section,
                 material_id=learning_material.material_id,
+                fragment_lookup=fragment_lookup,
             )
             for section in learning_material.sections
             if section.placement == "after_all"
@@ -128,6 +138,7 @@ class ArtifactMaterialService:
                     self._build_viewer_section(
                         section=section,
                         material_id=learning_material.material_id,
+                        fragment_lookup=fragment_lookup,
                     )
                     for section in sections_by_period_id.get(period.period_id, [])
                 ],
@@ -229,24 +240,69 @@ class ArtifactMaterialService:
             grouped.setdefault(section.period_id, []).append(section)
         return grouped
 
-    def _build_viewer_section(self, *, section, material_id: str) -> ViewerSection:
-        """把原始 section 转换为 viewer section。"""
+    def _build_viewer_section(
+        self,
+        *,
+        section,
+        material_id: str,
+        fragment_lookup: dict[str, StrategyFragment],
+    ) -> ViewerSection:
+        """把原始 section 转换为 viewer section。
+
+        作用：
+            在基本 section 字段之外，把 citation spans 与 cite hover 所需来源详情一起整理成 DTO。
+
+        关键输入输出：
+            输入为原始 section、material_id 和按 cite_id 建立的 fragment 查找表；
+            输出为前端可直接消费的 `ViewerSection`。
+
+        调用场景：
+            材料详情接口在构造前置、period 内和后置段落时调用。
+        """
 
         renderer_type = (
             "raw_material_restatement"
             if section.source_tag == "raw_material_restatement"
             else "markdown_default"
         )
+        citation_sources = []
+        for fragment_id in section.source_fragment_ids:
+            fragment = fragment_lookup.get(fragment_id)
+            if fragment is None:
+                continue
+            citation_sources.append(
+                ViewerCitationSource(
+                    cite_id=fragment_id,
+                    strategy_name=fragment.strategy_name,
+                    source_tag=fragment.source_tag,
+                    content_type=fragment.content_type,
+                    preview_text=self._build_preview_text(fragment.content),
+                    full_text=fragment.content,
+                )
+            )
         return ViewerSection(
             section_id=section.section_id,
             period_id=section.period_id,
             placement=section.placement,
             order=section.order,
             content=section.content,
+            content_with_cite=section.content_with_cite,
             renderer_type=renderer_type,
             default_collapsed=section.source_tag == "raw_material_restatement",
             source_tag=section.source_tag,
             content_type=section.content_type,
+            citation_spans=[
+                ViewerCitationSpan(
+                    start=item.start,
+                    end=item.end,
+                    cite_ids=list(item.cite_ids),
+                )
+                for item in section.citation_spans
+            ],
+            citation_sources=citation_sources,
+            source_fragment_ids=list(section.source_fragment_ids),
+            source_strategies=list(section.source_strategies),
+            source_tags=list(section.source_tags),
             interaction_context=InteractionContext(
                 material_id=material_id,
                 period_id=section.period_id,
@@ -254,6 +310,25 @@ class ArtifactMaterialService:
                 anchor_type="section",
             ),
         )
+
+    def _build_preview_text(self, content: str) -> str:
+        """把 fragment 正文压缩为 hover 卡片中的短摘要。
+
+        作用：
+            去掉多余空白和常见 Markdown 标记，避免 cite 浮层直接显示过长原文。
+
+        关键输入输出：
+            输入为 fragment 的 Markdown 正文；输出为适合 hover 卡片展示的短文本。
+
+        调用场景：
+            `_build_viewer_section()` 在生成 `citation_sources` 时调用。
+        """
+
+        normalized = re.sub(r"[#>*`]+", " ", content)
+        normalized = re.sub(r"\s+", " ", normalized).strip()
+        if len(normalized) <= 140:
+            return normalized
+        return normalized[:137].rstrip() + "..."
 
     def _build_viewer_slide(
         self,
@@ -298,4 +373,3 @@ class ArtifactMaterialService:
         else:
             relative_path = path_value
         return f"/api/assets?path={quote(relative_path.as_posix())}"
-

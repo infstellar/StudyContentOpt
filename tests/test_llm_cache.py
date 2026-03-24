@@ -22,6 +22,11 @@ from study_content_opt.domain.models import (
     SlideVisualContentType,
     SubtitleUnit,
 )
+from study_content_opt.providers.llm import (
+    build_text_model,
+    resolve_model_name,
+    resolve_model_route,
+)
 from study_content_opt.system_a.graphs.assembly.composition import (
     compose_within_period_fragments_with_llm,
 )
@@ -64,7 +69,7 @@ class _FakeTextModel:
         return LLMComposedSectionResponse(
             sections=[
                 {
-                    "content": f"缓存命中文本结果：{prompt[:12]}",
+                    "content": f"缓存命中文本结果：{prompt[:12]}[cite:F0001]",
                     "fused": True,
                     "source_strategy": "statement",
                     "source_tag": "cached",
@@ -182,11 +187,16 @@ def test_text_llm_cache_hits_without_rebuilding_model(monkeypatch, tmp_path: Pat
     """相同文本输入的第二次调用应直接命中缓存。"""
 
     fake_model = _FakeTextModel()
-    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    settings = AppSettings(
+        llm_model="test-model",
+        cache_dir=tmp_path / ".cache",
+        _env_file=None,
+    )
     period = _build_period()
     registry = build_default_strategy_registry(settings)
     fragments = [
         StrategyFragment(
+            cite_id="F0001",
             strategy_name="statement",
             period_id=period.period_id,
             content_type="正文",
@@ -209,6 +219,11 @@ def test_text_llm_cache_hits_without_rebuilding_model(monkeypatch, tmp_path: Pat
 
     assert fake_model.invoke_calls == 1
     assert first_sections[0].content.startswith("缓存命中文本结果")
+    assert first_sections[0].content_with_cite.endswith("[cite:F0001]")
+    assert first_sections[0].source_fragment_ids == ["F0001"]
+    assert first_sections[0].source_tags == ["test"]
+    assert first_sections[0].source_strategies == ["statement"]
+    assert len(first_sections[0].citation_spans) == 1
 
     monkeypatch.setattr(
         "study_content_opt.system_a.graphs.assembly.composition.build_text_model",
@@ -225,11 +240,174 @@ def test_text_llm_cache_hits_without_rebuilding_model(monkeypatch, tmp_path: Pat
     assert second_sections[0].content == first_sections[0].content
 
 
+def test_resolve_model_route_prefers_explicit_operation_override() -> None:
+    """显式 operation override 应优先决定 provider、model 和 base_url。"""
+
+    settings = AppSettings(
+        llm_model="default-text-model",
+        vlm_model="default-vision-model",
+        llm_operation_overrides={
+            "within_period_composition": {
+                "provider": "google_genai",
+                "model": "gemini-3.1-pro",
+                "base_url": "https://gemini-proxy.example/v1beta",
+            }
+        },
+        _env_file=None,
+    )
+    route = resolve_model_route(
+        settings,
+        model_role="text",
+        operation_name="within_period_composition",
+    )
+
+    assert route.provider == "google_genai"
+    assert route.model == "gemini-3.1-pro"
+    assert route.base_url == "https://gemini-proxy.example/v1beta"
+    assert (
+        resolve_model_name(
+            settings,
+            model_role="text",
+            operation_name="within_period_composition",
+        )
+        == "gemini-3.1-pro"
+    )
+
+
+def test_legacy_gemini_model_override_infers_google_provider() -> None:
+    """旧版仅覆写模型名的配置在 Gemini 模型上应自动切原生 provider。"""
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="default-text-model",
+        vlm_model="default-vision-model",
+        llm_operation_overrides={},
+        google_base_url="",
+        openai_base_url="https://shared-proxy.example/v1",
+        llm_operation_model_overrides={
+            "within_period_composition": "gemini-3.1-pro",
+        },
+        _env_file=None,
+    )
+    route = resolve_model_route(
+        settings,
+        model_role="text",
+        operation_name="within_period_composition",
+    )
+
+    assert route.provider == "google_genai"
+    assert route.model == "gemini-3.1-pro"
+    assert route.base_url == "https://shared-proxy.example/v1"
+    assert (
+        resolve_model_name(
+            settings,
+            model_role="vision",
+            operation_name="other_operation",
+        )
+        == "default-vision-model"
+    )
+
+
+def test_build_text_model_uses_google_genai_for_explicit_provider_override() -> None:
+    """显式指定 google_genai provider 时应构造 Gemini 原生客户端。"""
+
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="default-text-model",
+        google_api_key="test-google-api-key",
+        llm_operation_overrides={
+            "within_period_composition": {
+                "provider": "google_genai",
+                "model": "gemini-3.1-pro",
+                "base_url": "https://gemini-proxy.example/v1beta",
+            }
+        },
+        _env_file=None,
+    )
+
+    model = build_text_model(
+        settings,
+        operation_name="within_period_composition",
+    )
+
+    assert isinstance(model, ChatGoogleGenerativeAI)
+    assert model.model == "gemini-3.1-pro"
+    assert model.base_url == "https://gemini-proxy.example/v1beta"
+
+
+def test_operation_model_override_changes_cache_key(monkeypatch, tmp_path: Path) -> None:
+    """不同操作模型覆盖应生成不同缓存键，避免错误复用旧缓存。"""
+
+    first_model = _FakeTextModel()
+    second_model = _FakeTextModel()
+    period = _build_period()
+    fragments = [
+        StrategyFragment(
+            cite_id="F0001",
+            strategy_name="statement",
+            period_id=period.period_id,
+            content_type="正文",
+            source_tag="test",
+            content="这是一个需要润色的片段。",
+        )
+    ]
+
+    first_settings = AppSettings(
+        llm_model="default-model",
+        cache_dir=tmp_path / ".cache",
+        llm_operation_overrides={},
+        llm_operation_model_overrides={
+            "within_period_composition": "composition-model-v1",
+        },
+        _env_file=None,
+    )
+    registry = build_default_strategy_registry(first_settings)
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.build_text_model",
+        lambda settings, operation_name=None: first_model,
+    )
+    compose_within_period_fragments_with_llm(
+        period=period,
+        fragments=fragments,
+        registry=registry,
+        settings=first_settings,
+    )
+    assert first_model.invoke_calls == 1
+
+    second_settings = AppSettings(
+        llm_model="default-model",
+        cache_dir=tmp_path / ".cache",
+        llm_operation_overrides={},
+        llm_operation_model_overrides={
+            "within_period_composition": "composition-model-v2",
+        },
+        _env_file=None,
+    )
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.build_text_model",
+        lambda settings, operation_name=None: second_model,
+    )
+    compose_within_period_fragments_with_llm(
+        period=period,
+        fragments=fragments,
+        registry=build_default_strategy_registry(second_settings),
+        settings=second_settings,
+    )
+    assert second_model.invoke_calls == 1
+
+
 def test_vision_llm_cache_hits_without_rebuilding_model(monkeypatch, tmp_path: Path) -> None:
     """相同多模态输入的第二次策略执行应直接命中缓存。"""
 
     fake_model = _FakeVisionModel()
-    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    settings = AppSettings(
+        llm_model="test-model",
+        cache_dir=tmp_path / ".cache",
+        _env_file=None,
+    )
     period = _build_period().model_copy(
         update={
             "slide_units": [
@@ -254,7 +432,7 @@ def test_vision_llm_cache_hits_without_rebuilding_model(monkeypatch, tmp_path: P
 
     monkeypatch.setattr(
         "study_content_opt.system_a.graphs.assembly.strategies.base.build_vision_model",
-        lambda settings: fake_model,
+        lambda settings, operation_name=None: fake_model,
     )
     monkeypatch.setattr(
         "study_content_opt.system_a.graphs.assembly.strategies.base.load_slide_image",
@@ -268,7 +446,7 @@ def test_vision_llm_cache_hits_without_rebuilding_model(monkeypatch, tmp_path: P
 
     monkeypatch.setattr(
         "study_content_opt.system_a.graphs.assembly.strategies.base.build_vision_model",
-        lambda settings: pytest.fail("缓存命中时不应再次构建视觉模型"),
+        lambda settings, operation_name=None: pytest.fail("缓存命中时不应再次构建视觉模型"),
     )
 
     second_fragments = strategy.run(context)

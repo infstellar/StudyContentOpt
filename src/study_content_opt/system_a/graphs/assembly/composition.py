@@ -9,6 +9,9 @@
 
 from __future__ import annotations
 
+import re
+
+from langchain_core.exceptions import OutputParserException
 from loguru import logger
 
 from study_content_opt.config import AppSettings
@@ -16,6 +19,7 @@ from study_content_opt.domain.models import Period
 from study_content_opt.providers.llm import build_text_model
 from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
 from study_content_opt.system_a.graphs.assembly.models import (
+    CitationSpan,
     ComposedSection,
     Placement,
     StrategyFragment,
@@ -26,6 +30,273 @@ from study_content_opt.system_a.graphs.assembly.prompts import (
 )
 from study_content_opt.system_a.graphs.assembly.schemas import LLMComposedSectionResponse
 from study_content_opt.system_a.graphs.assembly.strategies.registry import StrategyRegistry
+
+_CITE_PATTERN = re.compile(r"\[cite:([A-Z]\d+(?:,[A-Z]\d+)*)\]")
+_MIN_COMPOSITION_LENGTH_RATIO = 0.10
+
+
+def _append_cite_to_markdown_blocks(content: str, cite_ids: list[str]) -> str:
+    """为机械映射内容补充段末 cite 标记。
+
+    作用：
+        在不依赖 LLM 的机械路径中，把单一来源的 cite 追加到每个正文块结尾，
+        让最终 section 与融合路径保持统一的 provenance 表达方式。
+
+    关键输入输出：
+        输入为原始 Markdown 内容和一个或多个 cite id；
+        输出为带段末 cite 标记的 Markdown 文本。
+
+    调用场景：
+        `build_mechanical_sections()` 在 before_all / after_all 或回退路径中调用。
+    """
+
+    marker = f"[cite:{','.join(cite_ids)}]"
+    parts = re.split(r"(\n\s*\n)", content.strip())
+    rendered_parts: list[str] = []
+    for part in parts:
+        if not part:
+            continue
+        if re.fullmatch(r"\n\s*\n", part):
+            rendered_parts.append(part)
+            continue
+        stripped = part.strip()
+        if not stripped:
+            rendered_parts.append(part)
+            continue
+        if stripped.startswith("#") and "\n" not in stripped:
+            rendered_parts.append(part)
+            continue
+        rendered_parts.append(f"{part.rstrip()}{marker}")
+    return "".join(rendered_parts)
+
+
+def _validate_cite_blocks(
+    *,
+    content_with_cite: str,
+    section_label: str,
+    issues: list[str] | None,
+) -> None:
+    """按自然段粒度校验 cite 是否完整。
+
+    作用：
+        对 LLM 输出做轻量约束检查，尽早发现“自然段未以 cite 结尾”等问题。
+
+    关键输入输出：
+        输入为带 cite 的 Markdown 与 section 标识；输出通过 `issues` 追加问题描述。
+
+    调用场景：
+        `compose_within_period_fragments_with_llm()` 在解析引用前调用。
+    """
+
+    if issues is None:
+        return
+    blocks = re.split(r"\n\s*\n", content_with_cite.strip())
+    for block_index, block in enumerate(blocks, start=1):
+        stripped = block.strip()
+        if not stripped:
+            continue
+        # 允许独立标题块不带 cite，其余自然段应至少出现一个 cite 标记。
+        if stripped.startswith("#") and "\n" not in stripped and "[cite:" not in stripped:
+            continue
+        if not re.search(r"\[cite:[^\]]+\]\s*$", stripped):
+            issues.append(
+                f"Section '{section_label}' block {block_index} does not end with a cite marker."
+            )
+
+
+def _parse_citation_spans(
+    *,
+    content_with_cite: str,
+    valid_cite_ids: set[str],
+    section_label: str,
+    issues: list[str] | None,
+) -> tuple[str, list[CitationSpan], list[str]]:
+    """解析带 cite 标记的 Markdown 内容。
+
+    作用：
+        把 LLM 输出中的 `[cite:...]` 语法转换成干净正文与结构化引用区间，
+        并在同一步中完成基础合法性校验。
+
+    关键输入输出：
+        输入为带 cite 的 Markdown、合法 cite id 集合与问题列表；
+        输出为清洗后的正文、citation spans 与按出现顺序收集的来源 id。
+
+    调用场景：
+        `compose_within_period_fragments_with_llm()` 和机械映射路径都会调用。
+    """
+
+    clean_parts: list[str] = []
+    spans: list[CitationSpan] = []
+    referenced_ids: list[str] = []
+    cursor = 0
+    clean_length = 0
+
+    _validate_cite_blocks(
+        content_with_cite=content_with_cite,
+        section_label=section_label,
+        issues=issues,
+    )
+
+    for match in _CITE_PATTERN.finditer(content_with_cite):
+        text_segment = content_with_cite[cursor : match.start()]
+        if text_segment:
+            start = clean_length
+            clean_parts.append(text_segment)
+            clean_length += len(text_segment)
+            cite_ids = [item.strip() for item in match.group(1).split(",") if item.strip()]
+            invalid_ids = [item for item in cite_ids if item not in valid_cite_ids]
+            if invalid_ids and issues is not None:
+                issues.append(
+                    f"Section '{section_label}' contains unknown cite ids: {', '.join(invalid_ids)}."
+                )
+            if text_segment.strip():
+                spans.append(CitationSpan(start=start, end=clean_length, cite_ids=cite_ids))
+                for cite_id in cite_ids:
+                    if cite_id not in referenced_ids:
+                        referenced_ids.append(cite_id)
+        cursor = match.end()
+
+    trailing_text = content_with_cite[cursor:]
+    if trailing_text:
+        clean_parts.append(trailing_text)
+        clean_length += len(trailing_text)
+        if trailing_text.strip() and issues is not None:
+            issues.append(
+                f"Section '{section_label}' contains trailing text without a closing cite marker."
+            )
+
+    return "".join(clean_parts).strip(), spans, referenced_ids
+
+
+def _build_composed_section(
+    *,
+    section_id: str,
+    placement: Placement,
+    period_id: str | None,
+    order: int,
+    content_type: str | None,
+    content_with_cite: str,
+    fragment_lookup: dict[str, StrategyFragment],
+    issues: list[str] | None = None,
+) -> ComposedSection:
+    """根据 cite 解析结果构造最终段落对象。
+
+    作用：
+        统一把带 cite 的原始输出转换成最终 `ComposedSection`，
+        并由程序确定性聚合来源字段，避免 provenance 依赖 LLM 填写。
+
+    关键输入输出：
+        输入为 section 基础元数据、带 cite 正文和 fragment 查找表；
+        输出为包含清洗正文、引用区间和聚合来源的最终段落对象。
+
+    调用场景：
+        机械映射路径和 LLM 融合路径都会复用该函数。
+    """
+
+    content, citation_spans, referenced_ids = _parse_citation_spans(
+        content_with_cite=content_with_cite,
+        valid_cite_ids=set(fragment_lookup),
+        section_label=section_id,
+        issues=issues,
+    )
+    source_fragment_ids = [cite_id for cite_id in referenced_ids if cite_id in fragment_lookup]
+    source_strategies: list[str] = []
+    source_tags: list[str] = []
+    for cite_id in source_fragment_ids:
+        fragment = fragment_lookup[cite_id]
+        if fragment.strategy_name not in source_strategies:
+            source_strategies.append(fragment.strategy_name)
+        if fragment.source_tag and fragment.source_tag not in source_tags:
+            source_tags.append(fragment.source_tag)
+
+    return ComposedSection(
+        section_id=section_id,
+        placement=placement,
+        period_id=period_id,
+        order=order,
+        content=content,
+        content_with_cite=content_with_cite,
+        fused=len(source_fragment_ids) > 1,
+        source_strategy=source_strategies[0] if len(source_strategies) == 1 else None,
+        source_tag=source_tags[0] if len(source_tags) == 1 else None,
+        content_type=content_type,
+        citation_spans=citation_spans,
+        source_fragment_ids=source_fragment_ids,
+        source_strategies=source_strategies,
+        source_tags=source_tags,
+    )
+
+
+def _is_raw_material_fragment(fragment: StrategyFragment) -> bool:
+    """判断片段是否属于必须机械保留的原始资料重述内容。
+
+    作用：
+        把 `raw_material_restatement` 从自由融合链路中剥离出来，
+        避免覆盖型原始资料在结构润色阶段被摘要化压缩。
+
+    关键输入输出：
+        输入为单个策略片段；输出为布尔值，表示是否应跳过 LLM 融合。
+
+    调用场景：
+        `compose_within_period_fragments_with_llm()` 在组装融合输入前调用。
+    """
+
+    return (
+        fragment.strategy_name == "raw_material_restatement"
+        or fragment.source_tag == "raw_material_restatement"
+    )
+
+
+def _split_fragments_for_composition(
+    fragments: list[StrategyFragment],
+) -> tuple[list[StrategyFragment], list[StrategyFragment]]:
+    """拆分“机械保留片段”和“允许融合片段”。
+
+    作用：
+        把覆盖型原始资料与其余解释型片段分开处理，减少润色阶段误删原文的风险。
+
+    关键输入输出：
+        输入为单个 period 的全部片段；
+        输出为 `(preserved_fragments, composable_fragments)` 二元组。
+
+    调用场景：
+        `compose_within_period_fragments_with_llm()` 在真正调用模型前调用。
+    """
+
+    preserved_fragments: list[StrategyFragment] = []
+    composable_fragments: list[StrategyFragment] = []
+    for fragment in fragments:
+        if _is_raw_material_fragment(fragment):
+            preserved_fragments.append(fragment)
+            continue
+        composable_fragments.append(fragment)
+    return preserved_fragments, composable_fragments
+
+
+def _is_composition_too_compressed(
+    *,
+    source_fragments: list[StrategyFragment],
+    composed_sections: list[ComposedSection],
+) -> bool:
+    """判断结构润色结果是否出现了明显压缩。
+
+    作用：
+        用最保守的长度比规则拦截“把大量片段压成很短总结”的结果，
+        在模型没有遵守“不删句”约束时自动触发回退。
+
+    关键输入输出：
+        输入为参与本次融合的原始片段和润色后的 section；
+        输出为布尔值，表示是否应该回退到机械映射。
+
+    调用场景：
+        `compose_within_period_fragments_with_llm()` 在拿到 LLM 结果后调用。
+    """
+
+    input_chars = sum(len(fragment.content or "") for fragment in source_fragments)
+    output_chars = sum(len(section.content or "") for section in composed_sections)
+    if input_chars <= 0:
+        return False
+    return (output_chars / input_chars) < _MIN_COMPOSITION_LENGTH_RATIO
 
 
 def sort_fragments_by_registry_order(
@@ -53,8 +324,20 @@ def build_mechanical_sections(
     section_id_prefix: str,
     registry: StrategyRegistry,
     period_id: str | None = None,
+    start_order: int = 1,
 ) -> list[ComposedSection]:
-    """把片段直接机械映射为最终段落。"""
+    """把片段直接机械映射为最终段落。
+
+    作用：
+        对无需 LLM 融合的片段做确定性 section 构造，同时自动补充 cite 和聚合来源。
+
+    关键输入输出：
+        输入为片段列表、输出位置、section 前缀和注册表；
+        输出为按顺序生成的最终段落列表。
+
+    调用场景：
+        `before_all` / `after_all` 机械映射，以及 LLM 融合失败时的保守回退路径。
+    """
 
     ordered_items = sort_fragments_by_registry_order(fragments=fragments, registry=registry)
     logger.info(
@@ -64,18 +347,21 @@ def build_mechanical_sections(
         period_id=period_id,
     )
     sections: list[ComposedSection] = []
-    for order, fragment in enumerate(ordered_items, start=1):
+    for order, fragment in enumerate(ordered_items, start=start_order):
+        if not fragment.cite_id:
+            raise ValueError("Mechanical section construction requires fragment.cite_id.")
         sections.append(
-            ComposedSection(
+            _build_composed_section(
                 section_id=f"{section_id_prefix}_{order:03d}",
                 placement=placement,
                 period_id=period_id,
                 order=order,
-                content=fragment.content,
-                fused=False,
-                source_strategy=fragment.strategy_name,
-                source_tag=fragment.source_tag,
                 content_type=fragment.content_type,
+                content_with_cite=_append_cite_to_markdown_blocks(
+                    fragment.content,
+                    [fragment.cite_id],
+                ),
+                fragment_lookup={fragment.cite_id: fragment},
             )
         )
     return sections
@@ -89,7 +375,18 @@ def compose_within_period_fragments_with_llm(
     settings: AppSettings,
     issues: list[str] | None = None,
 ) -> list[ComposedSection]:
-    """使用 LLM-B 对单个 period 的片段做结构性整合。"""
+    """使用 LLM-B 对单个 period 的片段做结构性整合。
+
+    作用：
+        让模型专注于内容融合与 cite 标记，再由程序解析 cite 并恢复结构化 provenance。
+
+    关键输入输出：
+        输入为当前 period、片段列表、策略注册表和全局配置；
+        输出为带引用区间和聚合来源信息的最终段落列表。
+
+    调用场景：
+        `compose_fragments()` 在处理 within-period 片段时调用。
+    """
 
     if not fragments:
         logger.info(
@@ -98,8 +395,29 @@ def compose_within_period_fragments_with_llm(
         )
         return []
 
+    preserved_fragments, composable_fragments = _split_fragments_for_composition(fragments)
+    sections = build_mechanical_sections(
+        fragments=preserved_fragments,
+        placement="within_period",
+        section_id_prefix=f"section_{period.period_id}",
+        registry=registry,
+        period_id=period.period_id,
+        start_order=1,
+    )
+    if not composable_fragments:
+        logger.info(
+            "Skipped LLM composition because all fragments were preserved mechanically",
+            period_id=period.period_id,
+            preserved_fragment_count=len(preserved_fragments),
+        )
+        return sections
+
     integration_hints = []
-    for fragment in fragments:
+    fragment_lookup: dict[str, StrategyFragment] = {}
+    for fragment in composable_fragments:
+        if not fragment.cite_id:
+            raise ValueError("LLM composition requires fragment.cite_id.")
+        fragment_lookup[fragment.cite_id] = fragment
         hint = registry.get(fragment.strategy_name).integration_hint
         if hint not in integration_hints:
             integration_hints.append(hint)
@@ -108,7 +426,7 @@ def compose_within_period_fragments_with_llm(
         period_id=period.period_id,
         period_title=period.title,
         teaching_goal=period.teaching_goal,
-        fragment_text=render_fragments_for_composition(fragments),
+        fragment_text=render_fragments_for_composition(composable_fragments),
         integration_hint_text=(
             "\n".join(f"- {item}" for item in integration_hints) or "- 无额外提示。"
         ),
@@ -117,48 +435,62 @@ def compose_within_period_fragments_with_llm(
     logger.info(
         "Invoking LLM for within-period composition",
         period_id=period.period_id,
-        fragment_count=len(fragments),
+        fragment_count=len(composable_fragments),
+        preserved_fragment_count=len(preserved_fragments),
         integration_hint_count=len(integration_hints),
     )
-    response = invoke_structured_output_with_cache(
-        settings=settings,
-        schema=LLMComposedSectionResponse,
-        model_factory=build_text_model,
-        invoke_input=prompt,
-        operation_name="within_period_composition",
-        model_role="text",
-        cache_input_payload={
-            "period_id": period.period_id,
-            "prompt": prompt,
-        },
-    )
-    sections: list[ComposedSection] = []
+    try:
+        response = invoke_structured_output_with_cache(
+            settings=settings,
+            schema=LLMComposedSectionResponse,
+            model_factory=build_text_model,
+            invoke_input=prompt,
+            operation_name="within_period_composition",
+            model_role="text",
+            cache_input_payload={
+                "period_id": period.period_id,
+                "prompt": prompt,
+            },
+        )
+    except OutputParserException as error:
+        msg = (
+            "LLM-B composition returned malformed structured output for period "
+            f"'{period.period_id}', discarded this response and fell back to mechanical mapping."
+        )
+        logger.warning(
+            msg,
+            period_id=period.period_id,
+            error_type=type(error).__name__,
+        )
+        if issues is not None:
+            issues.append(msg)
+        response = LLMComposedSectionResponse(sections=[])
+    llm_sections: list[ComposedSection] = []
     for order, item in enumerate(response.sections, start=1):
-        content = item.content.strip()
-        if not content:
+        content_with_cite = item.content.strip()
+        if not content_with_cite:
             continue
-        sections.append(
-            ComposedSection(
-                section_id=f"section_{period.period_id}_{order:03d}",
+        llm_sections.append(
+            _build_composed_section(
+                section_id=f"section_{period.period_id}_{order + len(sections):03d}",
                 placement="within_period",
                 period_id=period.period_id,
-                order=order,
-                content=content,
-                fused=item.fused,
-                source_strategy=item.source_strategy,
-                source_tag=item.source_tag,
+                order=order + len(sections),
                 content_type=item.content_type,
+                content_with_cite=content_with_cite,
+                fragment_lookup=fragment_lookup,
+                issues=issues,
             )
         )
     logger.info(
         "Completed within-period composition",
         period_id=period.period_id,
-        section_count=len(sections),
+        section_count=len(sections) + len(llm_sections),
         llm_section_count=len(response.sections),
     )
 
     # 这里保留一个保守回退，避免结构化润色阶段把已生成的内容全部丢失。
-    if not sections:
+    if not llm_sections:
         msg = (
             "LLM-B composition returned no sections for period "
             f"'{period.period_id}', fell back to mechanical mapping."
@@ -166,11 +498,33 @@ def compose_within_period_fragments_with_llm(
         logger.warning(msg)
         if issues is not None:
             issues.append(msg)
-        return build_mechanical_sections(
-            fragments=fragments,
+        llm_sections = build_mechanical_sections(
+            fragments=composable_fragments,
             placement="within_period",
             section_id_prefix=f"section_{period.period_id}",
             registry=registry,
             period_id=period.period_id,
+            start_order=len(sections) + 1,
         )
+    elif _is_composition_too_compressed(
+        source_fragments=composable_fragments,
+        composed_sections=llm_sections,
+    ):
+        msg = (
+            "LLM-B composition compressed content too aggressively for period "
+            f"'{period.period_id}', fell back to mechanical mapping."
+        )
+        logger.warning(msg)
+        if issues is not None:
+            issues.append(msg)
+        llm_sections = build_mechanical_sections(
+            fragments=composable_fragments,
+            placement="within_period",
+            section_id_prefix=f"section_{period.period_id}",
+            registry=registry,
+            period_id=period.period_id,
+            start_order=len(sections) + 1,
+        )
+
+    sections.extend(llm_sections)
     return sections

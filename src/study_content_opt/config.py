@@ -9,8 +9,25 @@
 
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class LLMOperationOverride(BaseModel):
+    """单个操作的模型覆盖配置。
+
+    作用：
+        描述某个 `operation_name` 在运行时应使用的 provider、模型名与可选上游地址，
+        作为按操作路由模型的最小配置单元。
+
+    调用场景：
+        `AppSettings.llm_operation_overrides` 从环境变量解析后，
+        provider 层会读取该对象决定具体走哪种 LangChain 客户端。
+    """
+
+    provider: str | None = None
+    model: str | None = None
+    base_url: str | None = None
 
 
 class AppSettings(BaseSettings):
@@ -33,6 +50,8 @@ class AppSettings(BaseSettings):
     llm_provider: str = "openai"
     llm_model: str
     vlm_model: str | None = None
+    llm_operation_overrides: dict[str, LLMOperationOverride] = Field(default_factory=dict)
+    llm_operation_model_overrides: dict[str, str] = Field(default_factory=dict)
     llm_request_timeout_seconds: int = 600
     llm_max_retries: int = 0
     llm_max_parallel_calls: int = 4
@@ -45,6 +64,8 @@ class AppSettings(BaseSettings):
 
     openai_api_key: str | None = None
     openai_base_url: str | None = None
+    google_api_key: str | None = None
+    google_base_url: str | None = None
 
     default_period_min_seconds: int = Field(default=5 * 60)
     default_period_target_seconds: int = Field(default=10 * 60)

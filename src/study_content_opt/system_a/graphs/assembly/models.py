@@ -141,11 +141,29 @@ class StrategyFragment(BaseModel):
         策略执行层产出后，由 `compose_fragments()` 节点统一整合。
     """
 
+    cite_id: str | None = None
     strategy_name: str
     period_id: str | None = None
     content_type: str
     source_tag: str | None = None
     content: str
+
+
+class CitationSpan(BaseModel):
+    """最终段落中的引用区间对象。
+
+    作用：
+        表示清洗掉 cite 标记后的正文中，一个连续文本区间对应了哪些来源 id，
+        让后端和前端都可以基于结构化结果处理 provenance。
+
+    调用场景：
+        `compose_fragments()` 在解析 LLM 输出中的 cite 语法后生成该对象，
+        渲染层和调试视图读取该对象完成来源展示。
+    """
+
+    start: int
+    end: int
+    cite_ids: list[str] = Field(default_factory=list)
 
 
 class ComposedSection(BaseModel):
@@ -164,10 +182,15 @@ class ComposedSection(BaseModel):
     period_id: str | None = None
     order: int
     content: str
+    content_with_cite: str | None = None
     fused: bool
     source_strategy: str | None = None
     source_tag: str | None = None
     content_type: str | None = None
+    citation_spans: list[CitationSpan] = Field(default_factory=list)
+    source_fragment_ids: list[str] = Field(default_factory=list)
+    source_strategies: list[str] = Field(default_factory=list)
+    source_tags: list[str] = Field(default_factory=list)
 
 
 class LearningMaterial(BaseModel):

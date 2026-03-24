@@ -286,7 +286,10 @@ def _resolve_thread_local_slide_understanding_model(
 
     model = getattr(worker_state, "slide_understanding_model", None)
     if model is None:
-        model = build_vision_model(settings).with_structured_output(SlideUnderstandingResult)
+        model = build_vision_model(
+            settings,
+            operation_name="slide_understanding",
+        ).with_structured_output(SlideUnderstandingResult)
         worker_state.slide_understanding_model = model
     return model
 
@@ -310,7 +313,10 @@ def _resolve_thread_local_slide_alignment_model(
 
     model = getattr(worker_state, "slide_alignment_model", None)
     if model is None:
-        model = build_vision_model(settings).with_structured_output(SlideAlignmentResult)
+        model = build_vision_model(
+            settings,
+            operation_name="slide_alignment",
+        ).with_structured_output(SlideAlignmentResult)
         worker_state.slide_alignment_model = model
     return model
 

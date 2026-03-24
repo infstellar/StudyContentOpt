@@ -23,16 +23,37 @@ export interface InteractionContext {
   anchor_type: "section" | "slide" | "material";
 }
 
+export interface ViewerCitationSpan {
+  start: number;
+  end: number;
+  cite_ids: string[];
+}
+
+export interface ViewerCitationSource {
+  cite_id: string;
+  strategy_name: string;
+  source_tag?: string | null;
+  content_type?: string | null;
+  preview_text: string;
+  full_text: string;
+}
+
 export interface ViewerSection {
   section_id: string;
   period_id?: string | null;
   placement: string;
   order: number;
   content: string;
+  content_with_cite?: string | null;
   renderer_type: string;
   default_collapsed: boolean;
   source_tag?: string | null;
   content_type?: string | null;
+  citation_spans: ViewerCitationSpan[];
+  citation_sources: ViewerCitationSource[];
+  source_fragment_ids: string[];
+  source_strategies: string[];
+  source_tags: string[];
   interaction_context: InteractionContext;
 }
 

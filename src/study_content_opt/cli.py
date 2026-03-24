@@ -75,6 +75,10 @@ def run(
                 "llm_provider": settings.llm_provider,
                 "llm_model": settings.llm_model,
                 "vlm_model": settings.vlm_model,
+                "llm_operation_override_count": len(settings.llm_operation_overrides),
+                "llm_operation_model_override_count": len(
+                    settings.llm_operation_model_overrides
+                ),
                 "cache_dir": settings.cache_dir,
                 "default_period_target_seconds": settings.default_period_target_seconds,
                 "default_chunk_target_seconds": settings.default_chunk_target_seconds,

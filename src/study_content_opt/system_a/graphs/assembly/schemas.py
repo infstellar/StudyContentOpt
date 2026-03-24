@@ -9,7 +9,11 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+import json
+import re
+from typing import Any
+
+from pydantic import BaseModel, Field, model_validator
 
 
 class LLMPeriodStrategyAssignment(BaseModel):
@@ -43,7 +47,7 @@ class LLMComposedSectionItem(BaseModel):
     """单个融合段落项。"""
 
     content: str
-    fused: bool
+    fused: bool = False
     source_strategy: str | None = None
     source_tag: str | None = None
     content_type: str | None = None
@@ -53,6 +57,39 @@ class LLMComposedSectionResponse(BaseModel):
     """LLM-B 润色器的结构化输出。"""
 
     sections: list[LLMComposedSectionItem] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_compat_payload(cls, value: Any) -> Any:
+        """兼容不同模型返回的 section 负载形态。
+
+        作用：
+            兼容 Gemini 等模型偶尔返回的“顶层数组”或 fenced JSON 字符串，
+            统一归一成 `{"sections": [...]}` 结构，减少 provider 差异对业务层的影响。
+
+        关键输入输出：
+            输入为 Pydantic 校验前的任意对象；
+            输出为可被 `LLMComposedSectionResponse` 正常校验的对象。
+
+        调用场景：
+            `with_structured_output()` 返回裸数组或 JSON 字符串时，
+            在 schema 层进行一次轻量兼容处理。
+        """
+
+        if isinstance(value, str):
+            stripped = value.strip()
+            # 兼容 ```json ... ``` 形式的包裹输出，避免 provider 在文本模式下多包一层。
+            fenced_match = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", stripped, re.DOTALL)
+            if fenced_match:
+                stripped = fenced_match.group(1).strip()
+            try:
+                value = json.loads(stripped)
+            except json.JSONDecodeError:
+                return value
+
+        if isinstance(value, list):
+            return {"sections": value}
+        return value
 
 
 class LLMRawMaterialSubtitleCoverageItem(BaseModel):

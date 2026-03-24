@@ -14,6 +14,7 @@ import base64
 import time
 from pathlib import Path
 
+from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import HumanMessage
 
 from study_content_opt.config import AppSettings
@@ -24,6 +25,9 @@ from study_content_opt.domain.models import (
     SlideUnit,
     SlideVisualContentType,
     SubtitleUnit,
+)
+from study_content_opt.system_a.graphs.assembly.composition import (
+    compose_within_period_fragments_with_llm,
 )
 from study_content_opt.system_a.graphs.assembly.context_builders import build_single_period_context
 from study_content_opt.system_a.graphs.assembly.models import (
@@ -45,6 +49,7 @@ from study_content_opt.system_a.graphs.assembly.prompts import (
     build_within_period_composition_prompt,
 )
 from study_content_opt.system_a.graphs.assembly.schemas import (
+    LLMComposedSectionResponse,
     LLMPeriodStrategyAssignment,
     LLMRawMaterialRestatementResponse,
     LLMStrategyFragmentResponse,
@@ -463,6 +468,7 @@ def test_execute_strategies_injects_raw_transcript_per_strategy(monkeypatch) -> 
     )
 
     assert len(state["strategy_fragments"]) == 2
+    assert [fragment.cite_id for fragment in state["strategy_fragments"]] == ["F0001", "F0002"]
     assert raw_strategy.seen_raw_transcripts == ["First part introduction. First part detail."]
     assert summary_only_strategy.seen_raw_transcripts == [None]
     assert raw_strategy.seen_include_slide_images == [True]
@@ -502,6 +508,10 @@ def test_execute_strategies_preserves_fragment_order_when_parallel(monkeypatch) 
     assert [fragment.content for fragment in state["strategy_fragments"]] == [
         "ordered_strategy:period_001",
         "ordered_strategy:period_002",
+    ]
+    assert [fragment.cite_id for fragment in state["strategy_fragments"]] == [
+        "F0001",
+        "F0002",
     ]
 
 
@@ -776,7 +786,7 @@ def test_build_strategy_execution_prompt_includes_style_instruction() -> None:
 
 
 def test_build_within_period_composition_prompt_includes_style_instruction() -> None:
-    """结构润色 prompt 应复用文风约束，并显式要求重述片段排在最前面。"""
+    """结构润色 prompt 应复用文风约束，并显式要求去重与 Markdown 分层。"""
 
     prompt = build_within_period_composition_prompt(
         period_id="period_001",
@@ -789,8 +799,131 @@ def test_build_within_period_composition_prompt_includes_style_instruction() -> 
 
     assert "## 文风要求" in prompt
     assert "不要使用破折号，不要频繁使用双引号。" in prompt
-    assert "source_strategy=raw_material_restatement" in prompt
-    assert "第一个 section" in prompt
+    assert "允许去除不同策略之间明显重复或近重复的句子" in prompt
+    assert "保留信息最完整、最清楚的一版" in prompt
+    assert "section 数量由内容需要决定" in prompt
+    assert "必须使用有层次的 Markdown 输出" in prompt
+    assert "[cite:F0001]" in prompt
+    assert "每个自然段至少以一个 cite 结尾" in prompt
+
+
+def test_compose_within_period_fragments_keeps_raw_material_outside_llm(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """原始资料重述片段应机械保留，不参与结构性融合输入。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    registry = build_default_strategy_registry(settings)
+    fragments = [
+        StrategyFragment(
+            cite_id="F0001",
+            strategy_name="raw_material_restatement",
+            period_id=period.period_id,
+            content_type="原始课程资料重述",
+            source_tag="raw_material_restatement",
+            content="### 原始资料\n\n第一句原始内容。",
+        ),
+        StrategyFragment(
+            cite_id="F0002",
+            strategy_name="statement",
+            period_id=period.period_id,
+            content_type="正文",
+            source_tag="exposition",
+            content="第二句解释内容。",
+        ),
+    ]
+
+    def _fake_invoke(**kwargs):
+        prompt = kwargs["invoke_input"]
+        assert "第一句原始内容" not in prompt
+        assert "cite_id: F0001" not in prompt
+        assert "第二句解释内容" in prompt
+        return LLMComposedSectionResponse(
+            sections=[
+                {
+                    "content": "第二句解释内容。[cite:F0002]",
+                    "content_type": "正文",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    sections = compose_within_period_fragments_with_llm(
+        period=period,
+        fragments=fragments,
+        registry=registry,
+        settings=settings,
+    )
+
+    assert len(sections) == 2
+    assert sections[0].content == "### 原始资料\n\n第一句原始内容。"
+    assert sections[0].source_tags == ["raw_material_restatement"]
+    assert sections[1].content == "第二句解释内容。"
+    assert sections[1].source_fragment_ids == ["F0002"]
+
+
+def test_compose_within_period_fragments_falls_back_when_llm_over_compresses(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """结构润色结果过度压缩时应自动回退到机械映射。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    registry = build_default_strategy_registry(settings)
+    fragments = [
+        StrategyFragment(
+            cite_id="F0001",
+            strategy_name="statement",
+            period_id=period.period_id,
+            content_type="正文一",
+            source_tag="exposition",
+            content="第一段很长的原始解释内容。" * 20,
+        ),
+        StrategyFragment(
+            cite_id="F0002",
+            strategy_name="faq",
+            period_id=period.period_id,
+            content_type="正文二",
+            source_tag="faq",
+            content="第二段同样很长的补充说明内容。" * 20,
+        ),
+    ]
+    issues: list[str] = []
+
+    def _fake_invoke(**kwargs):
+        return LLMComposedSectionResponse(
+            sections=[
+                {
+                    "content": "一句很短的总结。[cite:F0001,F0002]",
+                    "content_type": "总结",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    sections = compose_within_period_fragments_with_llm(
+        period=period,
+        fragments=fragments,
+        registry=registry,
+        settings=settings,
+        issues=issues,
+    )
+
+    assert len(sections) == 2
+    assert sections[0].content == fragments[0].content
+    assert sections[1].content == fragments[1].content
+    assert any("compressed content too aggressively" in item for item in issues)
 
 
 def test_build_raw_material_restatement_prompt_requires_full_coverage() -> None:
@@ -827,3 +960,161 @@ def test_build_raw_material_restatement_prompt_requires_full_coverage() -> None:
     assert "subtitle_id: sub_0001" in prompt
     assert "slide_id: slide_001" in prompt
     assert "解释要平实、清楚。" in prompt
+
+
+def test_compose_within_period_fragments_preserves_multi_source_provenance(monkeypatch) -> None:
+    """融合后的 section 应通过 cite 还原多来源 provenance。"""
+
+    class _FakeTextModel:
+        """返回固定 cite 融合结果的最小模型桩。"""
+
+        def with_structured_output(self, schema):
+            """保持与真实模型接口一致。"""
+
+            return self
+
+        def invoke(self, prompt: str):
+            """返回带多来源 cite 的固定结构化结果。"""
+
+            return {
+                "sections": [
+                    {
+                        "content": (
+                            "这是来自第一段来源的说明。[cite:F0001]\n\n"
+                            "这是融合后的解释段落。[cite:F0001,F0002]"
+                        ),
+                        "content_type": "综合讲解",
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.build_text_model",
+        lambda settings: _FakeTextModel(),
+    )
+
+    registry = build_default_strategy_registry(AppSettings(llm_model="test-model"))
+    sections = compose_within_period_fragments_with_llm(
+        period=_build_periods()[0],
+        fragments=[
+            StrategyFragment(
+                cite_id="F0001",
+                strategy_name="statement",
+                period_id="period_001",
+                content_type="基础陈述",
+                source_tag="exposition",
+                content="第一段片段。",
+            ),
+            StrategyFragment(
+                cite_id="F0002",
+                strategy_name="multi_perspective",
+                period_id="period_001",
+                content_type="总体理解",
+                source_tag="multi_perspective",
+                content="第二段片段。",
+            ),
+        ],
+        registry=registry,
+        settings=AppSettings(llm_model="test-model"),
+    )
+
+    assert len(sections) == 1
+    assert sections[0].content_with_cite is not None
+    assert "[cite:F0001,F0002]" in sections[0].content_with_cite
+    assert sections[0].source_fragment_ids == ["F0001", "F0002"]
+    assert sections[0].source_tags == ["exposition", "multi_perspective"]
+    assert sections[0].source_strategies == ["statement", "multi_perspective"]
+    assert sections[0].source_tag is None
+    assert sections[0].source_strategy is None
+    assert sections[0].fused is True
+    assert len(sections[0].citation_spans) == 2
+
+
+def test_composed_section_response_accepts_top_level_list() -> None:
+    """融合响应 schema 应兼容 Gemini 返回的顶层数组。"""
+
+    response = LLMComposedSectionResponse.model_validate(
+        [
+            {
+                "content": "第一段内容。[cite:F0001]",
+                "content_type": "正文",
+            }
+        ]
+    )
+
+    assert len(response.sections) == 1
+    assert response.sections[0].content == "第一段内容。[cite:F0001]"
+    assert response.sections[0].content_type == "正文"
+
+
+def test_composed_section_response_accepts_fenced_json_string() -> None:
+    """融合响应 schema 应兼容被 Markdown 代码块包裹的 JSON 字符串。"""
+
+    response = LLMComposedSectionResponse.model_validate(
+        """```json
+[
+  {
+    "content": "第二段内容。[cite:F0002]",
+    "content_type": "总结"
+  }
+]
+```"""
+    )
+
+    assert len(response.sections) == 1
+    assert response.sections[0].content == "第二段内容。[cite:F0002]"
+    assert response.sections[0].content_type == "总结"
+
+
+def test_compose_within_period_fragments_discards_malformed_structured_output(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """结构化输出彻底跑偏时，应直接丢弃并回退到机械映射。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    registry = build_default_strategy_registry(settings)
+    fragments = [
+        StrategyFragment(
+            cite_id="F0001",
+            strategy_name="statement",
+            period_id=period.period_id,
+            content_type="正文一",
+            source_tag="exposition",
+            content="第一段解释内容。",
+        ),
+        StrategyFragment(
+            cite_id="F0002",
+            strategy_name="faq",
+            period_id=period.period_id,
+            content_type="正文二",
+            source_tag="faq",
+            content="第二段补充内容。",
+        ),
+    ]
+    issues: list[str] = []
+
+    def _fake_invoke(**kwargs):
+        raise OutputParserException(
+            "Invalid json output",
+            llm_output="## 这是一段不合规的 Markdown 正文",
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    sections = compose_within_period_fragments_with_llm(
+        period=period,
+        fragments=fragments,
+        registry=registry,
+        settings=settings,
+        issues=issues,
+    )
+
+    assert len(sections) == 2
+    assert sections[0].content == "第一段解释内容。"
+    assert sections[1].content == "第二段补充内容。"
+    assert any("discarded this response" in item for item in issues)

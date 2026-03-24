@@ -126,6 +126,20 @@ function toggleMaterialsPanel(): void {
   isMaterialsPanelCollapsed.value = !isMaterialsPanelCollapsed.value;
 }
 
+/**
+ * 作用：
+ *   把后端返回的字符串列表整理成紧凑的调试展示文本。
+ *
+ * 关键输入输出：
+ *   输入为来源标签或策略名列表；输出为适合界面显示的单行文本。
+ *
+ * 调用场景：
+ *   section 调试标签需要展示聚合 provenance 时调用。
+ */
+function joinDebugValues(values: string[]): string {
+  return values.length > 0 ? values.join(", ") : "none";
+}
+
 onMounted(() => {
   void loadMaterials();
 });
@@ -198,8 +212,18 @@ onMounted(() => {
               <span class="section-chip strategy-chip">
                 renderer_type: {{ section.renderer_type }}
               </span>
+              <span class="section-chip strategy-chip">
+                source_tags: {{ joinDebugValues(section.source_tags) }}
+              </span>
+              <span class="section-chip strategy-chip">
+                source_strategies: {{ joinDebugValues(section.source_strategies) }}
+              </span>
             </div>
-            <MarkdownContent :content="section.content" />
+            <MarkdownContent
+              :content="section.content"
+              :content-with-cite="section.content_with_cite"
+              :citation-sources="section.citation_sources"
+            />
           </div>
         </section>
 
@@ -220,9 +244,19 @@ onMounted(() => {
                   <span class="section-chip strategy-chip">
                     renderer_type: {{ section.renderer_type }}
                   </span>
+                  <span class="section-chip strategy-chip">
+                    source_tags: {{ joinDebugValues(section.source_tags) }}
+                  </span>
+                  <span class="section-chip strategy-chip">
+                    source_strategies: {{ joinDebugValues(section.source_strategies) }}
+                  </span>
                 </span>
               </summary>
-              <MarkdownContent :content="section.content" />
+              <MarkdownContent
+                :content="section.content"
+                :content-with-cite="section.content_with_cite"
+                :citation-sources="section.citation_sources"
+              />
             </details>
           </div>
         </section>
@@ -242,8 +276,18 @@ onMounted(() => {
               <span class="section-chip strategy-chip">
                 renderer_type: {{ section.renderer_type }}
               </span>
+              <span class="section-chip strategy-chip">
+                source_tags: {{ joinDebugValues(section.source_tags) }}
+              </span>
+              <span class="section-chip strategy-chip">
+                source_strategies: {{ joinDebugValues(section.source_strategies) }}
+              </span>
             </div>
-            <MarkdownContent :content="section.content" />
+            <MarkdownContent
+              :content="section.content"
+              :content-with-cite="section.content_with_cite"
+              :citation-sources="section.citation_sources"
+            />
           </div>
         </section>
       </template>

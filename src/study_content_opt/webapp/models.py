@@ -50,6 +50,41 @@ class InteractionContext(BaseModel):
     anchor_type: Literal["section", "slide", "material"]
 
 
+class ViewerCitationSpan(BaseModel):
+    """viewer 引用区间对象。
+
+    作用：
+        表示正文去掉 cite 语法后的字符区间与来源 id 的对应关系，
+        供前端后续做 cite 渲染与来源高亮。
+
+    调用场景：
+        材料详情接口中的 section 会附带该对象列表。
+    """
+
+    start: int
+    end: int
+    cite_ids: list[str] = Field(default_factory=list)
+
+
+class ViewerCitationSource(BaseModel):
+    """viewer 单条引用来源对象。
+
+    作用：
+        为正文中的 cite hover 卡片提供可直接展示的来源元信息，
+        避免前端再去原始 fragment 列表中做推断和查找。
+
+    调用场景：
+        材料详情接口中的 section 会附带该对象列表，供前端建立 cite id 到来源详情的映射。
+    """
+
+    cite_id: str
+    strategy_name: str
+    source_tag: str | None = None
+    content_type: str | None = None
+    preview_text: str
+    full_text: str
+
+
 class ViewerSection(BaseModel):
     """viewer 段落对象。
 
@@ -66,10 +101,16 @@ class ViewerSection(BaseModel):
     placement: str
     order: int
     content: str
+    content_with_cite: str | None = None
     renderer_type: str = "markdown_default"
     default_collapsed: bool = False
     source_tag: str | None = None
     content_type: str | None = None
+    citation_spans: list[ViewerCitationSpan] = Field(default_factory=list)
+    citation_sources: list[ViewerCitationSource] = Field(default_factory=list)
+    source_fragment_ids: list[str] = Field(default_factory=list)
+    source_strategies: list[str] = Field(default_factory=list)
+    source_tags: list[str] = Field(default_factory=list)
     interaction_context: InteractionContext
 
 
@@ -157,4 +198,3 @@ class ViewerMaterial(BaseModel):
     after_all_sections: list[ViewerSection] = Field(default_factory=list)
     source_coverage: dict[str, int | float] = Field(default_factory=dict)
     generation_metadata: dict[str, str | int | float | bool] = Field(default_factory=dict)
-

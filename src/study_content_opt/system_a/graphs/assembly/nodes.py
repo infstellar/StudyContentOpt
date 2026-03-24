@@ -320,7 +320,7 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
             len(names) for names in strategy_plan.period_strategy_map.values()
         ),
     )
-    return {"strategy_fragments": fragments}
+    return {"strategy_fragments": _assign_fragment_cite_ids(fragments)}
 
 
 def _execute_single_period_strategy_task(
@@ -346,6 +346,27 @@ def _execute_single_period_strategy_task(
         strategy_name=spec.strategy_name,
         fragments=produced_fragments,
     )
+
+
+def _assign_fragment_cite_ids(fragments: list[StrategyFragment]) -> list[StrategyFragment]:
+    """为策略片段分配稳定 cite id。
+
+    作用：
+        在进入融合阶段前为所有 fragment 生成可引用的来源 id，
+        让后续 LLM-B 和渲染层都可以稳定追踪 provenance。
+
+    关键输入输出：
+        输入为按执行顺序排列的片段列表；输出为补齐 `cite_id` 的新片段列表。
+
+    调用场景：
+        `execute_strategies()` 在收集完全部策略结果后调用。
+    """
+
+    width = max(4, len(str(len(fragments))))
+    assigned: list[StrategyFragment] = []
+    for index, fragment in enumerate(fragments, start=1):
+        assigned.append(fragment.model_copy(update={"cite_id": f"F{index:0{width}d}"}))
+    return assigned
 
 
 def _group_fragments_by_placement(

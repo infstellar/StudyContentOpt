@@ -81,7 +81,16 @@ def _write_sample_material(project_root: Path) -> None:
             "period_strategy_map": {"period_001": ["statement"]},
             "global_strategy_names": [],
         },
-        "fragments": [],
+        "fragments": [
+            {
+                "cite_id": "F0001",
+                "strategy_name": "statement",
+                "period_id": "period_001",
+                "content_type": "原始课程资料重述",
+                "source_tag": "raw_material_restatement",
+                "content": "测试正文。",
+            }
+        ],
         "sections": [
             {
                 "section_id": "section_period_001_001",
@@ -89,10 +98,15 @@ def _write_sample_material(project_root: Path) -> None:
                 "period_id": "period_001",
                 "order": 1,
                 "content": "### 原始课程资料重述\n\n测试正文。",
+                "content_with_cite": "### 原始课程资料重述\n\n测试正文。[cite:F0001]",
                 "fused": False,
                 "source_strategy": "statement",
                 "source_tag": "raw_material_restatement",
                 "content_type": "原始课程资料重述",
+                "citation_spans": [{"start": 13, "end": 18, "cite_ids": ["F0001"]}],
+                "source_fragment_ids": ["F0001"],
+                "source_strategies": ["statement"],
+                "source_tags": ["raw_material_restatement"],
             }
         ],
         "source_coverage": {
@@ -103,7 +117,7 @@ def _write_sample_material(project_root: Path) -> None:
         },
         "generation_metadata": {
             "mode": "test",
-            "fragment_count": 0,
+            "fragment_count": 1,
             "section_count": 1,
         },
     }
@@ -151,6 +165,13 @@ def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
     )
     assert payload["periods"][0]["sections"][0]["renderer_type"] == "raw_material_restatement"
     assert payload["periods"][0]["sections"][0]["default_collapsed"] is True
+    assert payload["periods"][0]["sections"][0]["content_with_cite"].endswith("[cite:F0001]")
+    assert payload["periods"][0]["sections"][0]["source_fragment_ids"] == ["F0001"]
+    assert payload["periods"][0]["sections"][0]["source_tags"] == ["raw_material_restatement"]
+    assert payload["periods"][0]["sections"][0]["citation_sources"][0]["cite_id"] == "F0001"
+    assert (
+        payload["periods"][0]["sections"][0]["citation_sources"][0]["strategy_name"] == "statement"
+    )
 
 
 def test_get_asset_serves_project_file(tmp_path: Path) -> None:
@@ -163,4 +184,3 @@ def test_get_asset_serves_project_file(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     assert response.content == b"fake-image"
-

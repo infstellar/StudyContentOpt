@@ -139,7 +139,7 @@ def test_understand_slides_uses_cache(monkeypatch, tmp_path: Path) -> None:
     )
     monkeypatch.setattr(
         "study_content_opt.system_a.graphs.slide_processing.nodes.build_vision_model",
-        lambda settings: fake_model,
+        lambda settings, operation_name=None: fake_model,
     )
 
     settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
@@ -202,7 +202,7 @@ def test_understand_slides_rebuilds_outdated_cache(monkeypatch, tmp_path: Path) 
     )
     monkeypatch.setattr(
         "study_content_opt.system_a.graphs.slide_processing.nodes.build_vision_model",
-        lambda settings: fake_model,
+        lambda settings, operation_name=None: fake_model,
     )
 
     state = understand_slides(
@@ -242,7 +242,7 @@ def test_understand_slides_writes_cache_under_course_scope(
     )
     monkeypatch.setattr(
         "study_content_opt.system_a.graphs.slide_processing.nodes.build_vision_model",
-        lambda settings: fake_model,
+        lambda settings, operation_name=None: fake_model,
     )
 
     state = understand_slides(
@@ -304,7 +304,7 @@ def test_align_slides_to_periods_mounts_timestamped_slides_without_vlm(
 
     monkeypatch.setattr(
         "study_content_opt.system_a.graphs.slide_processing.nodes.build_vision_model",
-        lambda settings: pytest.fail("带时间戳的 slide 不应触发 VLM 对齐"),
+        lambda settings, operation_name=None: pytest.fail("带时间戳的 slide 不应触发 VLM 对齐"),
     )
 
     state = align_slides_to_periods_or_chunks(
@@ -356,7 +356,7 @@ def test_align_slides_to_periods_writes_vlm_cache_under_course_scope(
 
     monkeypatch.setattr(
         "study_content_opt.system_a.graphs.slide_processing.nodes.build_vision_model",
-        lambda settings: fake_model,
+        lambda settings, operation_name=None: fake_model,
     )
 
     state = align_slides_to_periods_or_chunks(

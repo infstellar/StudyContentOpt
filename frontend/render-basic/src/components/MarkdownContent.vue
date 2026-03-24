@@ -2,39 +2,493 @@
 /**
  * 作用：
  *   把 section Markdown 正文渲染为 HTML，并在内容更新后触发 MathJax typeset。
+ *   如果后端提供了 `content_with_cite`，则额外把 `[cite:...]` 渲染成正文内的 inline cite，
+ *   并支持 hover 预览与点击固定打开的来源面板。
  *
  * 调用场景：
  *   主阅读区展示 section.content 时调用。
  */
 
 import MarkdownIt from "markdown-it";
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 
 import { typesetElement } from "../composables/useMathJax";
+import type { ViewerCitationSource } from "../types";
 
 const props = defineProps<{
   content: string;
+  contentWithCite?: string | null;
+  citationSources?: ViewerCitationSource[];
 }>();
 
 const containerRef = ref<HTMLElement | null>(null);
+const panelRef = ref<HTMLElement | null>(null);
 const markdown = new MarkdownIt({
   html: false,
   linkify: true,
   breaks: true,
 });
 
-const renderedHtml = computed(() => markdown.render(props.content ?? ""));
+interface InlineCiteToken {
+  placeholder: string;
+  citeIds: string[];
+}
+
+/**
+ * 作用：
+ *   记录当前浮动面板绑定的 cite 状态，区分临时 hover 预览与点击固定打开。
+ *
+ * 调用场景：
+ *   cite token 鼠标交互和浮动面板定位逻辑都会读写该状态。
+ */
+type CitePanelMode = "preview" | "pinned";
+
+/**
+ * 作用：
+ *   对字符串做最小 HTML 转义，避免 hover 卡片中的动态文本破坏当前 DOM。
+ *
+ * 关键输入输出：
+ *   输入为原始文本；输出为可安全插入 HTML 片段的转义结果。
+ *
+ * 调用场景：
+ *   生成 cite hover 卡片内容时调用。
+ */
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+/**
+ * 作用：
+ *   生成渲染阶段使用的安全占位符，避免 Markdown 解析时把 cite 当成普通文本输出。
+ *
+ * 关键输入输出：
+ *   输入为顺序索引；输出为仅包含大写字母和数字的占位符字符串。
+ *
+ * 调用场景：
+ *   `renderedHtml` 在把 cite 语法替换成可回填节点前调用。
+ */
+function buildCitePlaceholder(index: number): string {
+  // 这里使用纯字母数字且带显式边界的占位符，既避免 `CITETOKEN1`
+  // 误命中 `CITETOKEN10`，也避免下划线被 Markdown 解析成强调语法。
+  return `CITETOKENX${index}X`;
+}
+
+/**
+ * 作用：
+ *   把 cite id 列表渲染成正文里的独立 token 组 HTML。
+ *
+ * 关键输入输出：
+ *   输入为 cite id 数组；输出为可插入 `v-html` 的 HTML 片段。
+ *
+ * 调用场景：
+ *   Markdown 渲染完成后，把临时占位符回填成真正的 inline cite 时调用。
+ */
+function renderInlineCiteHtml(citeIds: string[]): string {
+  const citeTokens = citeIds
+    .map(
+      (citeId) =>
+        `<button type="button" class="inline-cite-token" data-cite-token="true" data-cite-id="${escapeHtml(citeId)}">` +
+        `${escapeHtml(citeId)}` +
+        `</button>`
+    )
+    .join(`<span class="inline-cite-separator">, </span>`);
+
+  return (
+    `<sup class="inline-cite" aria-label="引用来源 ${escapeHtml(citeIds.join(", "))}">` +
+    `<span class="inline-cite-bracket">[</span>` +
+    citeTokens +
+    `<span class="inline-cite-bracket">]</span>` +
+    `</sup>`
+  );
+}
+
+const citationSourceLookup = computed<Record<string, ViewerCitationSource>>(() => {
+  const lookup: Record<string, ViewerCitationSource> = {};
+  for (const source of props.citationSources ?? []) {
+    lookup[source.cite_id] = source;
+  }
+  return lookup;
+});
+
+const renderedHtml = computed(() => {
+  const markdownSource = props.contentWithCite?.trim() || props.content || "";
+  const citeTokens: InlineCiteToken[] = [];
+  const sourceWithPlaceholders = markdownSource.replace(
+    /\[cite:([A-Z]\d+(?:,[A-Z]\d+)*)\]/g,
+    (_matched, rawIds: string) => {
+      const placeholder = buildCitePlaceholder(citeTokens.length);
+      citeTokens.push({
+        placeholder,
+        citeIds: rawIds.split(",").map((item) => item.trim()),
+      });
+      return placeholder;
+    }
+  );
+  let html = markdown.render(sourceWithPlaceholders);
+  for (const token of citeTokens) {
+    html = html.replaceAll(token.placeholder, renderInlineCiteHtml(token.citeIds));
+  }
+  return html;
+});
+
+const hoveredCiteId = ref<string | null>(null);
+const pinnedCiteId = ref<string | null>(null);
+const panelMode = ref<CitePanelMode | null>(null);
+const activeAnchorElement = ref<HTMLElement | null>(null);
+const panelStyle = ref<Record<string, string>>({});
+
+const activeCiteId = computed(() => pinnedCiteId.value ?? hoveredCiteId.value);
+const isPreviewOpen = computed(() => Boolean(activeCiteId.value && panelMode.value === "preview"));
+const isPinnedOpen = computed(() => Boolean(activeCiteId.value && panelMode.value === "pinned"));
+const activeCitationSource = computed<ViewerCitationSource | null>(() => {
+  const citeId = activeCiteId.value;
+  if (!citeId) {
+    return null;
+  }
+  return citationSourceLookup.value[citeId] ?? null;
+});
+const activeCitationSourceHtml = computed(() => {
+  const markdownSource =
+    activeCitationSource.value?.full_text?.trim() ||
+    activeCitationSource.value?.preview_text ||
+    "未找到该 cite 的来源详情。";
+  return markdown.render(markdownSource);
+});
+
+/**
+ * 作用：
+ *   判断某个事件目标是否仍位于 cite token 或面板内部，用于避免无意抖动关闭。
+ *
+ * 关键输入输出：
+ *   输入为事件 relatedTarget；输出为布尔值，表示是否仍处于引用交互域中。
+ *
+ * 调用场景：
+ *   鼠标离开 cite token 或面板时调用。
+ */
+function isInsideCiteInteractionArea(target: EventTarget | null): boolean {
+  if (!(target instanceof Node)) {
+    return false;
+  }
+  const tokenElement = target instanceof HTMLElement ? target.closest("[data-cite-token='true']") : null;
+  return Boolean(tokenElement || panelRef.value?.contains(target));
+}
+
+/**
+ * 作用：
+ *   根据当前 token 的屏幕位置计算浮动面板坐标，保证正文附近可读且不遮挡太多内容。
+ *
+ * 关键输入输出：
+ *   输入为触发交互的 cite token 元素；输出通过 `panelStyle` 更新浮动面板定位样式。
+ *
+ * 调用场景：
+ *   hover、click、滚动与窗口尺寸变化后都会调用。
+ */
+function updatePanelPosition(anchorElement: HTMLElement | null): void {
+  activeAnchorElement.value = anchorElement;
+  if (!anchorElement) {
+    panelStyle.value = {};
+    return;
+  }
+
+  const rect = anchorElement.getBoundingClientRect();
+  const panelWidth = Math.min(420, window.innerWidth - 32);
+  const estimatedPanelHeight = 320;
+  const left = Math.min(
+    Math.max(16, rect.left + rect.width / 2 - panelWidth / 2),
+    window.innerWidth - panelWidth - 16
+  );
+  const preferTop = rect.bottom + 12;
+  const top =
+    preferTop + estimatedPanelHeight <= window.innerHeight - 16
+      ? preferTop
+      : Math.max(16, rect.top - estimatedPanelHeight - 12);
+
+  panelStyle.value = {
+    left: `${left}px`,
+    top: `${top}px`,
+    width: `${panelWidth}px`,
+  };
+}
+
+/**
+ * 作用：
+ *   以 hover 方式预览单个 cite 来源；如果当前已有固定面板，则不打断用户阅读。
+ *
+ * 调用场景：
+ *   正文内的 cite token 鼠标移入时调用。
+ */
+function openPreview(citeId: string, anchorElement: HTMLElement): void {
+  if (pinnedCiteId.value) {
+    return;
+  }
+  hoveredCiteId.value = citeId;
+  panelMode.value = "preview";
+  updatePanelPosition(anchorElement);
+}
+
+/**
+ * 作用：
+ *   以固定面板方式打开单个 cite 来源，供用户慢慢阅读并在正文外移动鼠标。
+ *
+ * 调用场景：
+ *   正文内的 cite token 被点击时调用。
+ */
+function pinCitationSource(citeId: string, anchorElement: HTMLElement): void {
+  pinnedCiteId.value = citeId;
+  hoveredCiteId.value = null;
+  panelMode.value = "pinned";
+  updatePanelPosition(anchorElement);
+}
+
+/**
+ * 作用：
+ *   关闭当前 cite 面板，并清空 hover / pinned 状态。
+ *
+ * 调用场景：
+ *   点击关闭按钮、按下 Esc 或点击外部区域时调用。
+ */
+function closeCitationPanel(): void {
+  hoveredCiteId.value = null;
+  pinnedCiteId.value = null;
+  panelMode.value = null;
+  updatePanelPosition(null);
+}
+
+/**
+ * 作用：
+ *   通过事件代理识别正文中的 cite token hover 行为，避免在 `v-html` DOM 上绑定零散监听器。
+ *
+ * 调用场景：
+ *   Markdown 正文根节点的 `mouseover` 事件触发时调用。
+ */
+function handleArticleMouseOver(event: MouseEvent): void {
+  const tokenElement =
+    event.target instanceof HTMLElement
+      ? event.target.closest<HTMLElement>("[data-cite-token='true']")
+      : null;
+  if (!tokenElement) {
+    return;
+  }
+  const citeId = tokenElement.dataset.citeId;
+  if (!citeId) {
+    return;
+  }
+  openPreview(citeId, tokenElement);
+}
+
+/**
+ * 作用：
+ *   当鼠标离开 cite token 且没有进入浮动面板时，关闭临时 hover 预览。
+ *
+ * 调用场景：
+ *   Markdown 正文根节点的 `mouseout` 事件触发时调用。
+ */
+function handleArticleMouseOut(event: MouseEvent): void {
+  if (pinnedCiteId.value) {
+    return;
+  }
+  const tokenElement =
+    event.target instanceof HTMLElement
+      ? event.target.closest<HTMLElement>("[data-cite-token='true']")
+      : null;
+  if (!tokenElement) {
+    return;
+  }
+  if (isInsideCiteInteractionArea(event.relatedTarget)) {
+    return;
+  }
+  closeCitationPanel();
+}
+
+/**
+ * 作用：
+ *   通过事件代理处理 cite token 点击，将临时 hover 预览升级为固定浮动面板。
+ *
+ * 调用场景：
+ *   Markdown 正文根节点的 `click` 事件触发时调用。
+ */
+function handleArticleClick(event: MouseEvent): void {
+  const tokenElement =
+    event.target instanceof HTMLElement
+      ? event.target.closest<HTMLElement>("[data-cite-token='true']")
+      : null;
+  if (!tokenElement) {
+    return;
+  }
+  event.preventDefault();
+  const citeId = tokenElement.dataset.citeId;
+  if (!citeId) {
+    return;
+  }
+  if (pinnedCiteId.value === citeId) {
+    closeCitationPanel();
+    return;
+  }
+  pinCitationSource(citeId, tokenElement);
+}
+
+/**
+ * 作用：
+ *   处理点击外部区域和 Esc 键关闭固定面板，保证面板能像常规 popover 一样可控收起。
+ *
+ * 调用场景：
+ *   组件挂载后注册为全局事件监听器。
+ */
+function handleGlobalPointerDown(event: MouseEvent): void {
+  if (!pinnedCiteId.value) {
+    return;
+  }
+  const target = event.target;
+  if (isInsideCiteInteractionArea(target)) {
+    return;
+  }
+  closeCitationPanel();
+}
+
+function handleGlobalKeyDown(event: KeyboardEvent): void {
+  if (event.key === "Escape" && (pinnedCiteId.value || hoveredCiteId.value)) {
+    closeCitationPanel();
+  }
+}
+
+function handlePanelMouseLeave(event: MouseEvent): void {
+  if (pinnedCiteId.value) {
+    return;
+  }
+  if (isInsideCiteInteractionArea(event.relatedTarget)) {
+    return;
+  }
+  closeCitationPanel();
+}
+
+function handleViewportChange(): void {
+  if (pinnedCiteId.value) {
+    return;
+  }
+  if (activeAnchorElement.value && hoveredCiteId.value) {
+    updatePanelPosition(activeAnchorElement.value);
+  }
+}
 
 watch(
-  renderedHtml,
+  [renderedHtml, activeCitationSourceHtml, panelMode],
   async () => {
     await nextTick();
     await typesetElement(containerRef.value);
+    await typesetElement(panelRef.value);
   },
   { immediate: true }
 );
+
+watch(
+  () => props.contentWithCite,
+  () => {
+    closeCitationPanel();
+  }
+);
+
+onMounted(() => {
+  window.addEventListener("resize", handleViewportChange);
+  window.addEventListener("scroll", handleViewportChange, true);
+  document.addEventListener("mousedown", handleGlobalPointerDown);
+  document.addEventListener("keydown", handleGlobalKeyDown);
+});
+
+onUnmounted(() => {
+  window.removeEventListener("resize", handleViewportChange);
+  window.removeEventListener("scroll", handleViewportChange, true);
+  document.removeEventListener("mousedown", handleGlobalPointerDown);
+  document.removeEventListener("keydown", handleGlobalKeyDown);
+});
 </script>
 
 <template>
-  <article ref="containerRef" class="markdown-content" v-html="renderedHtml"></article>
+  <article
+    ref="containerRef"
+    class="markdown-content"
+    v-html="renderedHtml"
+    @mouseover="handleArticleMouseOver"
+    @mouseout="handleArticleMouseOut"
+    @click="handleArticleClick"
+  ></article>
+  <Teleport to="body">
+    <div
+      v-if="isPreviewOpen"
+      ref="panelRef"
+      class="inline-cite-panel"
+      :style="panelStyle"
+      @mouseleave="handlePanelMouseLeave"
+    >
+      <div class="inline-cite-panel-header">
+        <div class="inline-cite-panel-title-group">
+          <span class="inline-cite-panel-eyebrow">
+            {{ panelMode === "pinned" ? "引用来源" : "来源预览" }}
+          </span>
+          <h4>{{ activeCitationSource?.cite_id || activeCiteId }}</h4>
+        </div>
+        <button
+          type="button"
+          class="inline-cite-panel-close"
+          aria-label="关闭引用来源面板"
+          @click="closeCitationPanel"
+        >
+          关闭
+        </button>
+      </div>
+      <div class="inline-cite-panel-body">
+        <div class="inline-cite-panel-meta">
+          <span>{{ activeCitationSource?.strategy_name || "unknown" }}</span>
+          <span>source_tag: {{ activeCitationSource?.source_tag || "none" }}</span>
+          <span>content_type: {{ activeCitationSource?.content_type || "none" }}</span>
+        </div>
+        <p class="inline-cite-panel-preview">
+          {{ activeCitationSource?.preview_text || "未找到该 cite 的来源详情。" }}
+        </p>
+      </div>
+    </div>
+    <div
+      v-else-if="isPinnedOpen"
+      class="inline-cite-modal-overlay"
+      @click="closeCitationPanel"
+    >
+      <div
+        ref="panelRef"
+        class="inline-cite-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="引用来源详情"
+        @click.stop
+      >
+        <div class="inline-cite-modal-header">
+          <div class="inline-cite-panel-title-group">
+            <span class="inline-cite-panel-eyebrow">引用来源</span>
+            <h4>{{ activeCitationSource?.cite_id || activeCiteId }}</h4>
+          </div>
+          <button
+            type="button"
+            class="inline-cite-panel-close"
+            aria-label="关闭引用来源面板"
+            @click="closeCitationPanel"
+          >
+            关闭
+          </button>
+        </div>
+        <div class="inline-cite-modal-body">
+          <div class="inline-cite-panel-meta">
+            <span>{{ activeCitationSource?.strategy_name || "unknown" }}</span>
+            <span>source_tag: {{ activeCitationSource?.source_tag || "none" }}</span>
+            <span>content_type: {{ activeCitationSource?.content_type || "none" }}</span>
+          </div>
+          <div class="inline-cite-modal-content">
+            <article class="markdown-content inline-cite-modal-markdown" v-html="activeCitationSourceHtml"></article>
+          </div>
+        </div>
+      </div>
+    </div>
+  </Teleport>
 </template>

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -24,13 +25,14 @@ from loguru import logger
 from pydantic import BaseModel, ValidationError
 
 from study_content_opt.config import AppSettings
+from study_content_opt.providers.llm import resolve_model_route
 
 
 def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
     *,
     settings: AppSettings,
     schema: type[StructuredResponseT],
-    model_factory: Callable[[AppSettings], Any],
+    model_factory: Callable[..., Any],
     invoke_input: Any,
     operation_name: str,
     model_role: str,
@@ -79,7 +81,11 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
             return cached_result
 
     start_ts = perf_counter()
-    model = model_factory(settings).with_structured_output(schema)
+    model = _build_model_for_operation(
+        model_factory=model_factory,
+        settings=settings,
+        operation_name=operation_name,
+    ).with_structured_output(schema)
     result = schema.model_validate(model.invoke(invoke_input))
     duration_ms = round((perf_counter() - start_ts) * 1000, 2)
     logger.info(
@@ -120,30 +126,63 @@ def _build_cache_identity[StructuredResponseT: BaseModel](
 ) -> dict[str, Any]:
     """构造用于生成缓存键的稳定身份信息。"""
 
+    route = resolve_model_route(
+        settings,
+        model_role=model_role,
+        operation_name=operation_name,
+    )
     identity: dict[str, Any] = {
         "cache_version": settings.llm_cache_version,
         "operation_name": operation_name,
-        "provider": settings.llm_provider,
+        "provider": route.provider,
         "model_role": model_role,
-        "model": _resolve_model_name(settings, model_role),
+        "model": route.model,
         "schema_name": schema.__name__,
         "schema_hash": _build_schema_hash(schema),
         "request": normalized_request,
     }
-    if settings.openai_base_url:
-        # 这里把 base_url 纳入签名，避免不同上游网关共享同一份缓存。
-        identity["base_url"] = "https://newapi.stellarformation.icu/v1"# settings.openai_base_url
+    if route.base_url:
+        # 这里把实际生效的 base_url 纳入签名，避免不同上游网关共享同一份缓存。
+        identity["base_url"] = route.base_url
     if not settings.llm_cache_ignore_temperature_in_key:
         identity["temperature"] = 0
     return identity
 
 
-def _resolve_model_name(settings: AppSettings, model_role: str) -> str:
-    """根据模型角色解析实际模型名。"""
+def _build_model_for_operation(
+    *,
+    model_factory: Callable[..., Any],
+    settings: AppSettings,
+    operation_name: str,
+) -> Any:
+    """按调用操作名构造模型实例。
 
-    if model_role == "vision":
-        return settings.vlm_model or settings.llm_model
-    return settings.llm_model
+    作用：
+        让模型工厂可以逐步升级为支持 `operation_name` 的新签名，
+        同时兼容历史上只接收 `settings` 的旧工厂或测试桩对象。
+
+    关键输入输出：
+        输入为模型工厂、全局配置和当前操作名；
+        输出为尚未附加 `with_structured_output()` 的模型实例。
+
+    调用场景：
+        `invoke_structured_output_with_cache()` 在发起真实模型调用前调用。
+    """
+
+    try:
+        signature = inspect.signature(model_factory)
+    except (TypeError, ValueError):
+        signature = None
+
+    if signature is not None:
+        parameters = signature.parameters.values()
+        accepts_operation_name = (
+            "operation_name" in signature.parameters
+            or any(item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters)
+        )
+        if accepts_operation_name:
+            return model_factory(settings, operation_name=operation_name)
+    return model_factory(settings)
 
 
 def _build_schema_hash[StructuredResponseT: BaseModel](schema: type[StructuredResponseT]) -> str:
