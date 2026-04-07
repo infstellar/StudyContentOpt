@@ -138,6 +138,130 @@ def _resolve_explicit_override(
     return settings.llm_operation_overrides.get(operation_name)
 
 
+def _resolve_route_chain(
+    settings: AppSettings,
+    *,
+    operation_name: str | None,
+) -> list[LLMOperationOverride]:
+    """读取按 operation 配置的有序路由链。
+
+    作用：
+        支持为单个 operation 声明“主路由 + fallback 路由”的候选列表，
+        让协议切换和模型切换成为 provider 层配置，而不是业务层特判。
+
+    关键输入输出：
+        输入为全局配置和当前操作名；
+        输出为该操作配置的路由链；未配置时返回空列表。
+
+    调用场景：
+        `resolve_model_routes()` 在计算单次调用的候选模型顺序时调用。
+    """
+
+    if not operation_name:
+        return []
+    return settings.llm_operation_route_chains.get(operation_name, [])
+
+
+def _build_route_from_override(
+    settings: AppSettings,
+    *,
+    model_role: str,
+    default_provider: str,
+    default_model: str,
+    override: LLMOperationOverride,
+) -> ResolvedModelRoute:
+    """把单个 override 配置解析成可执行路由。
+
+    作用：
+        统一处理 provider/model/base_url 的缺省补全逻辑，
+        确保路由链中的每个候选项都能被稳定解析。
+
+    调用场景：
+        `resolve_model_routes()` 在消费显式 override 和 fallback 链时调用。
+    """
+
+    provider = _normalize_provider_name(override.provider or default_provider)
+    model = override.model or default_model
+    base_url = override.base_url or _resolve_default_base_url(
+        settings,
+        provider=provider,
+    )
+    return ResolvedModelRoute(provider=provider, model=model, base_url=base_url)
+
+
+def resolve_model_routes(
+    settings: AppSettings,
+    *,
+    model_role: str,
+    operation_name: str | None = None,
+) -> list[ResolvedModelRoute]:
+    """根据操作名和模型角色解析候选调用路由链。
+
+    作用：
+        把 operation 级模型选择统一抽象成“按顺序尝试的候选路由列表”，
+        让主模型失败后可切换到备用模型，同时保持业务层只依赖单一调用入口。
+
+    关键输入输出：
+        输入为全局配置、模型角色和可选操作名；
+        输出为至少包含一个 `ResolvedModelRoute` 的有序列表，第一个元素即主路由。
+
+    调用场景：
+        provider 层和缓存层需要决定是否存在 fallback 路由时调用。
+    """
+
+    default_provider = _normalize_provider_name(settings.llm_provider)
+    default_model = _resolve_default_model_name(settings, model_role=model_role)
+
+    route_chain = _resolve_route_chain(settings, operation_name=operation_name)
+    if route_chain:
+        return [
+            _build_route_from_override(
+                settings,
+                model_role=model_role,
+                default_provider=default_provider,
+                default_model=default_model,
+                override=item,
+            )
+            for item in route_chain
+        ]
+
+    explicit_override = _resolve_explicit_override(settings, operation_name=operation_name)
+    if explicit_override is not None:
+        return [
+            _build_route_from_override(
+                settings,
+                model_role=model_role,
+                default_provider=default_provider,
+                default_model=default_model,
+                override=explicit_override,
+            )
+        ]
+
+    legacy_override_model = None
+    if operation_name:
+        legacy_override_model = settings.llm_operation_model_overrides.get(operation_name)
+    if legacy_override_model:
+        provider = default_provider
+        if _looks_like_gemini_model(legacy_override_model):
+            # 兼容旧配置：当只覆写模型名且明显是 Gemini 模型时，自动切到原生 Gemini provider。
+            provider = "google_genai"
+        return [
+            ResolvedModelRoute(
+                provider=provider,
+                model=legacy_override_model,
+                base_url=_resolve_default_base_url(settings, provider=provider),
+            )
+        ]
+
+    return [
+        ResolvedModelRoute(
+            provider=default_provider,
+            model=default_model,
+            base_url=_resolve_default_base_url(settings, provider=default_provider),
+        )
+    ]
+
+
 def resolve_model_route(
     settings: AppSettings,
     *,
@@ -158,38 +282,11 @@ def resolve_model_route(
         模型工厂和缓存签名构造都会复用该函数。
     """
 
-    default_provider = _normalize_provider_name(settings.llm_provider)
-    default_model = _resolve_default_model_name(settings, model_role=model_role)
-
-    explicit_override = _resolve_explicit_override(settings, operation_name=operation_name)
-    if explicit_override is not None:
-        provider = _normalize_provider_name(explicit_override.provider or default_provider)
-        model = explicit_override.model or default_model
-        base_url = explicit_override.base_url or _resolve_default_base_url(
-            settings,
-            provider=provider,
-        )
-        return ResolvedModelRoute(provider=provider, model=model, base_url=base_url)
-
-    legacy_override_model = None
-    if operation_name:
-        legacy_override_model = settings.llm_operation_model_overrides.get(operation_name)
-    if legacy_override_model:
-        provider = default_provider
-        if _looks_like_gemini_model(legacy_override_model):
-            # 兼容旧配置：当只覆写模型名且明显是 Gemini 模型时，自动切到原生 Gemini provider。
-            provider = "google_genai"
-        return ResolvedModelRoute(
-            provider=provider,
-            model=legacy_override_model,
-            base_url=_resolve_default_base_url(settings, provider=provider),
-        )
-
-    return ResolvedModelRoute(
-        provider=default_provider,
-        model=default_model,
-        base_url=_resolve_default_base_url(settings, provider=default_provider),
-    )
+    return resolve_model_routes(
+        settings,
+        model_role=model_role,
+        operation_name=operation_name,
+    )[0]
 
 
 def resolve_model_name(
@@ -236,6 +333,7 @@ def _build_openai_chat_model(
         `build_text_model()` 和 `build_vision_model()` 在路由到 openai provider 时调用。
     """
 
+    openai_extra_options = _build_openai_extra_options(settings)
     return ChatOpenAI(
         model=route.model,
         api_key=settings.openai_api_key,
@@ -243,7 +341,32 @@ def _build_openai_chat_model(
         temperature=0,
         request_timeout=settings.llm_request_timeout_seconds,
         max_retries=settings.llm_max_retries,
+        **openai_extra_options,
     )
+
+
+def _build_openai_extra_options(settings: AppSettings) -> dict[str, Any]:
+    """构造 OpenAI 客户端的附加参数。
+
+    作用：
+        统一管理 Responses API 相关配置，让项目默认优先走 Responses API，
+        同时保留对 OpenAI-compatible 代理的显式回退开关。
+
+    关键输入输出：
+        输入为全局配置；
+        输出为可直接传给 `ChatOpenAI` 的附加关键字参数。
+
+    调用场景：
+        `_build_openai_chat_model()` 在实例化 `ChatOpenAI` 前调用。
+    """
+
+    options: dict[str, Any] = {
+        "use_responses_api": settings.llm_openai_use_responses_api,
+        "use_previous_response_id": settings.llm_openai_use_previous_response_id,
+    }
+    if settings.llm_openai_output_version:
+        options["output_version"] = settings.llm_openai_output_version
+    return options
 
 
 def _build_google_genai_chat_model(
@@ -288,6 +411,7 @@ def _build_chat_model(
     settings: AppSettings,
     model_role: str,
     operation_name: str | None,
+    route_override: ResolvedModelRoute | None = None,
 ) -> Any:
     """按路由结果构造具体的 LangChain chat model。
 
@@ -302,7 +426,7 @@ def _build_chat_model(
         `build_text_model()` 和 `build_vision_model()` 的底层实现都会复用。
     """
 
-    route = resolve_model_route(
+    route = route_override or resolve_model_route(
         settings,
         model_role=model_role,
         operation_name=operation_name,
@@ -330,6 +454,7 @@ def build_text_model(
     settings: AppSettings,
     *,
     operation_name: str | None = None,
+    route_override: ResolvedModelRoute | None = None,
 ) -> Any:
     """创建文本模型实例。
 
@@ -344,6 +469,7 @@ def build_text_model(
         settings=settings,
         model_role="text",
         operation_name=operation_name,
+        route_override=route_override,
     )
 
 
@@ -351,6 +477,7 @@ def build_vision_model(
     settings: AppSettings,
     *,
     operation_name: str | None = None,
+    route_override: ResolvedModelRoute | None = None,
 ) -> Any:
     """创建视觉模型实例。
 
@@ -365,4 +492,5 @@ def build_vision_model(
         settings=settings,
         model_role="vision",
         operation_name=operation_name,
+        route_override=route_override,
     )

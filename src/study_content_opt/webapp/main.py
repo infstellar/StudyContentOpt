@@ -49,11 +49,12 @@ def create_webapp(
     app = FastAPI(title="Study Content Opt Viewer API", version="0.1.0")
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-        ],
-        allow_credentials=True,
+        # 这里采用本地开发优先的全开放 CORS 策略，
+        # 便于不同端口、不同网卡地址或独立前端页面直接访问当前 API。
+        allow_origins=["*"],
+        # `allow_origins=["*"]` 与携带凭证的跨域响应语义不兼容，
+        # 因此这里显式关闭 credentials，保持行为清晰且符合 Starlette 约束。
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -143,4 +144,3 @@ def create_webapp(
 
 
 app = create_webapp()
-

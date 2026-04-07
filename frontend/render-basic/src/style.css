@@ -142,6 +142,28 @@ button {
   line-height: 1.2;
 }
 
+.viewer-config {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #35578c;
+  font-size: 0.88rem;
+}
+
+.viewer-config-input {
+  width: 72px;
+  padding: 6px 10px;
+  border: 1px solid rgba(41, 86, 171, 0.18);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #17355e;
+}
+
+.viewer-config-unit {
+  color: #5b6a82;
+  font-size: 0.82rem;
+}
+
 .hero-subtitle {
   margin: 12px 0 0;
   max-width: 60ch;
@@ -198,6 +220,10 @@ button {
 .strategy-chip {
   background: #f5f8fc;
   color: #4f607c;
+}
+
+.markdown-content {
+  font-size: var(--reader-font-size, 1rem);
 }
 
 .markdown-content :is(h1, h2, h3, h4) {

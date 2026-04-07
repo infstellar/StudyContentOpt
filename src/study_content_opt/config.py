@@ -51,6 +51,9 @@ class AppSettings(BaseSettings):
     llm_model: str
     vlm_model: str | None = None
     llm_operation_overrides: dict[str, LLMOperationOverride] = Field(default_factory=dict)
+    llm_operation_route_chains: dict[str, list[LLMOperationOverride]] = Field(
+        default_factory=dict
+    )
     llm_operation_model_overrides: dict[str, str] = Field(default_factory=dict)
     llm_request_timeout_seconds: int = 600
     llm_max_retries: int = 0
@@ -61,6 +64,9 @@ class AppSettings(BaseSettings):
     llm_cache_minify_prompt_whitespace: bool = False
     llm_cache_ignore_temperature_in_key: bool = False
     llm_writing_style_prompt: str = ""
+    llm_openai_use_responses_api: bool = True
+    llm_openai_output_version: str | None = "responses/v1"
+    llm_openai_use_previous_response_id: bool = False
 
     openai_api_key: str | None = None
     openai_base_url: str | None = None

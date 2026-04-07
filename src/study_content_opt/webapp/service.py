@@ -79,10 +79,17 @@ class ArtifactMaterialService:
         for material_path in material_paths:
             key = material_path.parent.relative_to(self.artifacts_dir).as_posix()
             learning_material = self._load_learning_material(material_path)
+            try:
+                # 列表展示名优先使用相对仓库根目录的路径，
+                # 这样能稳定区分不同产物目录，又不会把绝对路径直接暴露给前端。
+                path_label = material_path.parent.relative_to(self.project_root).as_posix()
+            except ValueError:
+                path_label = key
             summaries.append(
                 ViewerMaterialSummary(
                     key=key,
                     title=learning_material.title,
+                    path_label=path_label,
                     period_count=len(learning_material.content_core.periods),
                     section_count=len(learning_material.sections),
                 )

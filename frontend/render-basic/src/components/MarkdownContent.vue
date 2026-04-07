@@ -34,6 +34,11 @@ interface InlineCiteToken {
   citeIds: string[];
 }
 
+interface MathToken {
+  placeholder: string;
+  source: string;
+}
+
 /**
  * 作用：
  *   记录当前浮动面板绑定的 cite 状态，区分临时 hover 预览与点击固定打开。
@@ -80,6 +85,54 @@ function buildCitePlaceholder(index: number): string {
 
 /**
  * 作用：
+ *   为公式源码生成渲染阶段占位符，避免 Markdown 先把 `\(`、`\[` 等定界符当普通转义字符吃掉。
+ *
+ * 关键输入输出：
+ *   输入为顺序索引；输出为仅包含大写字母和数字的稳定占位符。
+ *
+ * 调用场景：
+ *   `renderedHtml` 在进入 Markdown 渲染前保护公式源码时调用。
+ */
+function buildMathPlaceholder(index: number): string {
+  return `MATHTOKENX${index}X`;
+}
+
+/**
+ * 作用：
+ *   在交给 MarkdownIt 之前保护公式定界符，并在渲染后还原，
+ *   让正文与弹窗里的 TeX 内容共用同一套安全渲染链。
+ *
+ * 关键输入输出：
+ *   输入为原始 Markdown 字符串；输出为保留公式源码后的 HTML。
+ *
+ * 调用场景：
+ *   正文内容和 cite 弹窗详情都通过这里渲染。
+ */
+function renderMarkdownWithProtectedMath(source: string): string {
+  const mathTokens: MathToken[] = [];
+  const sourceWithProtectedMath = source.replace(
+    /\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|\$(?:\\.|[^$\n\\])+\$/g,
+    (matched: string) => {
+      const placeholder = buildMathPlaceholder(mathTokens.length);
+      mathTokens.push({
+        placeholder,
+        source: matched,
+      });
+      return placeholder;
+    }
+  );
+  let html = markdown.render(sourceWithProtectedMath);
+  for (const token of mathTokens) {
+    // 这里回填到 `v-html` 的是 HTML 字符串而不是纯文本，
+    // 因此公式中的 `<`、`>` 需要先转义，避免像 `0<E<∞` 这样的不等式
+    // 被浏览器误当成标签起始符吞掉正文。
+    html = html.replaceAll(token.placeholder, escapeHtml(token.source));
+  }
+  return html;
+}
+
+/**
+ * 作用：
  *   把 cite id 列表渲染成正文里的独立 token 组 HTML。
  *
  * 关键输入输出：
@@ -118,7 +171,7 @@ const citationSourceLookup = computed<Record<string, ViewerCitationSource>>(() =
 const renderedHtml = computed(() => {
   const markdownSource = props.contentWithCite?.trim() || props.content || "";
   const citeTokens: InlineCiteToken[] = [];
-  const sourceWithPlaceholders = markdownSource.replace(
+  const sourceWithCitePlaceholders = markdownSource.replace(
     /\[cite:([A-Z]\d+(?:,[A-Z]\d+)*)\]/g,
     (_matched, rawIds: string) => {
       const placeholder = buildCitePlaceholder(citeTokens.length);
@@ -129,7 +182,7 @@ const renderedHtml = computed(() => {
       return placeholder;
     }
   );
-  let html = markdown.render(sourceWithPlaceholders);
+  let html = renderMarkdownWithProtectedMath(sourceWithCitePlaceholders);
   for (const token of citeTokens) {
     html = html.replaceAll(token.placeholder, renderInlineCiteHtml(token.citeIds));
   }
@@ -157,7 +210,7 @@ const activeCitationSourceHtml = computed(() => {
     activeCitationSource.value?.full_text?.trim() ||
     activeCitationSource.value?.preview_text ||
     "未找到该 cite 的来源详情。";
-  return markdown.render(markdownSource);
+  return renderMarkdownWithProtectedMath(markdownSource);
 });
 
 /**

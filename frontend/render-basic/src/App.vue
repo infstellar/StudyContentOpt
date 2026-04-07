@@ -22,6 +22,10 @@ const isMaterialsPanelCollapsed = ref(false);
 const previewingSlide = ref<ViewerSlide | null>(null);
 const loading = ref(false);
 const errorMessage = ref("");
+const readerFontSizePx = ref(16);
+const readerFontSizeInput = ref("16");
+
+const readerFontSizeValue = computed(() => `${readerFontSizePx.value}px`);
 
 const activePeriod = computed(() => {
   if (!currentMaterial.value) {
@@ -140,13 +144,97 @@ function joinDebugValues(values: string[]): string {
   return values.length > 0 ? values.join(", ") : "none";
 }
 
+/**
+ * 作用：
+ *   规范化用户输入的正文字号，避免输入为空、非数字或极端值时破坏阅读布局。
+ *
+ * 关键输入输出：
+ *   输入为任意来源的字号值；输出为限制在 12 到 28 之间的整数像素值。
+ *
+ * 调用场景：
+ *   初始化读取 localStorage、表单输入更新和持久化前都会调用。
+ */
+function normalizeReaderFontSize(value: unknown): number {
+  if (value === "small") {
+    return 15;
+  }
+  if (value === "medium") {
+    return 16;
+  }
+  if (value === "large") {
+    return 18;
+  }
+  const numericValue = Number(value);
+  if (!Number.isFinite(numericValue)) {
+    return 16;
+  }
+  return Math.min(28, Math.max(12, Math.round(numericValue)));
+}
+
+/**
+ * 作用：
+ *   统一设置当前生效的正文字号，并同步输入框展示与本地持久化数据。
+ *
+ * 关键输入输出：
+ *   输入为任意来源的字号值；输出通过响应式状态更新当前字号及输入框文本。
+ *
+ * 调用场景：
+ *   初始化恢复字号、用户确认输入以及其他需要程序化修改字号时调用。
+ */
+function applyReaderFontSize(value: unknown): void {
+  const normalizedValue = normalizeReaderFontSize(value);
+  readerFontSizePx.value = normalizedValue;
+  readerFontSizeInput.value = String(normalizedValue);
+  window.localStorage.setItem("viewer-reader-font-size", String(normalizedValue));
+}
+
+/**
+ * 作用：
+ *   仅更新字号输入框中的草稿文本，允许移动端保留尚未完成的中间输入态。
+ *
+ * 关键输入输出：
+ *   输入为 input 事件对象；输出为更新后的输入框字符串状态。
+ *
+ * 调用场景：
+ *   用户在字号输入框中逐字输入时调用。
+ */
+function handleReaderFontSizeInput(event: Event): void {
+  readerFontSizeInput.value = (event.target as HTMLInputElement).value;
+}
+
+/**
+ * 作用：
+ *   在用户完成输入后提交字号配置，对非法或空值回退到当前已生效字号。
+ *
+ * 关键输入输出：
+ *   输入为输入框当前草稿文本；输出为经过归一化后真正生效的字号值。
+ *
+ * 调用场景：
+ *   输入框失焦、触发 change 或按下 Enter 时调用。
+ */
+function commitReaderFontSizeInput(): void {
+  const trimmedValue = readerFontSizeInput.value.trim();
+  if (trimmedValue === "") {
+    readerFontSizeInput.value = String(readerFontSizePx.value);
+    return;
+  }
+  const numericValue = Number(trimmedValue);
+  if (!Number.isFinite(numericValue)) {
+    readerFontSizeInput.value = String(readerFontSizePx.value);
+    return;
+  }
+  applyReaderFontSize(numericValue);
+}
+
 onMounted(() => {
+  const savedReaderFontSize = window.localStorage.getItem("viewer-reader-font-size");
+  applyReaderFontSize(savedReaderFontSize);
   void loadMaterials();
 });
 </script>
 
 <template>
-  <div class="app-shell">
+  <div class="app-shell" :style="{ '--reader-font-size': readerFontSizeValue }">
     <aside class="left-panel">
       <div class="panel-block">
         <div class="panel-header">
@@ -163,7 +251,7 @@ onMounted(() => {
             :class="{ active: material.key === selectedMaterialKey }"
             @click="loadMaterial(material.key)"
           >
-            <span>{{ material.title }}</span>
+            <span>{{ material.path_label }}</span>
             <small>{{ material.period_count }} periods</small>
           </button>
         </div>
@@ -188,6 +276,23 @@ onMounted(() => {
       <header class="hero">
         <div class="hero-topbar">
           <p class="eyebrow">Study Content Opt Viewer</p>
+          <label class="viewer-config">
+            <span>正文字号</span>
+            <input
+              :value="readerFontSizeInput"
+              class="viewer-config-input"
+              type="number"
+              inputmode="numeric"
+              min="12"
+              max="28"
+              step="1"
+              @input="handleReaderFontSizeInput"
+              @change="commitReaderFontSizeInput"
+              @blur="commitReaderFontSizeInput"
+              @keydown.enter="commitReaderFontSizeInput"
+            />
+            <span class="viewer-config-unit">px</span>
+          </label>
         </div>
         <h1>{{ currentMaterial?.title ?? "Loading..." }}</h1>
         <p v-if="activePeriod" class="hero-subtitle">{{ activePeriod.teaching_goal }}</p>

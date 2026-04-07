@@ -141,6 +141,7 @@ def test_list_materials_returns_available_items(tmp_path: Path) -> None:
         {
             "key": "sample_course",
             "title": "Viewer Sample Material",
+            "path_label": "artifacts/sample_course",
             "period_count": 1,
             "section_count": 1,
         }
@@ -172,6 +173,7 @@ def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
     assert (
         payload["periods"][0]["sections"][0]["citation_sources"][0]["strategy_name"] == "statement"
     )
+    assert payload["periods"][0]["sections"][0]["citation_sources"][0]["full_text"] == "测试正文。"
 
 
 def test_get_asset_serves_project_file(tmp_path: Path) -> None:

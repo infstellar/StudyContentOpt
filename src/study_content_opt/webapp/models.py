@@ -173,6 +173,7 @@ class ViewerMaterialSummary(BaseModel):
 
     key: str
     title: str
+    path_label: str
     period_count: int
     section_count: int
 

@@ -170,6 +170,12 @@ chunk_type 的语义分两层：
 2. 每个 chunk 都要给出 chunk_type、micro_topic、speaker_intent、summary。
 3. micro_topic 和 summary 用中文，尽量简洁。
 4. 如果一个片段明显不适合进入讲义正文，也要正常切块，但要用非核心课堂内容类型标出来。
+5. 你输出的是对当前 period 字幕序列的严格切分，不是语义上的“相关内容归组”；即使相邻片段在主题上有重复，也必须保持时间轴上连续且不重叠。
+6. 第一个 chunk 的 `start_subtitle_id` 必须等于当前 period 的第一条字幕 id。
+7. 从第二个 chunk 开始，当前 chunk 的 `start_subtitle_id` 必须等于上一个 chunk 的 `end_subtitle_id` 之后紧接着的那条字幕 id。
+8. 任何 chunk 都不能回头覆盖前面已经覆盖过的 subtitle，也不能跳过中间任何一条 subtitle。
+9. 如果你发现两个相邻片段语义相近，应该把它们切成相邻 chunk 或合并成一个更大的 chunk，而不是输出重叠的时间范围。
+10. 例如：如果上一个 chunk 是 `sub_0085 -> sub_0088`，那么下一个 chunk 只能从 `sub_0089` 开始，绝不能从 `sub_0087` 或 `sub_0088` 重新开始。
 
 当前 period：
 - period_id: {period.period_id}

@@ -9,6 +9,20 @@
 import { createApp } from "vue";
 
 import App from "./App.vue";
+import { ensureMathJaxLoaded } from "./composables/useMathJax";
 import "./style.css";
 
-createApp(App).mount("#app");
+/**
+ * 作用：
+ *   在应用启动阶段尽早加载 MathJax，避免在正文首次渲染完成后才注入脚本，
+ *   导致 MathJax 默认启动流程错过页面时机而无法正确暴露 typeset 方法。
+ *
+ * 调用场景：
+ *   Vite 入口在浏览器启动应用时执行。
+ */
+async function bootstrap(): Promise<void> {
+  await ensureMathJaxLoaded();
+  createApp(App).mount("#app");
+}
+
+void bootstrap();

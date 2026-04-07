@@ -37,10 +37,46 @@ def main() -> None:
     """
 
 
+def _resolve_course_dir_inputs(course_dir: Path) -> tuple[Path, Path]:
+    """从课程目录中严格解析字幕与课件文件。
+
+    作用：
+        只在目录直属文件中查找输入文件，要求恰好存在 1 个 `.txt` 字幕文件
+        和 1 个 `.pdf` 课件文件；任何缺失或多文件情况都直接报错，不做兜底猜测。
+
+    关键输入输出：
+        输入为课程目录路径；输出为 `(transcript_path, slide_path)` 二元组。
+
+    调用场景：
+        `run --course-dir ...` 时，在真正构造图状态前调用。
+    """
+
+    transcript_candidates = sorted(
+        path for path in course_dir.iterdir() if path.is_file() and path.suffix.lower() == ".txt"
+    )
+    slide_candidates = sorted(
+        path for path in course_dir.iterdir() if path.is_file() and path.suffix.lower() == ".pdf"
+    )
+    if len(transcript_candidates) != 1:
+        raise typer.BadParameter(
+            "课程目录中必须且只能有 1 个字幕 txt 文件，"
+            f"当前找到 {len(transcript_candidates)} 个："
+            f"{', '.join(path.name for path in transcript_candidates) or '无'}"
+        )
+    if len(slide_candidates) != 1:
+        raise typer.BadParameter(
+            "课程目录中必须且只能有 1 个课件 pdf 文件，"
+            f"当前找到 {len(slide_candidates)} 个："
+            f"{', '.join(path.name for path in slide_candidates) or '无'}"
+        )
+    return transcript_candidates[0], slide_candidates[0]
+
+
 @app.command()
 def run(
-    transcript: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
+    transcript: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
     slides: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
+    course_dir: Annotated[Path | None, typer.Option(exists=True, file_okay=False)] = None,
     output_dir: Annotated[Path | None, typer.Option(file_okay=False)] = None,
 ) -> None:
     """执行一轮完整的离线处理流程。
@@ -51,6 +87,13 @@ def run(
     调用场景：
         这是当前项目最主要的 CLI 命令，通常由开发者手工执行或在脚本中调用。
     """
+
+    if course_dir is not None and (transcript is not None or slides is not None):
+        raise typer.BadParameter("`--course-dir` 不能和 `--transcript` / `--slides` 同时使用。")
+    if course_dir is not None:
+        transcript, slides = _resolve_course_dir_inputs(course_dir)
+    if transcript is None:
+        raise typer.BadParameter("请提供 `--transcript`，或使用 `--course-dir` 自动解析输入文件。")
 
     settings = AppSettings()
     chosen_output_dir = output_dir or settings.output_dir
@@ -122,7 +165,7 @@ def run(
 @app.command()
 def webapp(
     artifacts_dir: Annotated[Path | None, typer.Option(file_okay=False)] = None,
-    host: Annotated[str, typer.Option()] = "127.0.0.1",
+    host: Annotated[str, typer.Option()] = "0.0.0.0",
     port: Annotated[int, typer.Option(min=1, max=65535)] = 8000,
 ) -> None:
     """启动最小渲染层 Web 服务。

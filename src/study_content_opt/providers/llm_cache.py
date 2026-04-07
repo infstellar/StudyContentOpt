@@ -25,7 +25,7 @@ from loguru import logger
 from pydantic import BaseModel, ValidationError
 
 from study_content_opt.config import AppSettings
-from study_content_opt.providers.llm import resolve_model_route
+from study_content_opt.providers.llm import ResolvedModelRoute, resolve_model_route, resolve_model_routes
 
 
 def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
@@ -53,67 +53,112 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
     """
 
     normalized_request = _normalize_cache_value(cache_input_payload, settings)
-    cache_identity = _build_cache_identity(
-        settings=settings,
-        schema=schema,
-        operation_name=operation_name,
+    routes = resolve_model_routes(
+        settings,
         model_role=model_role,
-        normalized_request=normalized_request,
+        operation_name=operation_name,
     )
-    cache_key = _build_cache_key(cache_identity)
-    cache_path = _build_cache_path(settings, operation_name, cache_key)
+    last_error: Exception | None = None
 
-    if settings.llm_cache_enabled:
-        cached_result = _load_cached_response(
-            cache_path=cache_path,
+    for route_index, route in enumerate(routes, start=1):
+        cache_identity = _build_cache_identity(
+            settings=settings,
             schema=schema,
-            expected_cache_key=cache_key,
             operation_name=operation_name,
+            model_role=model_role,
+            normalized_request=normalized_request,
+            route=route,
         )
-        if cached_result is not None:
-            logger.info(
-                "Using cached structured model response",
+        cache_key = _build_cache_key(cache_identity)
+        cache_path = _build_cache_path(settings, operation_name, cache_key)
+
+        if settings.llm_cache_enabled:
+            cached_result = _load_cached_response(
+                cache_path=cache_path,
+                schema=schema,
+                expected_cache_key=cache_key,
+                operation_name=operation_name,
+            )
+            if cached_result is not None:
+                logger.info(
+                    "Using cached structured model response",
+                    operation_name=operation_name,
+                    model_role=model_role,
+                    provider=route.provider,
+                    model=route.model,
+                    route_index=route_index,
+                    route_count=len(routes),
+                    is_fallback_route=route_index > 1,
+                    cache_key=cache_key,
+                    cache_path=str(cache_path),
+                )
+                return cached_result
+
+        start_ts = perf_counter()
+        try:
+            model = _build_model_for_operation(
+                model_factory=model_factory,
+                settings=settings,
+                operation_name=operation_name,
+                route_override=route,
+            ).with_structured_output(schema)
+            result = schema.model_validate(model.invoke(invoke_input))
+        except Exception as error:
+            duration_ms = round((perf_counter() - start_ts) * 1000, 2)
+            last_error = error
+            logger.warning(
+                "Structured model route failed",
                 operation_name=operation_name,
                 model_role=model_role,
-                cache_key=cache_key,
-                cache_path=str(cache_path),
+                provider=route.provider,
+                model=route.model,
+                route_index=route_index,
+                route_count=len(routes),
+                is_fallback_route=route_index > 1,
+                fallback_available=route_index < len(routes),
+                error_type=type(error).__name__,
+                duration_ms=duration_ms,
             )
-            return cached_result
+            if route_index < len(routes):
+                continue
+            raise
 
-    start_ts = perf_counter()
-    model = _build_model_for_operation(
-        model_factory=model_factory,
-        settings=settings,
-        operation_name=operation_name,
-    ).with_structured_output(schema)
-    result = schema.model_validate(model.invoke(invoke_input))
-    duration_ms = round((perf_counter() - start_ts) * 1000, 2)
-    logger.info(
-        "Executed structured model invocation",
-        operation_name=operation_name,
-        model_role=model_role,
-        cache_enabled=settings.llm_cache_enabled,
-        duration_ms=duration_ms,
-    )
-
-    if settings.llm_cache_enabled:
-        _write_cached_response(
-            cache_path=cache_path,
-            payload={
-                "cache_key": cache_key,
-                "cache_version": settings.llm_cache_version,
-                "operation_name": operation_name,
-                "model_role": model_role,
-                "provider": settings.llm_provider,
-                "model": cache_identity["model"],
-                "schema_name": schema.__name__,
-                "schema_hash": cache_identity["schema_hash"],
-                "request": normalized_request,
-                "response": result.model_dump(mode="json"),
-            },
+        duration_ms = round((perf_counter() - start_ts) * 1000, 2)
+        logger.info(
+            "Executed structured model invocation",
+            operation_name=operation_name,
+            model_role=model_role,
+            provider=route.provider,
+            model=route.model,
+            route_index=route_index,
+            route_count=len(routes),
+            is_fallback_route=route_index > 1,
+            cache_enabled=settings.llm_cache_enabled,
+            duration_ms=duration_ms,
         )
 
-    return result
+        if settings.llm_cache_enabled:
+            _write_cached_response(
+                cache_path=cache_path,
+                payload={
+                    "cache_key": cache_key,
+                    "cache_version": settings.llm_cache_version,
+                    "operation_name": operation_name,
+                    "model_role": model_role,
+                    "provider": route.provider,
+                    "model": cache_identity["model"],
+                    "schema_name": schema.__name__,
+                    "schema_hash": cache_identity["schema_hash"],
+                    "request": normalized_request,
+                    "response": result.model_dump(mode="json"),
+                },
+            )
+
+        return result
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("结构化模型调用未产出任何结果。")
 
 
 def _build_cache_identity[StructuredResponseT: BaseModel](
@@ -123,10 +168,11 @@ def _build_cache_identity[StructuredResponseT: BaseModel](
     operation_name: str,
     model_role: str,
     normalized_request: Any,
+    route: ResolvedModelRoute | None = None,
 ) -> dict[str, Any]:
     """构造用于生成缓存键的稳定身份信息。"""
 
-    route = resolve_model_route(
+    resolved_route = route or resolve_model_route(
         settings,
         model_role=model_role,
         operation_name=operation_name,
@@ -134,16 +180,16 @@ def _build_cache_identity[StructuredResponseT: BaseModel](
     identity: dict[str, Any] = {
         "cache_version": settings.llm_cache_version,
         "operation_name": operation_name,
-        "provider": route.provider,
+        "provider": resolved_route.provider,
         "model_role": model_role,
-        "model": route.model,
+        "model": resolved_route.model,
         "schema_name": schema.__name__,
         "schema_hash": _build_schema_hash(schema),
         "request": normalized_request,
     }
-    if route.base_url:
+    if resolved_route.base_url:
         # 这里把实际生效的 base_url 纳入签名，避免不同上游网关共享同一份缓存。
-        identity["base_url"] = route.base_url
+        identity["base_url"] = resolved_route.base_url
     if not settings.llm_cache_ignore_temperature_in_key:
         identity["temperature"] = 0
     return identity
@@ -154,6 +200,7 @@ def _build_model_for_operation(
     model_factory: Callable[..., Any],
     settings: AppSettings,
     operation_name: str,
+    route_override: ResolvedModelRoute | None = None,
 ) -> Any:
     """按调用操作名构造模型实例。
 
@@ -180,8 +227,20 @@ def _build_model_for_operation(
             "operation_name" in signature.parameters
             or any(item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters)
         )
+        accepts_route_override = (
+            "route_override" in signature.parameters
+            or any(item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters)
+        )
+        if accepts_operation_name and accepts_route_override:
+            return model_factory(
+                settings,
+                operation_name=operation_name,
+                route_override=route_override,
+            )
         if accepts_operation_name:
             return model_factory(settings, operation_name=operation_name)
+        if accepts_route_override:
+            return model_factory(settings, route_override=route_override)
     return model_factory(settings)
 
 

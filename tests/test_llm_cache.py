@@ -26,7 +26,9 @@ from study_content_opt.providers.llm import (
     build_text_model,
     resolve_model_name,
     resolve_model_route,
+    resolve_model_routes,
 )
+from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
 from study_content_opt.system_a.graphs.assembly.composition import (
     compose_within_period_fragments_with_llm,
 )
@@ -274,6 +276,48 @@ def test_resolve_model_route_prefers_explicit_operation_override() -> None:
     )
 
 
+def test_resolve_model_routes_prefers_explicit_route_chain() -> None:
+    """显式 route chain 应按声明顺序返回主路由和 fallback 路由。"""
+
+    settings = AppSettings(
+        llm_model="default-text-model",
+        llm_operation_route_chains={
+            "within_period_composition": [
+                {
+                    "provider": "google_genai",
+                    "model": "gemini-3.1-pro",
+                },
+                {
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "base_url": "https://openai-proxy.example/v1",
+                },
+            ]
+        },
+        google_base_url="https://gemini-proxy.example/v1beta",
+        _env_file=None,
+    )
+
+    routes = resolve_model_routes(
+        settings,
+        model_role="text",
+        operation_name="within_period_composition",
+    )
+
+    assert [item.provider for item in routes] == ["google_genai", "openai"]
+    assert [item.model for item in routes] == ["gemini-3.1-pro", "gpt-5.4"]
+    assert routes[0].base_url == "https://gemini-proxy.example/v1beta"
+    assert routes[1].base_url == "https://openai-proxy.example/v1"
+    assert (
+        resolve_model_route(
+            settings,
+            model_role="text",
+            operation_name="within_period_composition",
+        )
+        == routes[0]
+    )
+
+
 def test_legacy_gemini_model_override_infers_google_provider() -> None:
     """旧版仅覆写模型名的配置在 Gemini 模型上应自动切原生 provider。"""
 
@@ -337,6 +381,72 @@ def test_build_text_model_uses_google_genai_for_explicit_provider_override() -> 
     assert model.base_url == "https://gemini-proxy.example/v1beta"
 
 
+def test_build_text_model_prefers_responses_api_by_default(monkeypatch) -> None:
+    """OpenAI provider 默认应显式优先走 Responses API。"""
+
+    captured_kwargs: dict[str, object] = {}
+
+    class _CapturedChatOpenAI:
+        """记录 OpenAI 客户端初始化参数的测试桩。"""
+
+        def __init__(self, **kwargs) -> None:
+            """保存传入参数，便于断言模型工厂行为。"""
+
+            captured_kwargs.update(kwargs)
+
+    monkeypatch.setattr(
+        "study_content_opt.providers.llm.ChatOpenAI",
+        _CapturedChatOpenAI,
+    )
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        openai_api_key="test-openai-api-key",
+        _env_file=None,
+    )
+
+    model = build_text_model(settings)
+
+    assert isinstance(model, _CapturedChatOpenAI)
+    assert captured_kwargs["use_responses_api"] is True
+    assert captured_kwargs["output_version"] == "responses/v1"
+    assert captured_kwargs["use_previous_response_id"] is False
+
+
+def test_build_text_model_allows_disabling_responses_api(monkeypatch) -> None:
+    """当代理不兼容时应允许通过配置关闭 Responses API。"""
+
+    captured_kwargs: dict[str, object] = {}
+
+    class _CapturedChatOpenAI:
+        """记录 OpenAI 客户端初始化参数的测试桩。"""
+
+        def __init__(self, **kwargs) -> None:
+            """保存传入参数，便于断言模型工厂行为。"""
+
+            captured_kwargs.update(kwargs)
+
+    monkeypatch.setattr(
+        "study_content_opt.providers.llm.ChatOpenAI",
+        _CapturedChatOpenAI,
+    )
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        openai_api_key="test-openai-api-key",
+        llm_openai_use_responses_api=False,
+        llm_openai_output_version=None,
+        _env_file=None,
+    )
+
+    model = build_text_model(settings)
+
+    assert isinstance(model, _CapturedChatOpenAI)
+    assert captured_kwargs["use_responses_api"] is False
+    assert "output_version" not in captured_kwargs
+    assert captured_kwargs["use_previous_response_id"] is False
+
+
 def test_operation_model_override_changes_cache_key(monkeypatch, tmp_path: Path) -> None:
     """不同操作模型覆盖应生成不同缓存键，避免错误复用旧缓存。"""
 
@@ -397,6 +507,126 @@ def test_operation_model_override_changes_cache_key(monkeypatch, tmp_path: Path)
         settings=second_settings,
     )
     assert second_model.invoke_calls == 1
+
+
+def test_structured_output_invocation_uses_fallback_route_after_primary_failure(
+    tmp_path: Path,
+) -> None:
+    """主路由结构化输出失败后，应自动切到后备路由继续尝试。"""
+
+    from langchain_core.exceptions import OutputParserException
+
+    class _FailingStructuredModel:
+        """模拟主路由返回不合规结构化输出的模型桩。"""
+
+        def __init__(self) -> None:
+            """记录主路由真实调用次数。"""
+
+            self.invoke_calls = 0
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt: str):
+            """模拟 provider 返回自由文本，触发结构化解析失败。"""
+
+            self.invoke_calls += 1
+            raise OutputParserException(
+                "Invalid json output",
+                llm_output="## 这是一段没有包装成 JSON 的 Markdown 正文",
+            )
+
+    class _SuccessfulStructuredModel:
+        """模拟后备路由稳定返回合法结构化结果的模型桩。"""
+
+        def __init__(self) -> None:
+            """记录后备路由真实调用次数。"""
+
+            self.invoke_calls = 0
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt: str) -> LLMComposedSectionResponse:
+            """返回固定的结构化 section 结果。"""
+
+            self.invoke_calls += 1
+            return LLMComposedSectionResponse(
+                sections=[
+                    {
+                        "content": "后备模型生成的融合结果。[cite:F0001]",
+                        "content_type": "总结",
+                    }
+                ]
+            )
+
+    primary_model = _FailingStructuredModel()
+    fallback_model = _SuccessfulStructuredModel()
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="default-text-model",
+        cache_dir=tmp_path / ".cache",
+        llm_operation_route_chains={
+            "within_period_composition": [
+                {
+                    "provider": "google_genai",
+                    "model": "gemini-3.1-pro",
+                    "base_url": "https://gemini-proxy.example/v1beta",
+                },
+                {
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "base_url": "https://openai-proxy.example/v1",
+                },
+            ]
+        },
+        _env_file=None,
+    )
+
+    def _factory(settings, operation_name=None, route_override=None):
+        """按 route_override 返回不同 provider 的模型桩。"""
+
+        if route_override is not None and route_override.provider == "google_genai":
+            return primary_model
+        return fallback_model
+
+    first_result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=_factory,
+        invoke_input="请润色这些片段",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload={
+            "period_id": "period_001",
+            "prompt": "请润色这些片段",
+        },
+    )
+
+    assert first_result.sections[0].content == "后备模型生成的融合结果。[cite:F0001]"
+    assert primary_model.invoke_calls == 1
+    assert fallback_model.invoke_calls == 1
+
+    second_result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=_factory,
+        invoke_input="请润色这些片段",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload={
+            "period_id": "period_001",
+            "prompt": "请润色这些片段",
+        },
+    )
+
+    assert second_result.sections[0].content == first_result.sections[0].content
+    assert primary_model.invoke_calls == 2
+    assert fallback_model.invoke_calls == 1
 
 
 def test_vision_llm_cache_hits_without_rebuilding_model(monkeypatch, tmp_path: Path) -> None:

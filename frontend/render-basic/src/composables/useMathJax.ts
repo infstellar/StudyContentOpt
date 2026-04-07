@@ -6,6 +6,16 @@
  *   Markdown 渲染块和未来的结构化公式组件都会通过这里触发 typeset。
  */
 
+/**
+ * 作用：
+ *   使用官方 CDN 组件地址加载 MathJax，避免 Vite dev server 改写本地组件内部的
+ *   worker / 动态依赖路径，导致启动阶段无法完成。
+ *
+ * 调用场景：
+ *   `ensureMathJaxLoaded()` 在创建脚本标签时使用。
+ */
+const mathJaxBundleUrl = "https://cdn.jsdelivr.net/npm/mathjax@4.1.1/tex-mml-chtml.js";
+
 interface MathJaxGlobal {
   startup?: {
     promise?: Promise<void>;
@@ -44,13 +54,51 @@ export async function ensureMathJaxLoaded(): Promise<void> {
             ["$$", "$$"],
             ["\\[", "\\]"],
           ],
-          packages: { "[+]": ["ams", "newcommand", "require", "autoload", "noundefined"] },
+          // `autoload` 自身会按需触发扩展加载，这里不再显式重复声明 `require`，
+          // 否则会在当前组件包里重复配置前缀，导致启动阶段卡住。
+          packages: { "[+]": ["ams", "newcommand", "autoload", "noundefined"] },
         },
         options: {
           skipHtmlTags: ["script", "noscript", "style", "textarea", "pre", "code"],
         },
       };
-      await import("mathjax/es5/tex-mml-chtml.js");
+      await new Promise<void>((resolve, reject) => {
+        const existingScript = document.querySelector<HTMLScriptElement>(
+          "script[data-mathjax-runtime='true']"
+        );
+        if (existingScript) {
+          if (existingScript.dataset.loaded === "true") {
+            resolve();
+            return;
+          }
+          existingScript.addEventListener("load", () => resolve(), { once: true });
+          existingScript.addEventListener(
+            "error",
+            () => reject(new Error("MathJax 脚本加载失败。")),
+            { once: true }
+          );
+          return;
+        }
+
+        const script = document.createElement("script");
+        script.src = mathJaxBundleUrl;
+        script.async = true;
+        script.dataset.mathjaxRuntime = "true";
+        script.addEventListener(
+          "load",
+          () => {
+            script.dataset.loaded = "true";
+            resolve();
+          },
+          { once: true }
+        );
+        script.addEventListener(
+          "error",
+          () => reject(new Error("MathJax 脚本加载失败。")),
+          { once: true }
+        );
+        document.head.appendChild(script);
+      });
       await window.MathJax?.startup?.promise;
     })();
   }

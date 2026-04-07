@@ -10,6 +10,7 @@
 export interface ViewerMaterialSummary {
   key: string;
   title: string;
+  path_label: string;
   period_count: number;
   section_count: number;
 }
