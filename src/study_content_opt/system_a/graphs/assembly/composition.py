@@ -18,6 +18,9 @@ from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import Period
 from study_content_opt.providers.llm import build_text_model
 from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
+from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
+    sanitize_markdown_text,
+)
 from study_content_opt.system_a.graphs.assembly.models import (
     CitationSpan,
     ComposedSection,
@@ -193,8 +196,9 @@ def _build_composed_section(
         机械映射路径和 LLM 融合路径都会复用该函数。
     """
 
+    sanitized_content_with_cite = sanitize_markdown_text(content_with_cite)
     content, citation_spans, referenced_ids = _parse_citation_spans(
-        content_with_cite=content_with_cite,
+        content_with_cite=sanitized_content_with_cite,
         valid_cite_ids=set(fragment_lookup),
         section_label=section_id,
         issues=issues,
@@ -215,7 +219,7 @@ def _build_composed_section(
         period_id=period_id,
         order=order,
         content=content,
-        content_with_cite=content_with_cite,
+        content_with_cite=sanitized_content_with_cite,
         fused=len(source_fragment_ids) > 1,
         source_strategy=source_strategies[0] if len(source_strategies) == 1 else None,
         source_tag=source_tags[0] if len(source_tags) == 1 else None,

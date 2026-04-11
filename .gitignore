@@ -11,3 +11,6 @@ courses/
 frontend/render-basic/node_modules/
 trashbin/
 frontend/render-basic/dist/
+.specify/
+.codex/
+.claude/

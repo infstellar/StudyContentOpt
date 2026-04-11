@@ -530,12 +530,12 @@ def test_structured_output_invocation_uses_fallback_route_after_primary_failure(
             return self
 
         def invoke(self, prompt: str):
-            """模拟 provider 返回自由文本，触发结构化解析失败。"""
+            """模拟 provider 返回非 Markdown 自由文本，触发 fallback route。"""
 
             self.invoke_calls += 1
             raise OutputParserException(
                 "Invalid json output",
-                llm_output="## 这是一段没有包装成 JSON 的 Markdown 正文",
+                llm_output="这是一段没有包装成 JSON 的自由文本",
             )
 
     class _SuccessfulStructuredModel:
@@ -608,7 +608,7 @@ def test_structured_output_invocation_uses_fallback_route_after_primary_failure(
     )
 
     assert first_result.sections[0].content == "后备模型生成的融合结果。[cite:F0001]"
-    assert primary_model.invoke_calls == 1
+    assert primary_model.invoke_calls == 2
     assert fallback_model.invoke_calls == 1
 
     second_result = invoke_structured_output_with_cache(
@@ -625,8 +625,284 @@ def test_structured_output_invocation_uses_fallback_route_after_primary_failure(
     )
 
     assert second_result.sections[0].content == first_result.sections[0].content
-    assert primary_model.invoke_calls == 2
+    assert primary_model.invoke_calls == 4
     assert fallback_model.invoke_calls == 1
+
+
+def test_google_genai_local_repair_recovers_from_ai_message_llm_output(
+    tmp_path: Path,
+) -> None:
+    """Gemini 若在异常里带回 `AIMessage.content`，provider 层应能直接本地修复。"""
+
+    from langchain_core.exceptions import OutputParserException
+    from langchain_core.messages import AIMessage
+
+    class _FailingStructuredModel:
+        """模拟 Gemini 结构化解析失败，但异常里仍带有原始 AIMessage。"""
+
+        def __init__(self) -> None:
+            """记录 structured 调用次数。"""
+
+            self.invoke_calls = 0
+
+        def invoke(self, prompt: str):
+            """抛出带 `thinking + text` 多段内容的解析异常。"""
+
+            self.invoke_calls += 1
+            raise OutputParserException(
+                "Invalid json output",
+                llm_output=AIMessage(
+                    content=[
+                        {
+                            "type": "thinking",
+                            "thinking": "先整理结构，再输出 JSON。",
+                        },
+                        {
+                            "type": "text",
+                            "text": (
+                                "```json\n"
+                                "[\n"
+                                '  {"content": "修复后的 section。[cite:F0001]", "content_type": "总结"}\n'
+                                "]\n"
+                                "```"
+                            ),
+                        },
+                    ]
+                ),
+            )
+
+    class _GoogleRawModel:
+        """模拟 Gemini 原始模型实例。"""
+
+        def __init__(self) -> None:
+            """记录原始调用次数，并挂载结构化失败桩。"""
+
+            self.raw_invoke_calls = 0
+            self.structured_model = _FailingStructuredModel()
+
+        def with_structured_output(self, schema):
+            """返回结构化失败桩，模拟 LangChain 包装后的调用。"""
+
+            return self.structured_model
+
+        def invoke(self, prompt: str):
+            """如果修复直接命中异常负载，则这里不应被调用。"""
+
+            self.raw_invoke_calls += 1
+            raise AssertionError("异常里的 llm_output 已足够修复时，不应再触发原始 invoke。")
+
+    raw_model = _GoogleRawModel()
+    settings = AppSettings(
+        llm_model="default-text-model",
+        cache_dir=tmp_path / ".cache",
+        llm_operation_overrides={
+            "within_period_composition": {
+                "provider": "google_genai",
+                "model": "gemini-3.1-pro",
+                "base_url": "https://gemini-proxy.example/v1beta",
+            }
+        },
+        _env_file=None,
+    )
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: raw_model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload={
+            "period_id": "period_001",
+            "prompt": "请输出结构化 section",
+        },
+    )
+
+    assert result.sections[0].content == "修复后的 section。[cite:F0001]"
+    assert result.sections[0].content_type == "总结"
+    assert raw_model.structured_model.invoke_calls == 1
+    assert raw_model.raw_invoke_calls == 0
+
+
+def test_google_genai_local_repair_recovers_from_raw_invoke_when_llm_output_missing(
+    tmp_path: Path,
+) -> None:
+    """Gemini 若异常里没有可用 `llm_output`，provider 层应能回退到原始 invoke 轻修复。"""
+
+    from langchain_core.exceptions import OutputParserException
+
+    class _FailingStructuredModel:
+        """模拟 Gemini 结构化解析失败且异常未携带有效原始输出。"""
+
+        def __init__(self) -> None:
+            """记录 structured 调用次数。"""
+
+            self.invoke_calls = 0
+
+        def invoke(self, prompt: str):
+            """抛出不含可恢复负载的解析异常。"""
+
+            self.invoke_calls += 1
+            raise OutputParserException("Invalid json output", llm_output=None)
+
+    class _GoogleRawModel:
+        """模拟 Gemini 原始模型实例。"""
+
+        def __init__(self) -> None:
+            """记录原始调用次数，并挂载结构化失败桩。"""
+
+            self.raw_invoke_calls = 0
+            self.structured_model = _FailingStructuredModel()
+
+        def with_structured_output(self, schema):
+            """返回结构化失败桩。"""
+
+            return self.structured_model
+
+        def invoke(self, prompt: str):
+            """返回顶层单对象 fenced JSON，验证 provider 层会自动补齐 `sections` 包装。"""
+
+            self.raw_invoke_calls += 1
+            return (
+                "```json\n"
+                '{\n  "content": "原始 invoke 修复出的 section。[cite:F0002]", "content_type": "讲解"\n}\n'
+                "```"
+            )
+
+    raw_model = _GoogleRawModel()
+    settings = AppSettings(
+        llm_model="default-text-model",
+        cache_dir=tmp_path / ".cache",
+        llm_operation_overrides={
+            "within_period_composition": {
+                "provider": "google_genai",
+                "model": "gemini-3.1-pro",
+                "base_url": "https://gemini-proxy.example/v1beta",
+            }
+        },
+        _env_file=None,
+    )
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: raw_model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload={
+            "period_id": "period_001",
+            "prompt": "请输出结构化 section",
+        },
+    )
+
+    assert result.sections[0].content == "原始 invoke 修复出的 section。[cite:F0002]"
+    assert result.sections[0].content_type == "讲解"
+    assert raw_model.structured_model.invoke_calls == 1
+    assert raw_model.raw_invoke_calls == 1
+
+
+def test_google_genai_markdown_single_section_fallback_after_second_failure(
+    tmp_path: Path,
+) -> None:
+    """Gemini 第二次 structured 失败若返回 Markdown，应降级成单 section 并写入缓存。"""
+
+    from langchain_core.exceptions import OutputParserException
+
+    class _RetryingMarkdownModel:
+        """模拟 Gemini 连续两次 structured 调用都失败，但第二次返回可用 Markdown。"""
+
+        def __init__(self) -> None:
+            """记录 structured 调用次数。"""
+
+            self.invoke_calls = 0
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt: str):
+            """第一次与第二次都返回 Markdown，验证最终会采用第二次正文降级。"""
+
+            self.invoke_calls += 1
+            if self.invoke_calls == 1:
+                raise OutputParserException(
+                    "Invalid json output",
+                    llm_output=(
+                        "### 第一次失败\n\n"
+                        "这是第一次 structured 失败时返回的 Markdown。[cite:F0001]"
+                    ),
+                )
+            raise OutputParserException(
+                "Invalid json output",
+                llm_output=(
+                    "### 第二次失败但正文可用\n\n"
+                    "这是第二次 structured 失败时返回的完整 Markdown。[cite:F0001]"
+                ),
+            )
+
+    retrying_model = _RetryingMarkdownModel()
+    factory_calls = 0
+
+    def _factory(settings, operation_name=None, route_override=None):
+        """始终返回同一个 Gemini 模型桩，并记录 provider 层构造次数。"""
+
+        nonlocal factory_calls
+        factory_calls += 1
+        return retrying_model
+
+    settings = AppSettings(
+        llm_model="default-text-model",
+        cache_dir=tmp_path / ".cache",
+        llm_operation_overrides={
+            "within_period_composition": {
+                "provider": "google_genai",
+                "model": "gemini-3.1-pro",
+                "base_url": "https://gemini-proxy.example/v1beta",
+            }
+        },
+        _env_file=None,
+    )
+
+    first_result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=_factory,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload={
+            "period_id": "period_001",
+            "prompt": "请输出结构化 section",
+        },
+    )
+
+    assert len(first_result.sections) == 1
+    assert (
+        first_result.sections[0].content
+        == "### 第二次失败但正文可用\n\n这是第二次 structured 失败时返回的完整 Markdown。[cite:F0001]"
+    )
+    assert first_result.sections[0].content_type is None
+    assert retrying_model.invoke_calls == 2
+    assert factory_calls == 2
+
+    second_result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=_factory,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload={
+            "period_id": "period_001",
+            "prompt": "请输出结构化 section",
+        },
+    )
+
+    assert second_result.sections[0].content == first_result.sections[0].content
+    assert retrying_model.invoke_calls == 2
+    assert factory_calls == 2
 
 
 def test_vision_llm_cache_hits_without_rebuilding_model(monkeypatch, tmp_path: Path) -> None:

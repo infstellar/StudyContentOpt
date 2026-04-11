@@ -16,6 +16,7 @@ from typing import Any
 
 from langchain_openai import ChatOpenAI
 from loguru import logger
+from openai import OpenAI
 
 from study_content_opt.config import AppSettings, LLMOperationOverride
 
@@ -342,6 +343,42 @@ def _build_openai_chat_model(
         request_timeout=settings.llm_request_timeout_seconds,
         max_retries=settings.llm_max_retries,
         **openai_extra_options,
+    )
+
+
+def build_openai_client(
+    settings: AppSettings,
+    *,
+    operation_name: str | None = None,
+    route_override: ResolvedModelRoute | None = None,
+) -> OpenAI:
+    """创建 OpenAI 原生 SDK 客户端。
+
+    作用：
+        为需要直接访问 `responses.create(..., stream=True)` 的兼容层
+        提供和 LangChain 路由一致的原生 OpenAI 客户端。
+
+    关键输入输出：
+        输入为全局配置、可选操作名和路由覆盖；
+        输出为已绑定 `api_key` / `base_url` / 超时 / 重试参数的 `OpenAI` 客户端。
+
+    调用场景：
+        provider 层在 OpenAI structured output 原生解析失败后，
+        会使用该客户端走流式兼容模式。
+    """
+
+    route = route_override or resolve_model_route(
+        settings,
+        model_role="text",
+        operation_name=operation_name,
+    )
+    if route.provider != "openai":
+        raise ValueError("Only the openai provider can build a native OpenAI client.")
+    return OpenAI(
+        api_key=settings.openai_api_key,
+        base_url=route.base_url,
+        timeout=settings.llm_request_timeout_seconds,
+        max_retries=settings.llm_max_retries,
     )
 
 

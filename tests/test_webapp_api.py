@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from study_content_opt.webapp.main import create_webapp
 
 
-def _write_sample_material(project_root: Path) -> None:
+def _write_sample_material(project_root: Path, *, include_dirty_math: bool = False) -> None:
     """写入一份最小学习材料样例。
 
     作用：
@@ -39,6 +39,30 @@ def _write_sample_material(project_root: Path) -> None:
     source_pdf = project_root / "courses" / "sample.pdf"
     source_pdf.parent.mkdir(parents=True, exist_ok=True)
     source_pdf.write_bytes(b"%PDF-1.4\n")
+    fragment_content = "测试正文。"
+    section_content = "### 原始课程资料重述\n\n测试正文。"
+    section_content_with_cite = "### 原始课程资料重述\n\n测试正文。[cite:F0001]"
+    if include_dirty_math:
+        fragment_content = (
+            "页面给出 \x07u_r 和 \x07u_θ 的时间导数关系。\n\n"
+            "```markdown\n"
+            "\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n"
+            "```"
+        )
+        section_content = (
+            "### 公式说明\n\n"
+            "```markdown\n"
+            "\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n"
+            "```\n\n"
+            "解释文字。"
+        )
+        section_content_with_cite = (
+            "### 公式说明\n\n"
+            "```markdown\n"
+            "\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n"
+            "```\n\n"
+            "解释文字。[cite:F0001]"
+        )
     material_payload = {
         "material_id": "material_test",
         "title": "Viewer Sample Material",
@@ -88,7 +112,7 @@ def _write_sample_material(project_root: Path) -> None:
                 "period_id": "period_001",
                 "content_type": "原始课程资料重述",
                 "source_tag": "raw_material_restatement",
-                "content": "测试正文。",
+                "content": fragment_content,
             }
         ],
         "sections": [
@@ -97,8 +121,8 @@ def _write_sample_material(project_root: Path) -> None:
                 "placement": "within_period",
                 "period_id": "period_001",
                 "order": 1,
-                "content": "### 原始课程资料重述\n\n测试正文。",
-                "content_with_cite": "### 原始课程资料重述\n\n测试正文。[cite:F0001]",
+                "content": section_content,
+                "content_with_cite": section_content_with_cite,
                 "fused": False,
                 "source_strategy": "statement",
                 "source_tag": "raw_material_restatement",
@@ -174,6 +198,27 @@ def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
         payload["periods"][0]["sections"][0]["citation_sources"][0]["strategy_name"] == "statement"
     )
     assert payload["periods"][0]["sections"][0]["citation_sources"][0]["full_text"] == "测试正文。"
+
+
+def test_get_viewer_material_sanitizes_historical_math_markup(tmp_path: Path) -> None:
+    """材料详情接口应兼容历史产物中的控制字符和公式 code fence。"""
+
+    _write_sample_material(tmp_path, include_dirty_math=True)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    payload = response.json()
+    section = payload["periods"][0]["sections"][0]
+    citation_source = section["citation_sources"][0]
+    assert "\u0007" not in section["content_with_cite"]
+    assert "```markdown" not in section["content_with_cite"]
+    assert "\\[\n\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n\\]" in section[
+        "content_with_cite"
+    ]
+    assert "\u0007" not in citation_source["full_text"]
+    assert "```markdown" not in citation_source["full_text"]
 
 
 def test_get_asset_serves_project_file(tmp_path: Path) -> None:

@@ -67,6 +67,8 @@ class AppSettings(BaseSettings):
     llm_openai_use_responses_api: bool = True
     llm_openai_output_version: str | None = "responses/v1"
     llm_openai_use_previous_response_id: bool = False
+    llm_openai_structured_output_strategy: str = "fallback"
+    llm_openai_streaming_structured_fallback: bool = True
 
     openai_api_key: str | None = None
     openai_base_url: str | None = None

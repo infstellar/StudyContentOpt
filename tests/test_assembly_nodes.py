@@ -30,6 +30,9 @@ from study_content_opt.system_a.graphs.assembly.composition import (
     compose_within_period_fragments_with_llm,
 )
 from study_content_opt.system_a.graphs.assembly.context_builders import build_single_period_context
+from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
+    sanitize_markdown_text,
+)
 from study_content_opt.system_a.graphs.assembly.models import (
     ComposedSection,
     ContentCore,
@@ -783,6 +786,7 @@ def test_build_strategy_execution_prompt_includes_style_instruction() -> None:
 
     assert "## 文风要求" in prompt
     assert "不要分点回复，写成有层次的一段话。" in prompt
+    assert "禁止把公式放进 ```markdown```、```tex``` 或其他 fenced code block" in prompt
 
 
 def test_build_within_period_composition_prompt_includes_style_instruction() -> None:
@@ -805,6 +809,30 @@ def test_build_within_period_composition_prompt_includes_style_instruction() -> 
     assert "必须使用有层次的 Markdown 输出" in prompt
     assert "[cite:F0001]" in prompt
     assert "每个自然段至少以一个 cite 结尾" in prompt
+    assert "禁止把公式放进 ```markdown```、```tex``` 或其他 fenced code block" in prompt
+
+
+def test_sanitize_markdown_text_only_converts_pure_formula_fences() -> None:
+    """Markdown 清洗应修复纯公式 code fence，但不能误伤普通代码块。"""
+
+    source = (
+        "页面给出 \x07u_r 的变化关系。\n\n"
+        "```markdown\n"
+        "\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n"
+        "\\qquad\n"
+        "\\dot{\\mathbf{u}}_\\theta = -\\dot\\theta\\,\\mathbf{u}_r\n"
+        "```\n\n"
+        "```python\n"
+        "print('hello')\n"
+        "```\n"
+    )
+
+    sanitized = sanitize_markdown_text(source)
+
+    assert "\x07" not in sanitized
+    assert "\\[\n\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta" in sanitized
+    assert "```python\nprint('hello')\n```" in sanitized
+    assert "```markdown" not in sanitized
 
 
 def test_compose_within_period_fragments_keeps_raw_material_outside_llm(
@@ -1028,6 +1056,67 @@ def test_compose_within_period_fragments_preserves_multi_source_provenance(monke
     assert sections[0].source_strategy is None
     assert sections[0].fused is True
     assert len(sections[0].citation_spans) == 2
+
+
+def test_compose_within_period_fragments_normalizes_formula_code_fences(
+    monkeypatch,
+) -> None:
+    """结构润色输出中的纯公式 code fence 应在入库前改写为 MathJax 展示公式。"""
+
+    class _FakeTextModel:
+        """返回带公式 fenced block 的最小模型桩。"""
+
+        def with_structured_output(self, schema):
+            """保持与真实模型接口一致。"""
+
+            return self
+
+        def invoke(self, prompt: str):
+            """返回需要被规范化的固定结构化结果。"""
+
+            return {
+                "sections": [
+                    {
+                        "content": (
+                            "```markdown\n"
+                            "\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n"
+                            "```\n\n"
+                            "这是解释段落。[cite:F0001]"
+                        ),
+                        "content_type": "公式讲解",
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.build_text_model",
+        lambda settings: _FakeTextModel(),
+    )
+
+    registry = build_default_strategy_registry(AppSettings(llm_model="test-model"))
+    sections = compose_within_period_fragments_with_llm(
+        period=_build_periods()[0],
+        fragments=[
+            StrategyFragment(
+                cite_id="F0001",
+                strategy_name="statement",
+                period_id="period_001",
+                content_type="基础陈述",
+                source_tag="exposition",
+                content="原始解释内容。",
+            )
+        ],
+        registry=registry,
+        settings=AppSettings(llm_model="test-model"),
+    )
+
+    assert len(sections) == 1
+    assert sections[0].content_with_cite is not None
+    assert "```markdown" not in sections[0].content_with_cite
+    assert "\\[\n\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n\\]" in (
+        sections[0].content_with_cite
+    )
+    assert sections[0].content.endswith("这是解释段落。")
 
 
 def test_composed_section_response_accepts_top_level_list() -> None:

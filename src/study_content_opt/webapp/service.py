@@ -17,6 +17,9 @@ from urllib.parse import quote
 
 from fastapi import HTTPException, status
 
+from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
+    sanitize_markdown_text,
+)
 from study_content_opt.system_a.graphs.assembly.models import LearningMaterial, StrategyFragment
 from study_content_opt.webapp.models import (
     InteractionContext,
@@ -272,19 +275,26 @@ class ArtifactMaterialService:
             if section.source_tag == "raw_material_restatement"
             else "markdown_default"
         )
+        sanitized_content = sanitize_markdown_text(section.content)
+        sanitized_content_with_cite = (
+            sanitize_markdown_text(section.content_with_cite)
+            if section.content_with_cite is not None
+            else None
+        )
         citation_sources = []
         for fragment_id in section.source_fragment_ids:
             fragment = fragment_lookup.get(fragment_id)
             if fragment is None:
                 continue
+            sanitized_full_text = sanitize_markdown_text(fragment.content)
             citation_sources.append(
                 ViewerCitationSource(
                     cite_id=fragment_id,
                     strategy_name=fragment.strategy_name,
                     source_tag=fragment.source_tag,
                     content_type=fragment.content_type,
-                    preview_text=self._build_preview_text(fragment.content),
-                    full_text=fragment.content,
+                    preview_text=self._build_preview_text(sanitized_full_text),
+                    full_text=sanitized_full_text,
                 )
             )
         return ViewerSection(
@@ -292,8 +302,8 @@ class ArtifactMaterialService:
             period_id=section.period_id,
             placement=section.placement,
             order=section.order,
-            content=section.content,
-            content_with_cite=section.content_with_cite,
+            content=sanitized_content,
+            content_with_cite=sanitized_content_with_cite,
             renderer_type=renderer_type,
             default_collapsed=section.source_tag == "raw_material_restatement",
             source_tag=section.source_tag,

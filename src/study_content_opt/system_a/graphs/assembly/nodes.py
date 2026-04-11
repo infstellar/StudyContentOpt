@@ -33,6 +33,9 @@ from study_content_opt.system_a.graphs.assembly.models import (
     SinglePeriodStrategyContext,
     StrategyFragment,
 )
+from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
+    sanitize_markdown_text,
+)
 from study_content_opt.system_a.graphs.assembly.orchestration import plan_strategies_with_llm
 from study_content_opt.system_a.graphs.assembly.strategies.registry import (
     StrategyRegistry,
@@ -365,7 +368,16 @@ def _assign_fragment_cite_ids(fragments: list[StrategyFragment]) -> list[Strateg
     width = max(4, len(str(len(fragments))))
     assigned: list[StrategyFragment] = []
     for index, fragment in enumerate(fragments, start=1):
-        assigned.append(fragment.model_copy(update={"cite_id": f"F{index:0{width}d}"}))
+        assigned.append(
+            fragment.model_copy(
+                update={
+                    "cite_id": f"F{index:0{width}d}",
+                    # 这里在 cite id 分配前顺手清洗片段正文，
+                    # 让后续 LLM-B、最终 JSON 和 viewer 都基于同一份规范化内容工作。
+                    "content": sanitize_markdown_text(fragment.content),
+                }
+            )
+        )
     return assigned
 
 

@@ -28,6 +28,7 @@ from study_content_opt.course_cache import ensure_course_cache_root
 from study_content_opt.domain.models import Period, SlideUnit
 from study_content_opt.io.slides import extract_slides, load_slide_image, render_slide_page
 from study_content_opt.providers.llm import build_vision_model
+from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
 from study_content_opt.providers.parallel import run_parallel
 from study_content_opt.system_a.graphs.slide_processing.prompts import (
     build_slide_alignment_prompt,
@@ -275,10 +276,10 @@ def _resolve_thread_local_slide_understanding_model(
     """按线程懒加载 slide understanding 模型。
 
     作用：
-        让每个工作线程只构建一次结构化视觉模型，避免跨线程共享同一个 runnable。
+        让每个工作线程只构建一次视觉模型实例，避免跨线程共享同一个模型对象。
 
     关键输入输出：
-        输入为全局配置和线程局部状态对象，输出为当前线程可复用的结构化视觉模型。
+        输入为全局配置和线程局部状态对象，输出为当前线程可复用的视觉模型。
 
     调用场景：
         `understand_slides()` 的单页任务在缓存未命中且需要真实 VLM 调用时使用。
@@ -286,10 +287,7 @@ def _resolve_thread_local_slide_understanding_model(
 
     model = getattr(worker_state, "slide_understanding_model", None)
     if model is None:
-        model = build_vision_model(
-            settings,
-            operation_name="slide_understanding",
-        ).with_structured_output(SlideUnderstandingResult)
+        model = build_vision_model(settings, operation_name="slide_understanding")
         worker_state.slide_understanding_model = model
     return model
 
@@ -302,10 +300,10 @@ def _resolve_thread_local_slide_alignment_model(
     """按线程懒加载 slide alignment 模型。
 
     作用：
-        让每个工作线程只构建一次结构化对齐模型，避免并发场景下共享同一个模型实例。
+        让每个工作线程只构建一次视觉对齐模型，避免并发场景下共享同一个模型实例。
 
     关键输入输出：
-        输入为全局配置和线程局部状态对象，输出为当前线程可复用的 slide 对齐模型。
+        输入为全局配置和线程局部状态对象，输出为当前线程可复用的 slide 对齐模型实例。
 
     调用场景：
         `align_slides_to_periods_or_chunks()` 在处理无时间戳 slide 的并行任务时使用。
@@ -313,10 +311,7 @@ def _resolve_thread_local_slide_alignment_model(
 
     model = getattr(worker_state, "slide_alignment_model", None)
     if model is None:
-        model = build_vision_model(
-            settings,
-            operation_name="slide_alignment",
-        ).with_structured_output(SlideAlignmentResult)
+        model = build_vision_model(settings, operation_name="slide_alignment")
         worker_state.slide_alignment_model = model
     return model
 
@@ -398,7 +393,21 @@ def _understand_single_slide(
     )
     model = model_resolver()
     result = _invoke_with_retry(
-        lambda model=model, message=message: model.invoke([message]),
+        lambda model=model, message=message, prompt_text=prompt_text, image_bytes=image_bytes: (
+            invoke_structured_output_with_cache(
+                settings=settings,
+                schema=SlideUnderstandingResult,
+                model_factory=lambda *_args, **_kwargs: model,
+                invoke_input=[message],
+                operation_name="slide_understanding",
+                model_role="vision",
+                cache_input_payload={
+                    "slide_id": slide.slide_id,
+                    "prompt": prompt_text,
+                    "image_bytes": image_bytes,
+                },
+            )
+        ),
         operation_name=f"slide understanding for {slide.slide_id}",
         max_retries=settings.llm_max_retries,
     )
@@ -563,7 +572,20 @@ def _align_slide_with_vlm(
     prompt_text = build_slide_alignment_prompt(slide, periods)
     message = _build_multimodal_message(prompt_text, [image_bytes])
     result = _invoke_with_retry(
-        lambda: model.invoke([message]),
+        lambda message=message, prompt_text=prompt_text: invoke_structured_output_with_cache(
+            settings=settings,
+            schema=SlideAlignmentResult,
+            model_factory=lambda *_args, **_kwargs: model,
+            invoke_input=[message],
+            operation_name="slide_alignment",
+            model_role="vision",
+            cache_input_payload={
+                "slide_id": slide.slide_id,
+                "prompt": prompt_text,
+                "image_bytes": image_bytes,
+                "period_boundary_hash": period_boundary_hash,
+            },
+        ),
         operation_name=f"slide alignment for {slide.slide_id}",
         max_retries=settings.llm_max_retries,
     )

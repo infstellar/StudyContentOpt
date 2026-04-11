@@ -131,6 +131,10 @@ def segment_periods_with_llm(
         cache_input_payload={
             "prompt": prompt,
         },
+        response_validator=lambda response: resolve_periods_from_llm(
+            response.periods,
+            subtitle_units,
+        ),
     )
     logger.info(
         "Received LLM period segmentation response",
@@ -255,6 +259,12 @@ def segment_single_period_chunks_with_llm(
             "period_id": period.period_id,
             "prompt": prompt,
         },
+        response_validator=lambda response: resolve_chunks_from_llm(
+            response.chunks,
+            period,
+            period_subtitles,
+            chunk_offset,
+        ),
     )
     logger.info(
         "Received LLM chunk segmentation response",

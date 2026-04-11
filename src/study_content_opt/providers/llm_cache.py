@@ -2,11 +2,13 @@
 
 作用：
     在 providers 层统一封装结构化 LLM/VLM 调用的文件缓存逻辑，
-    为 segmentation、assembly 等图节点提供稳定可复现的缓存入口。
+    为 segmentation、assembly 等图节点提供稳定可复现的缓存入口，
+    并在 OpenAI-compatible 网关异常时负责流式 structured output 兼容回退。
 
 调用场景：
     各业务模块在构造好 prompt 或多模态消息后，
-    通过这里的统一方法执行 `with_structured_output().invoke()`。
+    通过这里的统一方法执行结构化模型调用，而不需要关心底层是否走
+    `with_structured_output().invoke()` 还是 OpenAI 流式兼容模式。
 """
 
 from __future__ import annotations
@@ -19,13 +21,21 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 from time import perf_counter, time_ns
-from typing import Any
+from typing import Any, get_origin
 
+from langchain_core.exceptions import OutputParserException
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from loguru import logger
+from openai import Stream
 from pydantic import BaseModel, ValidationError
 
 from study_content_opt.config import AppSettings
-from study_content_opt.providers.llm import ResolvedModelRoute, resolve_model_route, resolve_model_routes
+from study_content_opt.providers.llm import (
+    ResolvedModelRoute,
+    build_openai_client,
+    resolve_model_route,
+    resolve_model_routes,
+)
 
 
 def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
@@ -37,6 +47,7 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
     operation_name: str,
     model_role: str,
     cache_input_payload: dict[str, Any],
+    response_validator: Callable[[StructuredResponseT], None] | None = None,
 ) -> StructuredResponseT:
     """执行带结构化输出约束的模型调用，并在可用时命中文件缓存。
 
@@ -45,11 +56,12 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
 
     关键输入输出：
         输入为配置、schema、模型构造器、真实调用参数和缓存签名载荷，
-        输出为通过 `schema` 校验后的结构化响应对象。
+        输出为通过 `schema` 校验且可选通过业务级 validator 的结构化响应对象。
 
     调用场景：
         各文本或多模态业务节点在完成 prompt 构造后调用该函数，
-        代替直接执行 `with_structured_output(...).invoke(...)`。
+        代替直接执行 `with_structured_output(...).invoke(...)`，
+        同时自动获得缓存和 OpenAI structured fallback 能力。
     """
 
     normalized_request = _normalize_cache_value(cache_input_payload, settings)
@@ -78,6 +90,7 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                 schema=schema,
                 expected_cache_key=cache_key,
                 operation_name=operation_name,
+                response_validator=response_validator,
             )
             if cached_result is not None:
                 logger.info(
@@ -95,17 +108,32 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                 return cached_result
 
         start_ts = perf_counter()
+        structured_output_strategy = _resolve_openai_structured_output_strategy(
+            settings=settings,
+            route=route,
+            invoke_input=invoke_input,
+        )
+        raw_model = None
         try:
-            model = _build_model_for_operation(
-                model_factory=model_factory,
-                settings=settings,
-                operation_name=operation_name,
-                route_override=route,
-            ).with_structured_output(schema)
-            result = schema.model_validate(model.invoke(invoke_input))
+            if structured_output_strategy == "streaming":
+                result = _invoke_openai_structured_output_via_stream(
+                    settings=settings,
+                    schema=schema,
+                    invoke_input=invoke_input,
+                    operation_name=operation_name,
+                    route=route,
+                )
+            else:
+                raw_model = _build_model_for_operation(
+                    model_factory=model_factory,
+                    settings=settings,
+                    operation_name=operation_name,
+                    route_override=route,
+                )
+                model = raw_model.with_structured_output(schema)
+                result = schema.model_validate(model.invoke(invoke_input))
         except Exception as error:
             duration_ms = round((perf_counter() - start_ts) * 1000, 2)
-            last_error = error
             logger.warning(
                 "Structured model route failed",
                 operation_name=operation_name,
@@ -118,10 +146,158 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                 fallback_available=route_index < len(routes),
                 error_type=type(error).__name__,
                 duration_ms=duration_ms,
+                structured_output_strategy=structured_output_strategy,
             )
+            fallback_result = _try_openai_streaming_structured_fallback(
+                settings=settings,
+                schema=schema,
+                invoke_input=invoke_input,
+                operation_name=operation_name,
+                route=route,
+                error=error,
+                structured_output_strategy=structured_output_strategy,
+            )
+            if fallback_result is not None:
+                result = fallback_result
+                duration_ms = round((perf_counter() - start_ts) * 1000, 2)
+                logger.info(
+                    "Executed structured model invocation via OpenAI streaming fallback",
+                    operation_name=operation_name,
+                    model_role=model_role,
+                    provider=route.provider,
+                    model=route.model,
+                    route_index=route_index,
+                    route_count=len(routes),
+                    is_fallback_route=route_index > 1,
+                    cache_enabled=settings.llm_cache_enabled,
+                    duration_ms=duration_ms,
+                    structured_output_strategy="streaming",
+                )
+                if settings.llm_cache_enabled:
+                    _validate_structured_response(
+                        result=result,
+                        operation_name=operation_name,
+                        response_validator=response_validator,
+                    )
+                    _write_cached_response(
+                        cache_path=cache_path,
+                        payload={
+                            "cache_key": cache_key,
+                            "cache_version": settings.llm_cache_version,
+                            "operation_name": operation_name,
+                            "model_role": model_role,
+                            "provider": route.provider,
+                            "model": cache_identity["model"],
+                            "schema_name": schema.__name__,
+                            "schema_hash": cache_identity["schema_hash"],
+                            "request": normalized_request,
+                            "response": result.model_dump(mode="json"),
+                        },
+                    )
+                return result
+
+            google_local_repair_result = _try_google_genai_local_structured_repair(
+                schema=schema,
+                invoke_input=invoke_input,
+                operation_name=operation_name,
+                route=route,
+                error=error,
+                raw_model=raw_model,
+            )
+            if google_local_repair_result is not None:
+                result = google_local_repair_result
+                duration_ms = round((perf_counter() - start_ts) * 1000, 2)
+                logger.info(
+                    "Executed structured model invocation via Gemini local repair",
+                    operation_name=operation_name,
+                    model_role=model_role,
+                    provider=route.provider,
+                    model=route.model,
+                    route_index=route_index,
+                    route_count=len(routes),
+                    is_fallback_route=route_index > 1,
+                    cache_enabled=settings.llm_cache_enabled,
+                    duration_ms=duration_ms,
+                    structured_output_strategy=structured_output_strategy,
+                    repair_strategy="google_local_json_repair",
+                )
+                if settings.llm_cache_enabled:
+                    _validate_structured_response(
+                        result=result,
+                        operation_name=operation_name,
+                        response_validator=response_validator,
+                    )
+                    _write_cached_response(
+                        cache_path=cache_path,
+                        payload={
+                            "cache_key": cache_key,
+                            "cache_version": settings.llm_cache_version,
+                            "operation_name": operation_name,
+                            "model_role": model_role,
+                            "provider": route.provider,
+                            "model": cache_identity["model"],
+                            "schema_name": schema.__name__,
+                            "schema_hash": cache_identity["schema_hash"],
+                            "request": normalized_request,
+                            "response": result.model_dump(mode="json"),
+                        },
+                    )
+                return result
+
+            google_retry_result, google_retry_strategy, google_retry_error = (
+                _try_google_genai_retry_recovery_after_first_failure(
+                    settings=settings,
+                    schema=schema,
+                    model_factory=model_factory,
+                    invoke_input=invoke_input,
+                    operation_name=operation_name,
+                    route=route,
+                )
+            )
+            if google_retry_result is not None:
+                result = google_retry_result
+                duration_ms = round((perf_counter() - start_ts) * 1000, 2)
+                logger.info(
+                    "Executed structured model invocation via Gemini retry recovery",
+                    operation_name=operation_name,
+                    model_role=model_role,
+                    provider=route.provider,
+                    model=route.model,
+                    route_index=route_index,
+                    route_count=len(routes),
+                    is_fallback_route=route_index > 1,
+                    cache_enabled=settings.llm_cache_enabled,
+                    duration_ms=duration_ms,
+                    structured_output_strategy=structured_output_strategy,
+                    repair_strategy=google_retry_strategy,
+                )
+                if settings.llm_cache_enabled:
+                    _validate_structured_response(
+                        result=result,
+                        operation_name=operation_name,
+                        response_validator=response_validator,
+                    )
+                    _write_cached_response(
+                        cache_path=cache_path,
+                        payload={
+                            "cache_key": cache_key,
+                            "cache_version": settings.llm_cache_version,
+                            "operation_name": operation_name,
+                            "model_role": model_role,
+                            "provider": route.provider,
+                            "model": cache_identity["model"],
+                            "schema_name": schema.__name__,
+                            "schema_hash": cache_identity["schema_hash"],
+                            "request": normalized_request,
+                            "response": result.model_dump(mode="json"),
+                        },
+                    )
+                return result
+
+            last_error = google_retry_error or error
             if route_index < len(routes):
                 continue
-            raise
+            raise last_error
 
         duration_ms = round((perf_counter() - start_ts) * 1000, 2)
         logger.info(
@@ -135,9 +311,15 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
             is_fallback_route=route_index > 1,
             cache_enabled=settings.llm_cache_enabled,
             duration_ms=duration_ms,
+            structured_output_strategy=structured_output_strategy,
         )
 
         if settings.llm_cache_enabled:
+            _validate_structured_response(
+                result=result,
+                operation_name=operation_name,
+                response_validator=response_validator,
+            )
             _write_cached_response(
                 cache_path=cache_path,
                 payload={
@@ -321,12 +503,779 @@ def _normalize_prompt_text(prompt_text: str, settings: AppSettings) -> str:
     return " ".join(prompt_text.split())
 
 
+def _try_google_genai_local_structured_repair[StructuredResponseT: BaseModel](
+    *,
+    schema: type[StructuredResponseT],
+    invoke_input: Any,
+    operation_name: str,
+    route: ResolvedModelRoute,
+    error: Exception,
+    raw_model: Any | None,
+) -> StructuredResponseT | None:
+    """在 Gemini 结构化解析失败后尝试本地轻量修复。
+
+    作用：
+        针对 Gemini 原生协议常见的 fenced JSON、顶层数组、
+        顶层单对象和 `thinking + text` 多段内容包装做轻量归一化，
+        尽量在 provider 层直接恢复结构化对象，避免业务层被迫感知 provider 差异。
+
+    关键输入输出：
+        输入为 schema、原始调用参数、当前路由、异常对象和可选原始模型实例；
+        成功时输出通过 `schema` 校验后的结构化对象，否则返回 `None`。
+
+    调用场景：
+        `invoke_structured_output_with_cache()` 在 Gemini 路由抛出
+        `OutputParserException` 且 OpenAI 专用 fallback 不适用时调用。
+    """
+
+    if not _should_try_google_genai_local_structured_repair(route=route, error=error):
+        return None
+
+    repaired_from_error = _try_model_validate_from_google_genai_payload(
+        schema=schema,
+        raw_payload=getattr(error, "llm_output", None),
+    )
+    if repaired_from_error is not None:
+        logger.info(
+            "Recovered structured output from Gemini parser exception payload",
+            operation_name=operation_name,
+            provider=route.provider,
+            model=route.model,
+            repair_source="exception_llm_output",
+        )
+        return repaired_from_error
+
+    if getattr(error, "llm_output", None) is not None:
+        return None
+
+    if raw_model is None:
+        return None
+
+    try:
+        raw_response = raw_model.invoke(invoke_input)
+    except Exception as raw_error:
+        logger.warning(
+            "Gemini local structured repair raw invoke failed",
+            operation_name=operation_name,
+            provider=route.provider,
+            model=route.model,
+            error_type=type(raw_error).__name__,
+        )
+        return None
+
+    repaired_from_raw_response = _try_model_validate_from_google_genai_payload(
+        schema=schema,
+        raw_payload=raw_response,
+    )
+    if repaired_from_raw_response is not None:
+        logger.info(
+            "Recovered structured output from Gemini raw invoke response",
+            operation_name=operation_name,
+            provider=route.provider,
+            model=route.model,
+            repair_source="raw_invoke_response",
+        )
+        return repaired_from_raw_response
+    return None
+
+
+def _try_google_genai_retry_recovery_after_first_failure[StructuredResponseT: BaseModel](
+    *,
+    settings: AppSettings,
+    schema: type[StructuredResponseT],
+    model_factory: Callable[..., Any],
+    invoke_input: Any,
+    operation_name: str,
+    route: ResolvedModelRoute,
+) -> tuple[StructuredResponseT | None, str | None, Exception | None]:
+    """在首次 structured 失败后再做一次 Gemini 受控恢复尝试。
+
+    作用：
+        针对 `within_period_composition` 这类 Gemini 偶发偏离结构化输出的场景，
+        在首次失败且轻量 JSON 修复未命中后，再补一次真实 structured 调用。
+        若第二次仍失败且返回的是 Markdown 正文，则降级为单 section 结构。
+
+    关键输入输出：
+        输入为全局配置、schema、模型工厂、原始调用参数、操作名和当前路由；
+        输出依次为恢复后的结构化结果、命中的恢复策略名和需要继续向外抛出的最终异常。
+
+    调用场景：
+        `invoke_structured_output_with_cache()` 在 Gemini 首次 structured 调用失败后调用。
+    """
+
+    if not _should_try_google_genai_second_structured_attempt(
+        schema=schema,
+        operation_name=operation_name,
+        route=route,
+    ):
+        return None, None, None
+
+    retry_raw_model = None
+    try:
+        retry_raw_model = _build_model_for_operation(
+            model_factory=model_factory,
+            settings=settings,
+            operation_name=operation_name,
+            route_override=route,
+        )
+        retry_result = schema.model_validate(
+            retry_raw_model.with_structured_output(schema).invoke(invoke_input)
+        )
+        return retry_result, "google_structured_retry_success", None
+    except Exception as retry_error:
+        logger.info(
+            "Gemini second structured attempt failed",
+            operation_name=operation_name,
+            provider=route.provider,
+            model=route.model,
+            error_type=type(retry_error).__name__,
+        )
+        retry_local_repair_result = _try_google_genai_local_structured_repair(
+            schema=schema,
+            invoke_input=invoke_input,
+            operation_name=operation_name,
+            route=route,
+            error=retry_error,
+            raw_model=retry_raw_model,
+        )
+        if retry_local_repair_result is not None:
+            return retry_local_repair_result, "google_local_json_repair_after_retry2", None
+
+        retry_markdown_fallback_result = _try_google_genai_markdown_single_section_fallback(
+            schema=schema,
+            operation_name=operation_name,
+            route=route,
+            error=retry_error,
+        )
+        if retry_markdown_fallback_result is not None:
+            return (
+                retry_markdown_fallback_result,
+                "google_markdown_single_section_after_retry2",
+                None,
+            )
+        return None, None, retry_error
+
+
+def _should_try_google_genai_second_structured_attempt[StructuredResponseT: BaseModel](
+    *,
+    schema: type[StructuredResponseT],
+    operation_name: str,
+    route: ResolvedModelRoute,
+) -> bool:
+    """判断是否应执行 Gemini 第二次 structured 尝试。"""
+
+    return (
+        route.provider == "google_genai"
+        and operation_name == "within_period_composition"
+        and _get_single_list_field_name(schema) == "sections"
+    )
+
+
+def _should_try_google_genai_local_structured_repair(
+    *,
+    route: ResolvedModelRoute,
+    error: Exception,
+) -> bool:
+    """判断是否应启用 Gemini 本地 JSON 修复。"""
+
+    return route.provider == "google_genai" and isinstance(error, OutputParserException)
+
+
+def _try_google_genai_markdown_single_section_fallback[StructuredResponseT: BaseModel](
+    *,
+    schema: type[StructuredResponseT],
+    operation_name: str,
+    route: ResolvedModelRoute,
+    error: Exception,
+) -> StructuredResponseT | None:
+    """把 Gemini 返回的 Markdown 正文降级为单 section 结构。
+
+    作用：
+        当 `within_period_composition` 的第二次 structured 尝试仍失败，但异常里的
+        `llm_output` 已经是一篇可直接消费的 Markdown 正文时，保守地把整篇正文
+        包装成单个 section，尽量保住内容与 cite。
+
+    关键输入输出：
+        输入为目标 schema、操作名、当前路由和第二次 structured 失败异常；
+        成功时输出通过 schema 校验的单 section 对象，否则返回 `None`。
+
+    调用场景：
+        Gemini 第二次 structured 尝试失败且轻量 JSON 修复未命中后调用。
+    """
+
+    if not _should_try_google_genai_markdown_single_section_fallback(
+        schema=schema,
+        operation_name=operation_name,
+        route=route,
+        error=error,
+    ):
+        return None
+
+    raw_markdown = _extract_google_genai_repair_payload(getattr(error, "llm_output", None))
+    if not isinstance(raw_markdown, str):
+        return None
+
+    normalized_markdown = raw_markdown.strip()
+    if not normalized_markdown:
+        return None
+    if _looks_like_json_document(normalized_markdown):
+        return None
+    if not _looks_like_markdown_document(normalized_markdown):
+        return None
+
+    try:
+        return schema.model_validate(
+            _wrap_payload_for_single_list_field_schema(
+                schema,
+                {"content": normalized_markdown},
+            )
+        )
+    except ValidationError:
+        return None
+
+
+def _should_try_google_genai_markdown_single_section_fallback[StructuredResponseT: BaseModel](
+    *,
+    schema: type[StructuredResponseT],
+    operation_name: str,
+    route: ResolvedModelRoute,
+    error: Exception,
+) -> bool:
+    """判断是否应启用 Gemini Markdown 单 section 降级。"""
+
+    return (
+        route.provider == "google_genai"
+        and operation_name == "within_period_composition"
+        and isinstance(error, OutputParserException)
+        and _get_single_list_field_name(schema) == "sections"
+    )
+
+
+def _looks_like_json_document(text: str) -> bool:
+    """判断字符串是否已经是可解析的 JSON 文本。"""
+
+    stripped = text.strip()
+    if not stripped:
+        return False
+
+    unfenced = _strip_optional_json_code_fence(stripped)
+    if not unfenced or unfenced[0] not in "[{":
+        return False
+    try:
+        json.loads(unfenced)
+    except json.JSONDecodeError:
+        return False
+    return True
+
+
+def _looks_like_markdown_document(text: str) -> bool:
+    """判断字符串是否像一篇可直接消费的 Markdown 正文。"""
+
+    stripped = text.strip()
+    if not stripped:
+        return False
+
+    markdown_patterns = (
+        r"(?m)^\s{0,3}#{1,6}\s+\S",
+        r"(?m)^\s{0,3}(?:[-*+]\s+\S|\d+\.\s+\S)",
+        r"(?m)^\s{0,3}>\s+\S",
+        r"```",
+        r"\[cite:[^\]]+\]",
+        r"\n\s*\n",
+    )
+    return any(re.search(pattern, stripped) for pattern in markdown_patterns)
+
+
+def _try_model_validate_from_google_genai_payload[StructuredResponseT: BaseModel](
+    *,
+    schema: type[StructuredResponseT],
+    raw_payload: Any,
+) -> StructuredResponseT | None:
+    """从 Gemini 原始负载中提取可校验的结构化对象。
+
+    作用：
+        统一处理 Gemini 可能返回的 `AIMessage.content` 多段内容、
+        fenced JSON 和顶层数组/单对象包装，产出适合 `schema` 校验的候选载荷。
+
+    关键输入输出：
+        输入为目标 schema 和任意原始负载；
+        成功时输出 `schema` 对象，否则返回 `None`。
+
+    调用场景：
+        Gemini 本地修复逻辑会先后对异常中的 `llm_output` 和原始 `invoke()` 结果调用。
+    """
+
+    for candidate in _build_google_genai_repair_candidates(schema=schema, raw_payload=raw_payload):
+        try:
+            return schema.model_validate(candidate)
+        except ValidationError:
+            continue
+    return None
+
+
+def _build_google_genai_repair_candidates[StructuredResponseT: BaseModel](
+    *,
+    schema: type[StructuredResponseT],
+    raw_payload: Any,
+) -> list[Any]:
+    """构造 Gemini 本地修复的候选负载列表。"""
+
+    normalized_payload = _extract_google_genai_repair_payload(raw_payload)
+    if normalized_payload is None:
+        return []
+
+    if isinstance(normalized_payload, (dict, list)):
+        return [_wrap_payload_for_single_list_field_schema(schema, normalized_payload)]
+
+    if not isinstance(normalized_payload, str):
+        return []
+
+    stripped = normalized_payload.strip()
+    if not stripped:
+        return []
+    unfenced = _strip_optional_json_code_fence(stripped)
+    try:
+        parsed_payload = json.loads(unfenced)
+    except json.JSONDecodeError:
+        return []
+    return [_wrap_payload_for_single_list_field_schema(schema, parsed_payload)]
+
+
+def _extract_google_genai_repair_payload(raw_payload: Any) -> Any | None:
+    """把 Gemini 原始响应提取为可进一步修复的核心负载。
+
+    作用：
+        忽略 `thinking` 等非结构化片段，只保留真正承载 JSON 文本的部分；
+        如果输入已经是数组或字典，则直接保留。
+
+    关键输入输出：
+        输入为异常对象里的 `llm_output`、`AIMessage` 或 `invoke()` 结果；
+        输出为字符串、数组、字典或 `None`。
+
+    调用场景：
+        `_build_google_genai_repair_candidates()` 在构造本地修复候选时调用。
+    """
+
+    if raw_payload is None:
+        return None
+    if isinstance(raw_payload, AIMessage):
+        return _extract_google_genai_repair_payload(raw_payload.content)
+    if isinstance(raw_payload, BaseMessage):
+        return _extract_google_genai_repair_payload(raw_payload.content)
+    if isinstance(raw_payload, str):
+        return raw_payload
+    if isinstance(raw_payload, dict):
+        return raw_payload
+    if isinstance(raw_payload, list):
+        if _looks_like_google_genai_content_parts(raw_payload):
+            text_parts = [
+                item.get("text", "")
+                for item in raw_payload
+                if isinstance(item, dict) and item.get("type") == "text"
+            ]
+            joined_text = "\n".join(part.strip() for part in text_parts if part and part.strip())
+            return joined_text or None
+        return raw_payload
+    return None
+
+
+def _looks_like_google_genai_content_parts(payload: list[Any]) -> bool:
+    """判断列表是否像 Gemini `AIMessage.content` 的多段内容结构。"""
+
+    return any(
+        isinstance(item, dict) and item.get("type") in {"text", "thinking"}
+        for item in payload
+    )
+
+
+def _strip_optional_json_code_fence(text: str) -> str:
+    """去掉 Gemini 常见的 ```json fenced block 包装。"""
+
+    fenced_match = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL)
+    if fenced_match:
+        return fenced_match.group(1).strip()
+    return text
+
+
+def _wrap_payload_for_single_list_field_schema[StructuredResponseT: BaseModel](
+    schema: type[StructuredResponseT],
+    payload: Any,
+) -> Any:
+    """为“单 list 字段 schema”补齐顶层包装。
+
+    作用：
+        兼容 Gemini 把目标结构化结果直接返回成顶层数组，
+        或把单个 item 直接返回成顶层对象的情况。
+
+    关键输入输出：
+        输入为目标 schema 和任意 JSON 载荷；
+        若 schema 只包含一个列表字段，则必要时自动包装成该字段对应的顶层对象。
+
+    调用场景：
+        Gemini 本地修复在 `json.loads(...)` 之后调用。
+    """
+
+    field_name = _get_single_list_field_name(schema)
+    if field_name is None:
+        return payload
+
+    if isinstance(payload, list):
+        return {field_name: payload}
+    if isinstance(payload, dict):
+        if field_name in payload:
+            return payload
+        return {field_name: [payload]}
+    return payload
+
+
+def _get_single_list_field_name[StructuredResponseT: BaseModel](
+    schema: type[StructuredResponseT],
+) -> str | None:
+    """返回 schema 中唯一的顶层 list 字段名。"""
+
+    if len(schema.model_fields) != 1:
+        return None
+
+    field_name, field_info = next(iter(schema.model_fields.items()))
+    if get_origin(field_info.annotation) is not list:
+        return None
+    return field_name
+
+
+def _try_openai_streaming_structured_fallback[StructuredResponseT: BaseModel](
+    *,
+    settings: AppSettings,
+    schema: type[StructuredResponseT],
+    invoke_input: Any,
+    operation_name: str,
+    route: ResolvedModelRoute,
+    error: Exception,
+    structured_output_strategy: str,
+) -> StructuredResponseT | None:
+    """在原生 structured output 解析失败后尝试 OpenAI 流式兼容模式。
+
+    作用：
+        针对 OpenAI-compatible 网关“流里有文本，但最终 completed body 缺少 `parsed` /
+        `output`”的问题，退回到 `responses.create(stream=True)` 自行拼接 JSON 文本。
+
+    关键输入输出：
+        输入为全局配置、schema、原始调用参数、操作名、路由和原始异常；
+        成功时输出通过本地 Pydantic 校验后的结构化结果，否则返回 `None`。
+
+    调用场景：
+        `invoke_structured_output_with_cache()` 的原生 structured output 调用失败后调用。
+    """
+
+    if not _should_try_openai_streaming_structured_fallback(
+        settings=settings,
+        route=route,
+        invoke_input=invoke_input,
+        error=error,
+        structured_output_strategy=structured_output_strategy,
+    ):
+        return None
+
+    try:
+        return _invoke_openai_structured_output_via_stream(
+            settings=settings,
+            schema=schema,
+            invoke_input=invoke_input,
+            operation_name=operation_name,
+            route=route,
+        )
+    except Exception as fallback_error:
+        logger.warning(
+            "OpenAI streaming structured fallback failed",
+            operation_name=operation_name,
+            provider=route.provider,
+            model=route.model,
+            error_type=type(fallback_error).__name__,
+            error=str(fallback_error),
+        )
+        return None
+
+
+def _should_try_openai_streaming_structured_fallback(
+    *,
+    settings: AppSettings,
+    route: ResolvedModelRoute,
+    invoke_input: Any,
+    error: Exception,
+    structured_output_strategy: str,
+) -> bool:
+    """判断是否应启用 OpenAI 流式 structured fallback。"""
+
+    if structured_output_strategy != "fallback":
+        return False
+    if not settings.llm_openai_streaming_structured_fallback:
+        return False
+    if route.provider != "openai":
+        return False
+    if not settings.llm_openai_use_responses_api:
+        return False
+    if not _supports_openai_streaming_structured_input(invoke_input):
+        return False
+
+    error_text = str(error)
+    if "Structured Output response does not have a 'parsed' field" in error_text:
+        return True
+    if "bad_response_body" in error_text:
+        return True
+    return False
+
+
+def _resolve_openai_structured_output_strategy(
+    *,
+    settings: AppSettings,
+    route: ResolvedModelRoute,
+    invoke_input: Any,
+) -> str:
+    """解析当前 OpenAI 结构化输出策略。
+
+    作用：
+        把配置中的策略名称归一化为 provider 层可执行的分支，
+        让业务层继续只关心“我要结构化对象”，不关心底层传输方式。
+
+    关键输入输出：
+        输入为配置、路由和本次调用输入；
+        输出为 `native`、`streaming` 或 `fallback` 之一。
+
+    调用场景：
+        `invoke_structured_output_with_cache()` 在单次真实调用开始前调用。
+    """
+
+    configured = settings.llm_openai_structured_output_strategy.strip().lower()
+    if configured not in {"native", "streaming", "fallback"}:
+        raise ValueError(
+            "SCO_LLM_OPENAI_STRUCTURED_OUTPUT_STRATEGY must be one of: "
+            "native, streaming, fallback."
+        )
+    if configured == "streaming":
+        if (
+            route.provider != "openai"
+            or not settings.llm_openai_use_responses_api
+            or not _supports_openai_streaming_structured_input(invoke_input)
+        ):
+            return "native"
+    return configured
+
+
+def _invoke_openai_structured_output_via_stream[StructuredResponseT: BaseModel](
+    *,
+    settings: AppSettings,
+    schema: type[StructuredResponseT],
+    invoke_input: str,
+    operation_name: str,
+    route: ResolvedModelRoute,
+) -> StructuredResponseT:
+    """通过 OpenAI Responses API 流式文本拼接恢复结构化输出。
+
+    作用：
+        当兼容网关的非流式 completed body 为空时，
+        直接消费 `response.output_text.delta` 事件并在本地完成 JSON 校验。
+
+    关键输入输出：
+        输入为文本 prompt、schema、配置和路由；
+        输出为通过 `schema.model_validate_json(...)` 校验后的结构化对象。
+
+    调用场景：
+        原生 `with_structured_output()` 解析失败后的 provider 层兼容路径。
+    """
+
+    client = build_openai_client(
+        settings,
+        operation_name=operation_name,
+        route_override=route,
+    )
+    openai_input = _convert_invoke_input_to_openai_responses_input(invoke_input)
+    stream: Stream[Any] = client.responses.create(
+        model=route.model,
+        input=openai_input,
+        temperature=0,
+        tool_choice="auto",
+        truncation="disabled",
+        stream=True,
+        text=_build_openai_response_text_format(schema),
+    )
+    raw_text = _collect_openai_streamed_output_text(stream)
+    return schema.model_validate_json(raw_text)
+
+
+def _build_openai_response_text_format[StructuredResponseT: BaseModel](
+    schema: type[StructuredResponseT],
+) -> dict[str, Any]:
+    """构造 OpenAI Responses API 使用的严格 json_schema 输出格式。"""
+
+    return {
+        "format": {
+            "type": "json_schema",
+            "name": schema.__name__,
+            "schema": _normalize_openai_json_schema(schema.model_json_schema()),
+            "strict": True,
+        }
+    }
+
+
+def _normalize_openai_json_schema(schema_payload: Any) -> Any:
+    """把 Pydantic schema 归一化成更稳妥的 OpenAI strict json_schema。
+
+    作用：
+        为所有 object 节点补齐 `additionalProperties: false`，
+        避免原始 SDK 在 strict json_schema 模式下直接拒绝请求。
+    """
+
+    if isinstance(schema_payload, dict):
+        normalized = {
+            key: _normalize_openai_json_schema(value)
+            for key, value in schema_payload.items()
+        }
+        normalized.pop("default", None)
+        if normalized.get("type") == "object":
+            normalized.setdefault("additionalProperties", False)
+            properties = normalized.get("properties")
+            if isinstance(properties, dict):
+                normalized["required"] = list(properties.keys())
+        return normalized
+    if isinstance(schema_payload, list):
+        return [_normalize_openai_json_schema(item) for item in schema_payload]
+    return schema_payload
+
+
+def _collect_openai_streamed_output_text(stream: Stream[Any]) -> str:
+    """从 OpenAI Responses API 流事件中提取完整输出文本。"""
+
+    collected_parts: list[str] = []
+    done_text: str | None = None
+    event_count = 0
+
+    for event in stream:
+        event_count += 1
+        event_type = getattr(event, "type", None)
+        if event_type == "response.output_text.delta":
+            delta = getattr(event, "delta", "")
+            if isinstance(delta, str) and delta:
+                collected_parts.append(delta)
+        elif event_type == "response.output_text.done":
+            text = getattr(event, "text", None)
+            if isinstance(text, str):
+                done_text = text
+
+    final_text = done_text if done_text is not None else "".join(collected_parts)
+    if not final_text:
+        raise ValueError(
+            "OpenAI streaming structured fallback produced empty output text."
+        )
+    logger.debug(
+        "Collected OpenAI streamed structured output text",
+        event_count=event_count,
+        output_char_count=len(final_text),
+    )
+    return final_text
+
+
+def _supports_openai_streaming_structured_input(invoke_input: Any) -> bool:
+    """判断当前输入是否可转换成 OpenAI Responses API 流式输入。"""
+
+    if isinstance(invoke_input, str):
+        return True
+    if isinstance(invoke_input, (list, tuple)):
+        return all(_is_supported_openai_message_input(item) for item in invoke_input)
+    return False
+
+
+def _is_supported_openai_message_input(item: Any) -> bool:
+    """判断单个消息对象是否属于当前兼容层支持的类型。"""
+
+    if isinstance(item, dict):
+        return True
+    if isinstance(item, BaseMessage):
+        return isinstance(item, (HumanMessage, SystemMessage, AIMessage))
+    return False
+
+
+def _convert_invoke_input_to_openai_responses_input(invoke_input: Any) -> Any:
+    """把当前调用输入转换成 OpenAI Responses API 原生输入格式。"""
+
+    if isinstance(invoke_input, str):
+        return invoke_input
+    if isinstance(invoke_input, (list, tuple)):
+        return [_convert_single_message_to_openai_input(item) for item in invoke_input]
+    raise TypeError("Unsupported invoke_input for OpenAI streaming structured fallback.")
+
+
+def _convert_single_message_to_openai_input(message: Any) -> dict[str, Any]:
+    """把单条消息转换成 OpenAI Responses API 所需的 message payload。"""
+
+    if isinstance(message, dict):
+        role = str(message.get("role", "user"))
+        content = message.get("content", "")
+    elif isinstance(message, HumanMessage):
+        role = "user"
+        content = message.content
+    elif isinstance(message, SystemMessage):
+        role = "system"
+        content = message.content
+    elif isinstance(message, AIMessage):
+        role = "assistant"
+        content = message.content
+    else:
+        raise TypeError(f"Unsupported message type: {type(message).__name__}")
+    return {
+        "role": role,
+        "content": _convert_message_content_to_openai_input_parts(content),
+    }
+
+
+def _convert_message_content_to_openai_input_parts(content: Any) -> list[dict[str, Any]]:
+    """把 LangChain message content 转成 OpenAI Responses API content parts。"""
+
+    if isinstance(content, str):
+        return [{"type": "input_text", "text": content}]
+    if isinstance(content, list):
+        converted_parts: list[dict[str, Any]] = []
+        for part in content:
+            if isinstance(part, str):
+                converted_parts.append({"type": "input_text", "text": part})
+                continue
+            if not isinstance(part, dict):
+                raise TypeError(
+                    "Unsupported message content part type for OpenAI streaming fallback."
+                )
+            part_type = part.get("type")
+            if part_type in {"text", "input_text"}:
+                converted_parts.append(
+                    {
+                        "type": "input_text",
+                        "text": str(part.get("text", "")),
+                    }
+                )
+                continue
+            if part_type in {"image_url", "input_image"}:
+                image_url_value = part.get("image_url")
+                if isinstance(image_url_value, dict):
+                    image_url_value = image_url_value.get("url")
+                payload = {
+                    "type": "input_image",
+                    "image_url": str(image_url_value),
+                }
+                if "detail" in part:
+                    payload["detail"] = part["detail"]
+                converted_parts.append(payload)
+                continue
+            raise TypeError(
+                f"Unsupported content part type for OpenAI streaming fallback: {part_type}"
+            )
+        return converted_parts
+    raise TypeError("Unsupported message content type for OpenAI streaming fallback.")
+
+
 def _load_cached_response[StructuredResponseT: BaseModel](
     *,
     cache_path: Path,
     schema: type[StructuredResponseT],
     expected_cache_key: str,
     operation_name: str,
+    response_validator: Callable[[StructuredResponseT], None] | None = None,
 ) -> StructuredResponseT | None:
     """读取并校验结构化缓存响应。"""
 
@@ -353,7 +1302,7 @@ def _load_cached_response[StructuredResponseT: BaseModel](
         return None
 
     try:
-        return schema.model_validate(payload["response"])
+        result = schema.model_validate(payload["response"])
     except (KeyError, TypeError, ValidationError) as error:
         logger.warning(
             "Ignoring invalid LLM cache payload",
@@ -362,6 +1311,22 @@ def _load_cached_response[StructuredResponseT: BaseModel](
             error=str(error),
         )
         return None
+    try:
+        _validate_structured_response(
+            result=result,
+            operation_name=operation_name,
+            response_validator=response_validator,
+        )
+    except Exception as error:
+        logger.warning(
+            "Ignoring semantically invalid LLM cache payload",
+            operation_name=operation_name,
+            cache_path=str(cache_path),
+            error=str(error),
+        )
+        _safe_delete_cache_file(cache_path)
+        return None
+    return result
 
 
 def _write_cached_response(*, cache_path: Path, payload: dict[str, Any]) -> None:
@@ -374,3 +1339,38 @@ def _write_cached_response(*, cache_path: Path, payload: dict[str, Any]) -> None
         encoding="utf-8",
     )
     temp_path.replace(cache_path)
+
+
+def _validate_structured_response[StructuredResponseT: BaseModel](
+    *,
+    result: StructuredResponseT,
+    operation_name: str,
+    response_validator: Callable[[StructuredResponseT], None] | None,
+) -> None:
+    """执行可选的业务级结构化结果校验。"""
+
+    if response_validator is None:
+        return
+    try:
+        response_validator(result)
+    except Exception as error:
+        logger.warning(
+            "Structured response failed semantic validation",
+            operation_name=operation_name,
+            error_type=type(error).__name__,
+            error=str(error),
+        )
+        raise
+
+
+def _safe_delete_cache_file(cache_path: Path) -> None:
+    """尽力删除已确认无效的缓存文件。"""
+
+    try:
+        cache_path.unlink(missing_ok=True)
+    except OSError as error:
+        logger.warning(
+            "Failed to delete invalid cache file",
+            cache_path=str(cache_path),
+            error=str(error),
+        )

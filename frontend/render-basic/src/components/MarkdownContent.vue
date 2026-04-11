@@ -99,6 +99,69 @@ function buildMathPlaceholder(index: number): string {
 
 /**
  * 作用：
+ *   在前端渲染前做一层保守清洗，兼容历史产物中的控制字符和“纯公式 code fence”。
+ *
+ * 关键输入输出：
+ *   输入为原始 Markdown；输出为更接近 MathJax 预期定界格式的 Markdown。
+ *
+ * 调用场景：
+ *   `renderMarkdownWithProtectedMath()` 在提取数学占位符前调用。
+ */
+function normalizeMarkdownForMathRendering(source: string): string {
+  const sanitizedSource = source.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "");
+  return sanitizedSource.replace(
+    /(^|\n)```([A-Za-z0-9_-]*)[ \t]*\n([\s\S]*?)\n```(?=\n|$)/g,
+    (
+      matched: string,
+      prefix: string,
+      rawLanguage: string,
+      body: string
+    ) => {
+      const language = rawLanguage.trim().toLowerCase();
+      if (!["", "markdown", "tex", "latex"].includes(language)) {
+        return matched;
+      }
+      if (!looksLikePureFormulaBlock(body)) {
+        return matched;
+      }
+      return `${prefix}\\[\n${body.trim()}\n\\]`;
+    }
+  );
+}
+
+/**
+ * 作用：
+ *   用与后端一致的保守规则判断 fenced block 是否几乎可以肯定是纯公式展示块。
+ *
+ * 关键输入输出：
+ *   输入为 fenced block 内部正文；输出为布尔值，表示是否应改写为 display math。
+ *
+ * 调用场景：
+ *   `normalizeMarkdownForMathRendering()` 在尝试兼容历史产物时调用。
+ */
+function looksLikePureFormulaBlock(body: string): boolean {
+  const lines = body
+    .trim()
+    .split(/\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) {
+    return false;
+  }
+  if (!lines.some((line) => /\\[A-Za-z]+/.test(line))) {
+    return false;
+  }
+  return lines.every(
+    (line) =>
+      !line.includes("[cite:") &&
+      !line.includes("```") &&
+      !/[\u4e00-\u9fff]/u.test(line) &&
+      /^[A-Za-z0-9\\{}_^=+\-*/().,|<>\[\]&:;'%\s]+$/.test(line)
+  );
+}
+
+/**
+ * 作用：
  *   在交给 MarkdownIt 之前保护公式定界符，并在渲染后还原，
  *   让正文与弹窗里的 TeX 内容共用同一套安全渲染链。
  *
@@ -110,7 +173,8 @@ function buildMathPlaceholder(index: number): string {
  */
 function renderMarkdownWithProtectedMath(source: string): string {
   const mathTokens: MathToken[] = [];
-  const sourceWithProtectedMath = source.replace(
+  const normalizedSource = normalizeMarkdownForMathRendering(source);
+  const sourceWithProtectedMath = normalizedSource.replace(
     /\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|\$(?:\\.|[^$\n\\])+\$/g,
     (matched: string) => {
       const placeholder = buildMathPlaceholder(mathTokens.length);
