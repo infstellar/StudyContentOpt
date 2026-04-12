@@ -72,6 +72,14 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
     )
     last_error: Exception | None = None
     image_count = _count_images_in_invoke_input(invoke_input)
+    trace_session = _start_debug_trace_session(
+        settings=settings,
+        operation_name=operation_name,
+        model_role=model_role,
+        invoke_input=invoke_input,
+        cache_input_payload=cache_input_payload,
+        image_count=image_count,
+    )
 
     for route_index, route in enumerate(routes, start=1):
         cache_identity = _build_cache_identity(
@@ -130,9 +138,12 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
             invoke_input=invoke_input,
         )
         raw_model = None
+        success_stage = "structured_invoke"
+        raw_response_payload: Any = None
         try:
             if structured_output_strategy == "streaming":
-                result = _invoke_openai_structured_output_via_stream(
+                success_stage = "openai_streaming_structured_invoke"
+                result, raw_response_payload = _invoke_openai_structured_output_via_stream(
                     settings=settings,
                     schema=schema,
                     invoke_input=invoke_input,
@@ -147,9 +158,34 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                     route_override=route,
                 )
                 model = raw_model.with_structured_output(schema)
-                result = schema.model_validate(model.invoke(invoke_input))
+                raw_response_payload = model.invoke(invoke_input)
+                result = schema.model_validate(raw_response_payload)
+            _append_debug_trace_event(
+                trace_session=trace_session,
+                stage=success_stage,
+                status="success",
+                request_payload=invoke_input,
+                raw_response_payload=raw_response_payload,
+                route=route,
+                route_index=route_index,
+                route_count=len(routes),
+                duration_ms=round((perf_counter() - start_ts) * 1000, 2),
+                structured_output_strategy=structured_output_strategy,
+            )
         except Exception as error:
             duration_ms = round((perf_counter() - start_ts) * 1000, 2)
+            _append_debug_trace_event(
+                trace_session=trace_session,
+                stage=success_stage,
+                status="error",
+                request_payload=invoke_input,
+                error=error,
+                route=route,
+                route_index=route_index,
+                route_count=len(routes),
+                duration_ms=duration_ms,
+                structured_output_strategy=structured_output_strategy,
+            )
             logger.warning(
                 "Structured model route failed",
                 operation_name=operation_name,
@@ -165,7 +201,7 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                 duration_ms=duration_ms,
                 structured_output_strategy=structured_output_strategy,
             )
-            fallback_result = _try_openai_streaming_structured_fallback(
+            fallback_result, fallback_trace_event = _try_openai_streaming_structured_fallback(
                 settings=settings,
                 schema=schema,
                 invoke_input=invoke_input,
@@ -173,6 +209,10 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                 route=route,
                 error=error,
                 structured_output_strategy=structured_output_strategy,
+            )
+            _append_prebuilt_debug_trace_event(
+                trace_session=trace_session,
+                event=fallback_trace_event,
             )
             if fallback_result is not None:
                 result = fallback_result
@@ -190,36 +230,39 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                     duration_ms=duration_ms,
                     structured_output_strategy="streaming",
                 )
-                if settings.llm_cache_enabled:
-                    _validate_structured_response(
-                        result=result,
-                        operation_name=operation_name,
-                        response_validator=response_validator,
-                    )
-                    _write_cached_response(
-                        cache_path=cache_path,
-                        payload={
-                            "cache_key": cache_key,
-                            "cache_version": settings.llm_cache_version,
-                            "operation_name": operation_name,
-                            "model_role": model_role,
-                            "provider": route.provider,
-                            "model": cache_identity["model"],
-                            "schema_name": schema.__name__,
-                            "schema_hash": cache_identity["schema_hash"],
-                            "request": normalized_request,
-                            "response": result.model_dump(mode="json"),
-                        },
-                    )
-                return result
+                return _persist_successful_result(
+                    settings=settings,
+                    result=result,
+                    operation_name=operation_name,
+                    model_role=model_role,
+                    schema=schema,
+                    route=route,
+                    route_index=route_index,
+                    route_count=len(routes),
+                    cache_path=cache_path,
+                    cache_key=cache_key,
+                    cache_identity=cache_identity,
+                    normalized_request=normalized_request,
+                    response_validator=response_validator,
+                    trace_session=trace_session,
+                    repair_strategy="openai_streaming_fallback",
+                )
 
-            google_local_repair_result = _try_google_genai_local_structured_repair(
-                schema=schema,
-                invoke_input=invoke_input,
-                operation_name=operation_name,
-                route=route,
-                error=error,
-                raw_model=raw_model,
+            google_local_repair_result, google_local_trace_event = (
+                _try_google_genai_local_structured_repair(
+                    schema=schema,
+                    invoke_input=invoke_input,
+                    operation_name=operation_name,
+                    route=route,
+                    error=error,
+                    raw_model=raw_model,
+                    route_index=route_index,
+                    route_count=len(routes),
+                )
+            )
+            _append_prebuilt_debug_trace_event(
+                trace_session=trace_session,
+                event=google_local_trace_event,
             )
             if google_local_repair_result is not None:
                 result = google_local_repair_result
@@ -238,30 +281,25 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                     structured_output_strategy=structured_output_strategy,
                     repair_strategy="google_local_json_repair",
                 )
-                if settings.llm_cache_enabled:
-                    _validate_structured_response(
-                        result=result,
-                        operation_name=operation_name,
-                        response_validator=response_validator,
-                    )
-                    _write_cached_response(
-                        cache_path=cache_path,
-                        payload={
-                            "cache_key": cache_key,
-                            "cache_version": settings.llm_cache_version,
-                            "operation_name": operation_name,
-                            "model_role": model_role,
-                            "provider": route.provider,
-                            "model": cache_identity["model"],
-                            "schema_name": schema.__name__,
-                            "schema_hash": cache_identity["schema_hash"],
-                            "request": normalized_request,
-                            "response": result.model_dump(mode="json"),
-                        },
-                    )
-                return result
+                return _persist_successful_result(
+                    settings=settings,
+                    result=result,
+                    operation_name=operation_name,
+                    model_role=model_role,
+                    schema=schema,
+                    route=route,
+                    route_index=route_index,
+                    route_count=len(routes),
+                    cache_path=cache_path,
+                    cache_key=cache_key,
+                    cache_identity=cache_identity,
+                    normalized_request=normalized_request,
+                    response_validator=response_validator,
+                    trace_session=trace_session,
+                    repair_strategy="google_local_json_repair",
+                )
 
-            google_retry_result, google_retry_strategy, google_retry_error = (
+            google_retry_result, google_retry_strategy, google_retry_error, google_retry_events = (
                 _try_google_genai_retry_recovery_after_first_failure(
                     settings=settings,
                     schema=schema,
@@ -269,7 +307,13 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                     invoke_input=invoke_input,
                     operation_name=operation_name,
                     route=route,
+                    route_index=route_index,
+                    route_count=len(routes),
                 )
+            )
+            _append_prebuilt_debug_trace_events(
+                trace_session=trace_session,
+                events=google_retry_events,
             )
             if google_retry_result is not None:
                 result = google_retry_result
@@ -288,28 +332,23 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                     structured_output_strategy=structured_output_strategy,
                     repair_strategy=google_retry_strategy,
                 )
-                if settings.llm_cache_enabled:
-                    _validate_structured_response(
-                        result=result,
-                        operation_name=operation_name,
-                        response_validator=response_validator,
-                    )
-                    _write_cached_response(
-                        cache_path=cache_path,
-                        payload={
-                            "cache_key": cache_key,
-                            "cache_version": settings.llm_cache_version,
-                            "operation_name": operation_name,
-                            "model_role": model_role,
-                            "provider": route.provider,
-                            "model": cache_identity["model"],
-                            "schema_name": schema.__name__,
-                            "schema_hash": cache_identity["schema_hash"],
-                            "request": normalized_request,
-                            "response": result.model_dump(mode="json"),
-                        },
-                    )
-                return result
+                return _persist_successful_result(
+                    settings=settings,
+                    result=result,
+                    operation_name=operation_name,
+                    model_role=model_role,
+                    schema=schema,
+                    route=route,
+                    route_index=route_index,
+                    route_count=len(routes),
+                    cache_path=cache_path,
+                    cache_key=cache_key,
+                    cache_identity=cache_identity,
+                    normalized_request=normalized_request,
+                    response_validator=response_validator,
+                    trace_session=trace_session,
+                    repair_strategy=google_retry_strategy,
+                )
 
             last_error = google_retry_error or error
             next_route = routes[route_index] if route_index < len(routes) else None
@@ -338,6 +377,13 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                         duration_ms=duration_ms,
                     )
                 continue
+            _finalize_debug_trace(
+                trace_session=trace_session,
+                status="error",
+                result=None,
+                error=last_error,
+                repair_strategy=None,
+            )
             raise last_error
 
         duration_ms = round((perf_counter() - start_ts) * 1000, 2)
@@ -371,6 +417,185 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                 duration_ms=duration_ms,
             )
 
+        return _persist_successful_result(
+            settings=settings,
+            result=result,
+            operation_name=operation_name,
+            model_role=model_role,
+            schema=schema,
+            route=route,
+            route_index=route_index,
+            route_count=len(routes),
+            cache_path=cache_path,
+            cache_key=cache_key,
+            cache_identity=cache_identity,
+            normalized_request=normalized_request,
+            response_validator=response_validator,
+            trace_session=trace_session,
+            repair_strategy=None,
+        )
+
+    if last_error is not None:
+        _finalize_debug_trace(
+            trace_session=trace_session,
+            status="error",
+            result=None,
+            error=last_error,
+            repair_strategy=None,
+        )
+        raise last_error
+    raise RuntimeError("结构化模型调用未产出任何结果。")
+
+
+def _start_debug_trace_session(
+    *,
+    settings: AppSettings,
+    operation_name: str,
+    model_role: str,
+    invoke_input: Any,
+    cache_input_payload: dict[str, Any],
+    image_count: int,
+) -> dict[str, Any] | None:
+    """初始化单次高层调用的调试 trace 会话。
+
+    作用：
+        为一次 `invoke_structured_output_with_cache()` 调用准备统一的 trace 容器，
+        让多次真实 provider 尝试可以被聚合到同一份 JSON 文件中。
+
+    调用场景：
+        统一结构化调用入口在进入路由循环前调用；若调试记录关闭则返回 `None`。
+    """
+
+    if not settings.llm_debug_recording_enabled:
+        return None
+
+    invocation_id = f"{time_ns()}_{os.getpid()}"
+    trace_path = _build_debug_trace_path(
+        settings=settings,
+        operation_name=operation_name,
+        invocation_id=invocation_id,
+    )
+    return {
+        "trace_path": trace_path,
+        "written": False,
+        "metadata": {
+            "invocation_id": invocation_id,
+            "operation_name": operation_name,
+            "model_role": model_role,
+            "image_count": image_count,
+            "debug_directory": str(trace_path.parent),
+            "invoke_input": _serialize_debug_payload(invoke_input),
+            "cache_input_payload": _serialize_debug_payload(cache_input_payload),
+        },
+        "events": [],
+        "final_outcome": None,
+    }
+
+
+def _build_debug_trace_path(
+    *,
+    settings: AppSettings,
+    operation_name: str,
+    invocation_id: str,
+) -> Path:
+    """根据操作名和调用 ID 生成调试 trace 路径。"""
+
+    operation_dir = _slugify_operation_name(operation_name)
+    return (
+        settings.cache_dir
+        / settings.llm_debug_recording_subdir
+        / operation_dir
+        / f"{invocation_id}.json"
+    )
+
+
+def _append_debug_trace_event(
+    *,
+    trace_session: dict[str, Any] | None,
+    stage: str,
+    status: str,
+    request_payload: Any,
+    route: ResolvedModelRoute,
+    route_index: int,
+    route_count: int,
+    duration_ms: float,
+    structured_output_strategy: str | None,
+    raw_response_payload: Any | None = None,
+    error: Exception | None = None,
+    repair_strategy: str | None = None,
+) -> None:
+    """向当前 trace 会话追加一条标准化事件。"""
+
+    if trace_session is None:
+        return
+
+    event: dict[str, Any] = {
+        "stage": stage,
+        "status": status,
+        "provider": route.provider,
+        "model": route.model,
+        "credential_source": route.credential_source,
+        "route_index": route_index,
+        "route_count": route_count,
+        "duration_ms": duration_ms,
+        "request_payload": _serialize_debug_payload(request_payload),
+    }
+    if structured_output_strategy is not None:
+        event["structured_output_strategy"] = structured_output_strategy
+    if raw_response_payload is not None:
+        event["raw_response_payload"] = _serialize_debug_payload(raw_response_payload)
+    if error is not None:
+        event["error_payload"] = _serialize_debug_payload(error)
+    if repair_strategy is not None:
+        event["repair_strategy"] = repair_strategy
+    trace_session["events"].append(event)
+
+
+def _append_prebuilt_debug_trace_event(
+    *,
+    trace_session: dict[str, Any] | None,
+    event: dict[str, Any] | None,
+) -> None:
+    """向 trace 会话追加已构造好的事件。"""
+
+    if trace_session is None or event is None:
+        return
+    trace_session["events"].append(event)
+
+
+def _append_prebuilt_debug_trace_events(
+    *,
+    trace_session: dict[str, Any] | None,
+    events: list[dict[str, Any]],
+) -> None:
+    """批量追加预构造事件。"""
+
+    if trace_session is None:
+        return
+    trace_session["events"].extend(events)
+
+
+def _persist_successful_result[StructuredResponseT: BaseModel](
+    *,
+    settings: AppSettings,
+    result: StructuredResponseT,
+    operation_name: str,
+    model_role: str,
+    schema: type[StructuredResponseT],
+    route: ResolvedModelRoute,
+    route_index: int,
+    route_count: int,
+    cache_path: Path,
+    cache_key: str,
+    cache_identity: dict[str, Any],
+    normalized_request: Any,
+    response_validator: Callable[[StructuredResponseT], None] | None,
+    trace_session: dict[str, Any] | None,
+    repair_strategy: str | None,
+) -> StructuredResponseT:
+    """在成功返回前统一处理缓存写入与 trace 收尾。"""
+
+    try:
         if settings.llm_cache_enabled:
             _validate_structured_response(
                 result=result,
@@ -392,12 +617,128 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                     "response": result.model_dump(mode="json"),
                 },
             )
+    except Exception as error:
+        _finalize_debug_trace(
+            trace_session=trace_session,
+            status="error",
+            result=None,
+            error=error,
+            repair_strategy=repair_strategy,
+        )
+        raise
 
-        return result
+    _finalize_debug_trace(
+        trace_session=trace_session,
+        status="success",
+        result=result.model_dump(mode="json"),
+        error=None,
+        repair_strategy=repair_strategy,
+    )
+    return result
 
-    if last_error is not None:
-        raise last_error
-    raise RuntimeError("结构化模型调用未产出任何结果。")
+
+def _finalize_debug_trace(
+    *,
+    trace_session: dict[str, Any] | None,
+    status: str,
+    result: Any,
+    error: Exception | None,
+    repair_strategy: str | None,
+) -> None:
+    """为 trace 写入最终摘要并落盘。"""
+
+    if trace_session is None or trace_session.get("written"):
+        return
+
+    events = trace_session["events"]
+    trace_session["final_outcome"] = {
+        "status": status,
+        "used_cache": False,
+        "used_fallback": any(
+            event.get("route_index", 0) > 1
+            and event.get("status") in {"success", "recovered"}
+            for event in events
+        ),
+        "repair_strategy": repair_strategy,
+        "result": _serialize_debug_payload(result),
+        "error_payload": _serialize_debug_payload(error),
+    }
+    _write_debug_trace(trace_session)
+
+
+def _write_debug_trace(trace_session: dict[str, Any]) -> None:
+    """以原子方式把调试 trace 写入磁盘。"""
+
+    trace_path = trace_session["trace_path"]
+    payload = {
+        "metadata": trace_session["metadata"],
+        "events": trace_session["events"],
+        "final_outcome": trace_session["final_outcome"],
+    }
+    _write_json_payload(path=trace_path, payload=payload)
+    trace_session["written"] = True
+
+
+def _write_json_payload(*, path: Path, payload: dict[str, Any]) -> None:
+    """把 JSON 负载以原子替换方式写入磁盘。"""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_suffix(f".{os.getpid()}.{time_ns()}.tmp")
+    temp_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    temp_path.replace(path)
+
+
+def _serialize_debug_payload(payload: Any) -> Any:
+    """将原始调试负载转换为稳定的 JSON 友好结构。"""
+
+    if payload is None or isinstance(payload, str | int | float | bool):
+        return payload
+    if isinstance(payload, bytes):
+        return {
+            "type": "bytes",
+            "byte_length": len(payload),
+            "sha1": hashlib.sha1(payload).hexdigest(),
+        }
+    if isinstance(payload, Path):
+        return str(payload)
+    if isinstance(payload, BaseModel):
+        return payload.model_dump(mode="json")
+    if isinstance(payload, BaseMessage):
+        return _serialize_base_message(payload)
+    if isinstance(payload, Exception):
+        serialized_error = {
+            "type": type(payload).__name__,
+            "message": str(payload),
+        }
+        llm_output = getattr(payload, "llm_output", None)
+        if llm_output is not None:
+            serialized_error["llm_output"] = _serialize_debug_payload(llm_output)
+        return serialized_error
+    if isinstance(payload, dict):
+        return {
+            str(key): _serialize_debug_payload(value)
+            for key, value in payload.items()
+        }
+    if isinstance(payload, (list, tuple)):
+        return [_serialize_debug_payload(item) for item in payload]
+    return {
+        "type": type(payload).__name__,
+        "repr": repr(payload),
+    }
+
+
+def _serialize_base_message(message: BaseMessage) -> dict[str, Any]:
+    """把 LangChain 消息对象转换为稳定 JSON。"""
+
+    return {
+        "message_type": type(message).__name__,
+        "content": _serialize_debug_payload(message.content),
+        "additional_kwargs": _serialize_debug_payload(message.additional_kwargs),
+        "response_metadata": _serialize_debug_payload(getattr(message, "response_metadata", {})),
+    }
 
 
 def _build_cache_identity[StructuredResponseT: BaseModel](
@@ -1119,7 +1460,7 @@ def _try_openai_streaming_structured_fallback[StructuredResponseT: BaseModel](
     route: ResolvedModelRoute,
     error: Exception,
     structured_output_strategy: str,
-) -> StructuredResponseT | None:
+) -> tuple[StructuredResponseT | None, dict[str, Any] | None]:
     """在原生 structured output 解析失败后尝试 OpenAI 流式兼容模式。
 
     作用：
@@ -1141,16 +1482,26 @@ def _try_openai_streaming_structured_fallback[StructuredResponseT: BaseModel](
         error=error,
         structured_output_strategy=structured_output_strategy,
     ):
-        return None
+        return None, None
 
     try:
-        return _invoke_openai_structured_output_via_stream(
+        result, raw_text = _invoke_openai_structured_output_via_stream(
             settings=settings,
             schema=schema,
             invoke_input=invoke_input,
             operation_name=operation_name,
             route=route,
         )
+        return result, {
+            "stage": "openai_streaming_fallback",
+            "status": "recovered",
+            "provider": route.provider,
+            "model": route.model,
+            "credential_source": route.credential_source,
+            "request_payload": _serialize_debug_payload(invoke_input),
+            "raw_response_payload": _serialize_debug_payload(raw_text),
+            "repair_strategy": "openai_streaming_fallback",
+        }
     except Exception as fallback_error:
         logger.warning(
             "OpenAI streaming structured fallback failed",
@@ -1160,7 +1511,16 @@ def _try_openai_streaming_structured_fallback[StructuredResponseT: BaseModel](
             error_type=type(fallback_error).__name__,
             error=str(fallback_error),
         )
-        return None
+        return None, {
+            "stage": "openai_streaming_fallback",
+            "status": "error",
+            "provider": route.provider,
+            "model": route.model,
+            "credential_source": route.credential_source,
+            "request_payload": _serialize_debug_payload(invoke_input),
+            "error_payload": _serialize_debug_payload(fallback_error),
+            "repair_strategy": "openai_streaming_fallback",
+        }
 
 
 def _should_try_openai_streaming_structured_fallback(
@@ -1232,10 +1592,10 @@ def _invoke_openai_structured_output_via_stream[StructuredResponseT: BaseModel](
     *,
     settings: AppSettings,
     schema: type[StructuredResponseT],
-    invoke_input: str,
+    invoke_input: Any,
     operation_name: str,
     route: ResolvedModelRoute,
-) -> StructuredResponseT:
+) -> tuple[StructuredResponseT, str]:
     """通过 OpenAI Responses API 流式文本拼接恢复结构化输出。
 
     作用：
@@ -1266,7 +1626,7 @@ def _invoke_openai_structured_output_via_stream[StructuredResponseT: BaseModel](
         text=_build_openai_response_text_format(schema),
     )
     raw_text = _collect_openai_streamed_output_text(stream)
-    return schema.model_validate_json(raw_text)
+    return schema.model_validate_json(raw_text), raw_text
 
 
 def _build_openai_response_text_format[StructuredResponseT: BaseModel](

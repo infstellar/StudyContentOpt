@@ -61,6 +61,8 @@ class AppSettings(BaseSettings):
     llm_max_parallel_calls: int = 4
     llm_cache_enabled: bool = True
     llm_cache_subdir: str = "llm_calls"
+    llm_debug_recording_enabled: bool = True
+    llm_debug_recording_subdir: str = "llm_debug"
     llm_cache_version: str = "v1"
     llm_cache_minify_prompt_whitespace: bool = False
     llm_cache_ignore_temperature_in_key: bool = False

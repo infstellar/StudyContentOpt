@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import httpx
@@ -219,6 +220,397 @@ def _build_openai_timeout_error() -> APITimeoutError:
 
     request = httpx.Request("POST", "https://primary-gateway.example/v1/responses")
     return APITimeoutError(request=request)
+
+
+def _list_debug_trace_files(settings: AppSettings, operation_name: str) -> list[Path]:
+    """返回指定操作名对应的调试 trace 文件列表。"""
+
+    operation_dir = (
+        settings.cache_dir / settings.llm_debug_recording_subdir / operation_name
+    )
+    return sorted(operation_dir.rglob("*.json"))
+
+
+def _read_debug_trace(path: Path) -> dict[str, object]:
+    """读取单个调试 trace JSON 文件。"""
+
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_debug_recording_defaults_to_enabled_with_llm_debug_subdir() -> None:
+    """原始调试记录应默认开启，并写入 `.cache/llm_debug/`。"""
+
+    settings = AppSettings(
+        llm_model="test-model",
+        _env_file=None,
+    )
+
+    assert settings.llm_debug_recording_enabled is True
+    assert settings.llm_debug_recording_subdir == "llm_debug"
+
+
+def test_structured_output_invocation_writes_single_debug_trace(tmp_path: Path) -> None:
+    """单路由成功调用应写出一份包含原始请求和原始返回的 trace。"""
+
+    fake_model = _FakeTextModel()
+    settings = AppSettings(
+        llm_model="test-model",
+        cache_dir=tmp_path / ".cache",
+        _env_file=None,
+    )
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: fake_model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload={
+            "period_id": "period_001",
+            "prompt": "请输出结构化 section",
+        },
+    )
+
+    assert result.sections[0].content.startswith("缓存命中文本结果")
+
+    trace_files = _list_debug_trace_files(settings, "within_period_composition")
+    assert len(trace_files) == 1
+
+    trace_payload = _read_debug_trace(trace_files[0])
+    assert trace_payload["metadata"]["operation_name"] == "within_period_composition"
+    assert trace_payload["metadata"]["model_role"] == "text"
+    assert trace_payload["final_outcome"]["status"] == "success"
+    assert trace_payload["final_outcome"]["used_cache"] is False
+    assert len(trace_payload["events"]) == 1
+    assert trace_payload["events"][0]["stage"] == "structured_invoke"
+    assert trace_payload["events"][0]["status"] == "success"
+    assert trace_payload["events"][0]["request_payload"] == "请输出结构化 section"
+    assert trace_payload["events"][0]["raw_response_payload"]["sections"][0]["content"].startswith(
+        "缓存命中文本结果"
+    )
+
+
+def test_cache_hit_does_not_generate_additional_debug_trace(tmp_path: Path) -> None:
+    """缓存命中后不应伪造新的原始调用 trace。"""
+
+    fake_model = _FakeTextModel()
+    settings = AppSettings(
+        llm_model="test-model",
+        cache_dir=tmp_path / ".cache",
+        _env_file=None,
+    )
+
+    invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: fake_model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload={
+            "period_id": "period_001",
+            "prompt": "请输出结构化 section",
+        },
+    )
+
+    trace_files_after_first_call = _list_debug_trace_files(settings, "within_period_composition")
+    assert len(trace_files_after_first_call) == 1
+
+    invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: pytest.fail(
+            "缓存命中时不应再次构建模型"
+        ),
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload={
+            "period_id": "period_001",
+            "prompt": "请输出结构化 section",
+        },
+    )
+
+    trace_files_after_second_call = _list_debug_trace_files(settings, "within_period_composition")
+    assert trace_files_after_second_call == trace_files_after_first_call
+
+
+def test_fallback_route_attempts_are_recorded_in_single_debug_trace(tmp_path: Path) -> None:
+    """主路由失败、fallback 成功时应写入同一份 trace。"""
+
+    class _PrimaryFailingVisionModel:
+        """模拟主路由上游故障。"""
+
+        def __init__(self) -> None:
+            """记录调用次数。"""
+
+            self.invoke_calls = 0
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt):
+            """抛出网关 5xx 错误。"""
+
+            self.invoke_calls += 1
+            raise _build_openai_internal_server_error()
+
+    class _FallbackVisionModel:
+        """模拟 fallback 成功返回结果。"""
+
+        def __init__(self) -> None:
+            """记录调用次数。"""
+
+            self.invoke_calls = 0
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt) -> LLMStrategyFragmentResponse:
+            """返回固定成功结果。"""
+
+            self.invoke_calls += 1
+            return LLMStrategyFragmentResponse(
+                fragments=[
+                    {
+                        "content_type": "讲解",
+                        "content": "fallback 路由成功返回的视觉结果。",
+                    }
+                ]
+            )
+
+    primary_model = _PrimaryFailingVisionModel()
+    fallback_model = _FallbackVisionModel()
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        llm_operation_route_chains={
+            "strategy_execution_vision_faq": [
+                {"provider": "openai", "model": "gpt-5.4"},
+                {
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "credential_source": "fallback",
+                },
+            ]
+        },
+        _env_file=None,
+    )
+
+    def _factory(settings, operation_name=None, route_override=None):
+        """按凭证身份返回主/备模型桩。"""
+
+        if route_override is not None and route_override.credential_source == "fallback":
+            return fallback_model
+        return primary_model
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=_factory,
+        invoke_input=[
+            HumanMessage(
+                content=[
+                    {"type": "text", "text": "请根据图片生成 FAQ。"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,ZmFrZS1pbWFnZQ=="},
+                    },
+                ]
+            )
+        ],
+        operation_name="strategy_execution_vision_faq",
+        model_role="vision",
+        cache_input_payload={
+            "prompt": "请根据图片生成 FAQ。",
+            "slide_images": [b"same-image"],
+        },
+    )
+
+    assert result.fragments[0].content == "fallback 路由成功返回的视觉结果。"
+
+    trace_files = _list_debug_trace_files(settings, "strategy_execution_vision_faq")
+    assert len(trace_files) == 1
+
+    trace_payload = _read_debug_trace(trace_files[0])
+    assert trace_payload["final_outcome"]["status"] == "success"
+    assert trace_payload["final_outcome"]["used_fallback"] is True
+    assert [item["status"] for item in trace_payload["events"]] == ["error", "success"]
+    assert [item["route_index"] for item in trace_payload["events"]] == [1, 2]
+
+
+def test_streaming_fallback_and_google_raw_repair_write_debug_events(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """OpenAI 流式 fallback 与 Gemini 原始修复都应写入独立 trace 事件。"""
+
+    class _OpenAIStructuredModel:
+        """模拟先走原生 structured 再切到 streaming fallback。"""
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt: str):
+            """抛出会触发 streaming fallback 的解析异常。"""
+
+            raise OutputParserException(
+                "Structured Output response does not have a 'parsed' field nor a 'refusal' field."
+            )
+
+    class _FakeEvent:
+        """模拟 OpenAI Responses API 流事件。"""
+
+        def __init__(self, event_type: str, *, delta: str | None = None, text: str | None = None):
+            """保存事件字段。"""
+
+            self.type = event_type
+            self.delta = delta
+            self.text = text
+
+    class _FakeResponses:
+        """模拟 OpenAI SDK 的 responses.create 接口。"""
+
+        def create(self, **kwargs):
+            """返回最小流式事件序列。"""
+
+            return [
+                _FakeEvent(
+                    "response.output_text.delta",
+                    delta='{"sections":[{"content":"streaming fallback 恢复的结果。[cite:F0001]","content_type":"总结"}]}',
+                ),
+            ]
+
+    class _FakeOpenAIClient:
+        """模拟最小 OpenAI client。"""
+
+        def __init__(self) -> None:
+            """挂载 responses 子对象。"""
+
+            self.responses = _FakeResponses()
+
+    monkeypatch.setattr(
+        "study_content_opt.providers.llm_cache.build_openai_client",
+        lambda settings, operation_name=None, route_override=None: _FakeOpenAIClient(),
+    )
+
+    openai_settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache-openai",
+        openai_api_key="test-openai-key",
+        _env_file=None,
+    )
+
+    openai_result = invoke_structured_output_with_cache(
+        settings=openai_settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: _OpenAIStructuredModel(),
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload={
+            "period_id": "period_001",
+            "prompt": "请输出结构化 section",
+        },
+    )
+
+    assert openai_result.sections[0].content == "streaming fallback 恢复的结果。[cite:F0001]"
+
+    openai_trace_files = _list_debug_trace_files(openai_settings, "within_period_composition")
+    assert len(openai_trace_files) == 1
+    openai_trace_payload = _read_debug_trace(openai_trace_files[0])
+    assert [item["stage"] for item in openai_trace_payload["events"]] == [
+        "structured_invoke",
+        "openai_streaming_fallback",
+    ]
+    assert openai_trace_payload["events"][1]["status"] == "recovered"
+    assert "streaming fallback 恢复的结果" in openai_trace_payload["events"][1]["raw_response_payload"]
+
+    class _FailingStructuredModel:
+        """模拟 Gemini 结构化解析失败且异常未携带可恢复负载。"""
+
+        def __init__(self) -> None:
+            """记录 structured 调用次数。"""
+
+            self.invoke_calls = 0
+
+        def invoke(self, prompt: str):
+            """抛出不含可恢复负载的解析异常。"""
+
+            self.invoke_calls += 1
+            raise OutputParserException("Invalid json output", llm_output=None)
+
+    class _GoogleRawModel:
+        """模拟 Gemini 原始模型实例。"""
+
+        def __init__(self) -> None:
+            """记录原始调用次数，并挂载结构化失败桩。"""
+
+            self.raw_invoke_calls = 0
+            self.structured_model = _FailingStructuredModel()
+
+        def with_structured_output(self, schema):
+            """返回结构化失败桩。"""
+
+            return self.structured_model
+
+        def invoke(self, prompt: str):
+            """返回可被 provider 轻修复的 fenced JSON。"""
+
+            self.raw_invoke_calls += 1
+            return (
+                "```json\n"
+                '{\n  "content": "原始 invoke 修复出的 section。[cite:F0002]", "content_type": "讲解"\n}\n'
+                "```"
+            )
+
+    raw_model = _GoogleRawModel()
+    google_settings = AppSettings(
+        llm_model="default-text-model",
+        cache_dir=tmp_path / ".cache-google",
+        llm_operation_overrides={
+            "within_period_composition": {
+                "provider": "google_genai",
+                "model": "gemini-3.1-pro",
+                "base_url": "https://gemini-proxy.example/v1beta",
+            }
+        },
+        _env_file=None,
+    )
+
+    google_result = invoke_structured_output_with_cache(
+        settings=google_settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: raw_model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload={
+            "period_id": "period_001",
+            "prompt": "请输出结构化 section",
+        },
+    )
+
+    assert google_result.sections[0].content == "原始 invoke 修复出的 section。[cite:F0002]"
+
+    google_trace_files = _list_debug_trace_files(google_settings, "within_period_composition")
+    assert len(google_trace_files) == 1
+    google_trace_payload = _read_debug_trace(google_trace_files[0])
+    assert [item["stage"] for item in google_trace_payload["events"]] == [
+        "structured_invoke",
+        "google_raw_invoke_repair",
+    ]
+    assert google_trace_payload["events"][1]["status"] == "recovered"
+    assert "原始 invoke 修复出的 section" in google_trace_payload["events"][1]["raw_response_payload"]
 
 
 def test_text_llm_cache_hits_without_rebuilding_model(monkeypatch, tmp_path: Path) -> None:
