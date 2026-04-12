@@ -193,6 +193,26 @@ class ComposedSection(BaseModel):
     source_tags: list[str] = Field(default_factory=list)
 
 
+class PeriodMetadata(BaseModel):
+    """period 级派生元数据对象。
+
+    作用：
+        承载最终学习材料在单个 period 维度上的派生统计，
+        让 viewer 和后续下游系统都能复用同一份指标结果。
+
+    调用场景：
+        `render_artifacts()` 在 learning material 落盘前构造该对象，
+        webapp 读取产物后再按 `period_id` 透传给 `ViewerPeriod`。
+    """
+
+    period_id: str
+    actual_duration_seconds: float
+    output_text_unit_count: int
+    estimated_duration_seconds: float
+    text_count_method: str
+    duration_estimation_method: str
+
+
 class LearningMaterial(BaseModel):
     """最终学习材料对象。
 
@@ -210,5 +230,6 @@ class LearningMaterial(BaseModel):
     strategy_plan: StrategyPlan
     fragments: list[StrategyFragment] = Field(default_factory=list)
     sections: list[ComposedSection] = Field(default_factory=list)
+    period_metadata: list[PeriodMetadata] = Field(default_factory=list)
     source_coverage: dict[str, int | float] = Field(default_factory=dict)
     generation_metadata: dict[str, str | int | float | bool] = Field(default_factory=dict)

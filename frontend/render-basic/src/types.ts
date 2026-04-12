@@ -75,11 +75,21 @@ export interface ViewerSlide {
   interaction_context: InteractionContext;
 }
 
+export interface ViewerPeriodMetadata {
+  period_id: string;
+  actual_duration_seconds: number;
+  output_text_unit_count: number;
+  estimated_duration_seconds: number;
+  text_count_method: string;
+  duration_estimation_method: string;
+}
+
 export interface ViewerPeriod {
   period_id: string;
   title: string;
   teaching_goal: string;
   topic_tags: string[];
+  metadata?: ViewerPeriodMetadata | null;
   sections: ViewerSection[];
   slides: ViewerSlide[];
 }

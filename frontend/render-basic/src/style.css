@@ -486,6 +486,13 @@ button {
   font-weight: 600;
 }
 
+.meta-note {
+  margin: 12px 0 0;
+  color: #5b6a82;
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
 .status-text {
   margin: 0;
   padding: 16px 18px;

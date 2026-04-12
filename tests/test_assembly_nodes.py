@@ -36,6 +36,7 @@ from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
 from study_content_opt.system_a.graphs.assembly.models import (
     ComposedSection,
     ContentCore,
+    LearningMaterial,
     StrategyFragment,
     StrategyPlan,
 )
@@ -760,6 +761,91 @@ def test_compose_fragments_collects_period_local_issues_in_order(monkeypatch) ->
         "已有问题",
         "period_001 回退到机械映射。",
     ]
+
+
+def test_render_artifacts_writes_period_metadata_metrics(tmp_path: Path) -> None:
+    """最终学习材料应为每个 period 落盘 period metadata/metrics。"""
+
+    state = render_artifacts(
+        {
+            "output_dir": str(tmp_path),
+            "content_core": ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+            "strategy_plan": StrategyPlan(
+                period_strategy_map={
+                    "period_001": ["statement"],
+                    "period_002": ["statement"],
+                },
+                global_strategy_names=[],
+            ),
+            "strategy_fragments": [
+                StrategyFragment(
+                    cite_id="F0001",
+                    strategy_name="statement",
+                    period_id="period_001",
+                    content_type="基础陈述",
+                    source_tag="statement",
+                    content="第一段片段。",
+                ),
+                StrategyFragment(
+                    cite_id="F0002",
+                    strategy_name="statement",
+                    period_id="period_002",
+                    content_type="基础陈述",
+                    source_tag="statement",
+                    content="第二段片段。",
+                ),
+            ],
+            "composed_sections": [
+                ComposedSection(
+                    section_id="section_period_001_001",
+                    placement="within_period",
+                    period_id="period_001",
+                    order=1,
+                    content="### 标题\n\n第一段内容。",
+                    content_with_cite="### 标题\n\n第一段内容。[cite:F0001]",
+                    fused=False,
+                    source_strategy="statement",
+                    source_tag="statement",
+                    content_type="基础陈述",
+                    source_fragment_ids=["F0001"],
+                ),
+                ComposedSection(
+                    section_id="section_period_002_001",
+                    placement="within_period",
+                    period_id="period_002",
+                    order=2,
+                    content="Alpha beta 2024.",
+                    fused=False,
+                    source_strategy="statement",
+                    source_tag="statement",
+                    content_type="基础陈述",
+                    source_fragment_ids=["F0002"],
+                ),
+            ],
+            "subtitle_units": _build_subtitles(),
+            "validation_issues": [],
+        },
+        AppSettings(
+            llm_model="test-model",
+            period_metadata_estimated_units_per_second=2.0,
+        ),
+    )
+
+    learning_material = state["learning_material"]
+    assert isinstance(learning_material, LearningMaterial)
+    assert [item.period_id for item in learning_material.period_metadata] == [
+        "period_001",
+        "period_002",
+    ]
+    assert learning_material.period_metadata[0].actual_duration_seconds == 20.0
+    assert learning_material.period_metadata[0].output_text_unit_count == 7
+    assert learning_material.period_metadata[0].estimated_duration_seconds == 3.5
+    assert learning_material.period_metadata[0].text_count_method == "plain_text_mixed_units_v1"
+    assert (
+        learning_material.period_metadata[0].duration_estimation_method
+        == "fixed_rate_plain_text_mixed_units_v1"
+    )
+    assert learning_material.period_metadata[1].output_text_unit_count == 3
 
 
 def test_build_strategy_execution_prompt_includes_style_instruction() -> None:

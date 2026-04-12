@@ -17,7 +17,12 @@ from fastapi.testclient import TestClient
 from study_content_opt.webapp.main import create_webapp
 
 
-def _write_sample_material(project_root: Path, *, include_dirty_math: bool = False) -> None:
+def _write_sample_material(
+    project_root: Path,
+    *,
+    include_dirty_math: bool = False,
+    include_period_metadata: bool = False,
+) -> None:
     """写入一份最小学习材料样例。
 
     作用：
@@ -145,6 +150,17 @@ def _write_sample_material(project_root: Path, *, include_dirty_math: bool = Fal
             "section_count": 1,
         },
     }
+    if include_period_metadata:
+        material_payload["period_metadata"] = [
+            {
+                "period_id": "period_001",
+                "actual_duration_seconds": 120.0,
+                "output_text_unit_count": 12,
+                "estimated_duration_seconds": 6.0,
+                "text_count_method": "plain_text_mixed_units_v1",
+                "duration_estimation_method": "fixed_rate_plain_text_mixed_units_v1",
+            }
+        ]
     (artifacts_dir / "learning_material.json").write_text(
         json.dumps(material_payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -198,6 +214,26 @@ def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
         payload["periods"][0]["sections"][0]["citation_sources"][0]["strategy_name"] == "statement"
     )
     assert payload["periods"][0]["sections"][0]["citation_sources"][0]["full_text"] == "测试正文。"
+
+
+def test_get_viewer_material_includes_period_metadata_metrics(tmp_path: Path) -> None:
+    """材料详情接口应把 period metadata/metrics 一并返回给 viewer。"""
+
+    _write_sample_material(tmp_path, include_period_metadata=True)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["periods"][0]["metadata"] == {
+        "period_id": "period_001",
+        "actual_duration_seconds": 120.0,
+        "output_text_unit_count": 12,
+        "estimated_duration_seconds": 6.0,
+        "text_count_method": "plain_text_mixed_units_v1",
+        "duration_estimation_method": "fixed_rate_plain_text_mixed_units_v1",
+    }
 
 
 def test_get_viewer_material_sanitizes_historical_math_markup(tmp_path: Path) -> None:

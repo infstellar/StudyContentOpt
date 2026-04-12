@@ -146,6 +146,50 @@ function joinDebugValues(values: string[]): string {
 
 /**
  * 作用：
+ *   把秒数格式化成便于阅读的中文时长文本，兼顾分钟和秒的展示。
+ *
+ * 关键输入输出：
+ *   输入为可能为空的秒数；输出为适合 metadata 卡片展示的短文本。
+ *
+ * 调用场景：
+ *   右侧课程级 Period Metadata 卡片展示真实时长和预测用时时调用。
+ */
+function formatDurationSeconds(value?: number | null): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return "暂无";
+  }
+  const roundedSeconds = Math.max(0, Math.round(value));
+  const hours = Math.floor(roundedSeconds / 3600);
+  const minutes = Math.floor((roundedSeconds % 3600) / 60);
+  const seconds = roundedSeconds % 60;
+  if (hours > 0) {
+    return `${hours}小时${minutes}分${seconds}秒`;
+  }
+  if (minutes > 0) {
+    return `${minutes}分${seconds.toString().padStart(2, "0")}秒`;
+  }
+  return `${seconds}秒`;
+}
+
+/**
+ * 作用：
+ *   把当前 period 的输出文本单位数转换成对用户友好的展示文本。
+ *
+ * 关键输入输出：
+ *   输入为可能为空的文本单位数；输出为 metadata 卡片中的展示字符串。
+ *
+ * 调用场景：
+ *   右侧 Period Metadata 卡片展示“输出字数”时调用。
+ */
+function formatTextUnitCount(value?: number | null): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return "暂无";
+  }
+  return `${Math.max(0, Math.round(value))}`;
+}
+
+/**
+ * 作用：
  *   规范化用户输入的正文字号，避免输入为空、非数字或极端值时破坏阅读布局。
  *
  * 关键输入输出：
@@ -432,6 +476,29 @@ onMounted(() => {
             <dd>{{ value }}</dd>
           </div>
         </dl>
+      </div>
+
+      <div v-if="activePeriod" class="panel-block">
+        <p class="panel-label">Period Metadata</p>
+        <dl class="meta-list">
+          <div>
+            <dt>课程用时</dt>
+            <dd>{{ formatDurationSeconds(activePeriod.metadata?.actual_duration_seconds) }}</dd>
+          </div>
+          <div>
+            <dt>输出字数</dt>
+            <dd>{{ formatTextUnitCount(activePeriod.metadata?.output_text_unit_count) }}</dd>
+          </div>
+          <div>
+            <dt>预测用时</dt>
+            <dd>{{ formatDurationSeconds(activePeriod.metadata?.estimated_duration_seconds) }}</dd>
+          </div>
+        </dl>
+        <p v-if="activePeriod.metadata" class="meta-note">
+          统计口径：{{ activePeriod.metadata.text_count_method }} / 估算方法：
+          {{ activePeriod.metadata.duration_estimation_method }}
+        </p>
+        <p v-else class="meta-note">当前产物尚未提供 period metadata。</p>
       </div>
     </aside>
 

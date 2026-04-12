@@ -141,6 +141,25 @@ class ViewerSlide(BaseModel):
     interaction_context: InteractionContext
 
 
+class ViewerPeriodMetadata(BaseModel):
+    """viewer period 元数据对象。
+
+    作用：
+        承载当前 period 的真实时长、输出文本单位数和预测用时，
+        让前端只负责展示，不必重复实现统计逻辑。
+
+    调用场景：
+        材料详情接口返回的 `ViewerPeriod` 会按需附带该对象。
+    """
+
+    period_id: str
+    actual_duration_seconds: float
+    output_text_unit_count: int
+    estimated_duration_seconds: float
+    text_count_method: str
+    duration_estimation_method: str
+
+
 class ViewerPeriod(BaseModel):
     """viewer period 对象。
 
@@ -156,6 +175,7 @@ class ViewerPeriod(BaseModel):
     title: str
     teaching_goal: str
     topic_tags: list[str] = Field(default_factory=list)
+    metadata: ViewerPeriodMetadata | None = None
     sections: list[ViewerSection] = Field(default_factory=list)
     slides: list[ViewerSlide] = Field(default_factory=list)
 

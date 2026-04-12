@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,7 @@ from study_content_opt.system_a.graphs.assembly.models import (
     ComposedSection,
     ContentCore,
     LearningMaterial,
+    PeriodMetadata,
     SinglePeriodStrategyContext,
     StrategyFragment,
 )
@@ -46,6 +48,21 @@ from study_content_opt.system_a.state import GraphState, resolve_output_dir
 if TYPE_CHECKING:
     from study_content_opt.domain.models import Chunk, Period, SubtitleUnit
     from study_content_opt.system_a.graphs.assembly.strategies.base import TeachingStrategy
+
+
+_CITE_TAG_PATTERN = re.compile(r"\[cite:[^\]]+\]")
+_FENCED_BLOCK_PATTERN = re.compile(r"```[\s\S]*?```")
+_INLINE_CODE_PATTERN = re.compile(r"`[^`]+`")
+_MARKDOWN_HEADING_PATTERN = re.compile(r"^#{1,6}\s*", re.M)
+_BLOCKQUOTE_MARKER_PATTERN = re.compile(r"^>\s?", re.M)
+_IMAGE_PATTERN = re.compile(r"!\[[^\]]*]\([^)]*\)")
+_LINK_PATTERN = re.compile(r"\[([^\]]+)]\([^)]*\)")
+_EMPHASIS_PATTERN = re.compile(r"[*_~]")
+_WHITESPACE_PATTERN = re.compile(r"\s+")
+_CJK_CHARACTER_PATTERN = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)*")
+_PERIOD_TEXT_COUNT_METHOD = "plain_text_mixed_units_v1"
+_PERIOD_DURATION_ESTIMATION_METHOD = "fixed_rate_plain_text_mixed_units_v1"
 
 
 @dataclass(frozen=True)
@@ -522,6 +539,106 @@ def _build_source_coverage(state: GraphState) -> dict[str, int | float]:
     }
 
 
+def _group_within_period_sections(
+    sections: list[ComposedSection],
+) -> dict[str, list[ComposedSection]]:
+    """按 period 聚合同一层级的最终正文段落。
+
+    作用：
+        为 period metadata 统计提供稳定输入，只收集真正属于 `within_period`
+        的最终段落，避免课程前后置段落干扰单个 period 的阅读统计。
+
+    调用场景：
+        `_build_period_metadata()` 在计算每个 period 的输出统计前调用。
+    """
+
+    grouped: dict[str, list[ComposedSection]] = {}
+    for section in sections:
+        if section.placement != "within_period" or section.period_id is None:
+            continue
+        grouped.setdefault(section.period_id, []).append(section)
+    return grouped
+
+
+def _normalize_text_for_period_metadata(content: str) -> str:
+    """把最终 Markdown 正文规整为适合统计阅读单位的纯文本。
+
+    作用：
+        去掉 cite 标记和主要 Markdown 展示语法，尽量贴近阅读者真正看到的正文，
+        避免标题符号、链接语法或围栏标记污染“输出字数”统计。
+
+    调用场景：
+        `_count_period_text_units()` 在统计 period 输出文本单位前调用。
+    """
+
+    normalized = sanitize_markdown_text(content)
+    normalized = _CITE_TAG_PATTERN.sub(" ", normalized)
+    normalized = _FENCED_BLOCK_PATTERN.sub(" ", normalized)
+    normalized = _INLINE_CODE_PATTERN.sub(" ", normalized)
+    normalized = _MARKDOWN_HEADING_PATTERN.sub("", normalized)
+    normalized = _BLOCKQUOTE_MARKER_PATTERN.sub("", normalized)
+    normalized = _IMAGE_PATTERN.sub(" ", normalized)
+    normalized = _LINK_PATTERN.sub(r"\1", normalized)
+    normalized = _EMPHASIS_PATTERN.sub("", normalized)
+    return _WHITESPACE_PATTERN.sub(" ", normalized).strip()
+
+
+def _count_period_text_units(content: str) -> int:
+    """按中英混排统一口径统计单段文本的阅读单位数。
+
+    作用：
+        中文按单字计数，英文与数字序列按词计数，
+        用统一规则表达 viewer 与下游都能复用的 period 输出规模。
+
+    调用场景：
+        `_build_period_metadata()` 为每个 period 统计 `output_text_unit_count` 时调用。
+    """
+
+    normalized = _normalize_text_for_period_metadata(content)
+    return len(_CJK_CHARACTER_PATTERN.findall(normalized)) + len(
+        _LATIN_TOKEN_PATTERN.findall(normalized)
+    )
+
+
+def _build_period_metadata(state: GraphState, settings: AppSettings) -> list[PeriodMetadata]:
+    """为最终 learning material 生成每个 period 的派生 metadata/metrics。
+
+    作用：
+        统一计算课程真实时长、输出文本单位数和基于固定速率的预测用时，
+        把 period 级统计固化到产物中，而不是让 viewer 或下游各自重复计算。
+
+    调用场景：
+        `render_artifacts()` 在落盘 learning material 前调用。
+    """
+
+    sections_by_period = _group_within_period_sections(state.get("composed_sections", []))
+    estimated_units_per_second = settings.period_metadata_estimated_units_per_second
+    if estimated_units_per_second <= 0:
+        raise ValueError("period_metadata_estimated_units_per_second must be positive.")
+
+    metadata_items: list[PeriodMetadata] = []
+    for period in state["content_core"].periods:
+        period_sections = sections_by_period.get(period.period_id, [])
+        merged_content = "\n\n".join(
+            (section.content_with_cite or section.content) for section in period_sections
+        )
+        output_text_unit_count = _count_period_text_units(merged_content)
+        metadata_items.append(
+            PeriodMetadata(
+                period_id=period.period_id,
+                actual_duration_seconds=round(period.end_ts - period.start_ts, 3),
+                output_text_unit_count=output_text_unit_count,
+                estimated_duration_seconds=round(
+                    output_text_unit_count / estimated_units_per_second,
+                    3,
+                ),
+                text_count_method=_PERIOD_TEXT_COUNT_METHOD,
+                duration_estimation_method=_PERIOD_DURATION_ESTIMATION_METHOD,
+            )
+        )
+    return metadata_items
+
+
 def _render_markdown(learning_material: LearningMaterial) -> str:
     """把最终学习材料渲染为最简 Markdown。"""
 
@@ -562,6 +679,7 @@ def render_artifacts(state: GraphState, _: AppSettings) -> GraphState:
         strategy_plan=state["strategy_plan"],
         fragments=state.get("strategy_fragments", []),
         sections=state.get("composed_sections", []),
+        period_metadata=_build_period_metadata(state, _),
         source_coverage=_build_source_coverage(state),
         generation_metadata={
             "mode": "strategy_pipeline",

@@ -85,6 +85,7 @@ class AppSettings(BaseSettings):
     default_period_max_seconds: int = Field(default=20 * 60)
     default_chunk_target_seconds: int = Field(default=90)
     default_chunk_max_seconds: int = Field(default=3 * 60)
+    period_metadata_estimated_units_per_second: float = 5.0
     allow_strategy_raw_transcript: bool = True
     allow_strategy_slide_images: bool = True
 

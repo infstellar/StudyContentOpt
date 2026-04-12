@@ -27,6 +27,7 @@ from study_content_opt.webapp.models import (
     ViewerCitationSource,
     ViewerMaterial,
     ViewerMaterialSummary,
+    ViewerPeriodMetadata,
     ViewerPeriod,
     ViewerSection,
     ViewerSlide,
@@ -120,6 +121,10 @@ class ArtifactMaterialService:
             if fragment.cite_id is not None
         }
         sections_by_period_id = self._group_sections_by_period(learning_material)
+        period_metadata_lookup = {
+            item.period_id: ViewerPeriodMetadata.model_validate(item.model_dump(mode="json"))
+            for item in learning_material.period_metadata
+        }
         before_all_sections = [
             self._build_viewer_section(
                 section=section,
@@ -144,6 +149,7 @@ class ArtifactMaterialService:
                 title=period.title,
                 teaching_goal=period.teaching_goal,
                 topic_tags=list(period.topic_tags),
+                metadata=period_metadata_lookup.get(period.period_id),
                 sections=[
                     self._build_viewer_section(
                         section=section,

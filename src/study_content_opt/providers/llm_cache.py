@@ -209,6 +209,8 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                 route=route,
                 error=error,
                 structured_output_strategy=structured_output_strategy,
+                route_index=route_index,
+                route_count=len(routes),
             )
             _append_prebuilt_debug_trace_event(
                 trace_session=trace_session,
@@ -384,7 +386,7 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                 error=last_error,
                 repair_strategy=None,
             )
-            raise last_error
+            raise last_error from error
 
         duration_ms = round((perf_counter() - start_ts) * 1000, 2)
         logger.info(
@@ -1020,7 +1022,9 @@ def _try_google_genai_local_structured_repair[StructuredResponseT: BaseModel](
     route: ResolvedModelRoute,
     error: Exception,
     raw_model: Any | None,
-) -> StructuredResponseT | None:
+    route_index: int,
+    route_count: int,
+) -> tuple[StructuredResponseT | None, dict[str, Any] | None]:
     """在 Gemini 结构化解析失败后尝试本地轻量修复。
 
     作用：
@@ -1038,7 +1042,7 @@ def _try_google_genai_local_structured_repair[StructuredResponseT: BaseModel](
     """
 
     if not _should_try_google_genai_local_structured_repair(route=route, error=error):
-        return None
+        return None, None
 
     repaired_from_error = _try_model_validate_from_google_genai_payload(
         schema=schema,
@@ -1052,13 +1056,24 @@ def _try_google_genai_local_structured_repair[StructuredResponseT: BaseModel](
             model=route.model,
             repair_source="exception_llm_output",
         )
-        return repaired_from_error
+        return repaired_from_error, {
+            "stage": "google_local_exception_repair",
+            "status": "recovered",
+            "provider": route.provider,
+            "model": route.model,
+            "credential_source": route.credential_source,
+            "route_index": route_index,
+            "route_count": route_count,
+            "request_payload": _serialize_debug_payload(invoke_input),
+            "raw_response_payload": _serialize_debug_payload(getattr(error, "llm_output", None)),
+            "repair_strategy": "google_local_json_repair",
+        }
 
     if getattr(error, "llm_output", None) is not None:
-        return None
+        return None, None
 
     if raw_model is None:
-        return None
+        return None, None
 
     try:
         raw_response = raw_model.invoke(invoke_input)
@@ -1070,7 +1085,18 @@ def _try_google_genai_local_structured_repair[StructuredResponseT: BaseModel](
             model=route.model,
             error_type=type(raw_error).__name__,
         )
-        return None
+        return None, {
+            "stage": "google_raw_invoke_repair",
+            "status": "error",
+            "provider": route.provider,
+            "model": route.model,
+            "credential_source": route.credential_source,
+            "route_index": route_index,
+            "route_count": route_count,
+            "request_payload": _serialize_debug_payload(invoke_input),
+            "error_payload": _serialize_debug_payload(raw_error),
+            "repair_strategy": "google_local_json_repair",
+        }
 
     repaired_from_raw_response = _try_model_validate_from_google_genai_payload(
         schema=schema,
@@ -1084,8 +1110,30 @@ def _try_google_genai_local_structured_repair[StructuredResponseT: BaseModel](
             model=route.model,
             repair_source="raw_invoke_response",
         )
-        return repaired_from_raw_response
-    return None
+        return repaired_from_raw_response, {
+            "stage": "google_raw_invoke_repair",
+            "status": "recovered",
+            "provider": route.provider,
+            "model": route.model,
+            "credential_source": route.credential_source,
+            "route_index": route_index,
+            "route_count": route_count,
+            "request_payload": _serialize_debug_payload(invoke_input),
+            "raw_response_payload": _serialize_debug_payload(raw_response),
+            "repair_strategy": "google_local_json_repair",
+        }
+    return None, {
+        "stage": "google_raw_invoke_repair",
+        "status": "error",
+        "provider": route.provider,
+        "model": route.model,
+        "credential_source": route.credential_source,
+        "route_index": route_index,
+        "route_count": route_count,
+        "request_payload": _serialize_debug_payload(invoke_input),
+        "raw_response_payload": _serialize_debug_payload(raw_response),
+        "repair_strategy": "google_local_json_repair",
+    }
 
 
 def _try_google_genai_retry_recovery_after_first_failure[StructuredResponseT: BaseModel](
@@ -1096,7 +1144,9 @@ def _try_google_genai_retry_recovery_after_first_failure[StructuredResponseT: Ba
     invoke_input: Any,
     operation_name: str,
     route: ResolvedModelRoute,
-) -> tuple[StructuredResponseT | None, str | None, Exception | None]:
+    route_index: int,
+    route_count: int,
+) -> tuple[StructuredResponseT | None, str | None, Exception | None, list[dict[str, Any]]]:
     """在首次 structured 失败后再做一次 Gemini 受控恢复尝试。
 
     作用：
@@ -1117,9 +1167,10 @@ def _try_google_genai_retry_recovery_after_first_failure[StructuredResponseT: Ba
         operation_name=operation_name,
         route=route,
     ):
-        return None, None, None
+        return None, None, None, []
 
     retry_raw_model = None
+    trace_events: list[dict[str, Any]] = []
     try:
         retry_raw_model = _build_model_for_operation(
             model_factory=model_factory,
@@ -1127,11 +1178,37 @@ def _try_google_genai_retry_recovery_after_first_failure[StructuredResponseT: Ba
             operation_name=operation_name,
             route_override=route,
         )
-        retry_result = schema.model_validate(
-            retry_raw_model.with_structured_output(schema).invoke(invoke_input)
+        retry_raw_response = retry_raw_model.with_structured_output(schema).invoke(invoke_input)
+        retry_result = schema.model_validate(retry_raw_response)
+        trace_events.append(
+            {
+                "stage": "google_second_structured_attempt",
+                "status": "recovered",
+                "provider": route.provider,
+                "model": route.model,
+                "credential_source": route.credential_source,
+                "route_index": route_index,
+                "route_count": route_count,
+                "request_payload": _serialize_debug_payload(invoke_input),
+                "raw_response_payload": _serialize_debug_payload(retry_raw_response),
+                "repair_strategy": "google_structured_retry_success",
+            }
         )
-        return retry_result, "google_structured_retry_success", None
+        return retry_result, "google_structured_retry_success", None, trace_events
     except Exception as retry_error:
+        trace_events.append(
+            {
+                "stage": "google_second_structured_attempt",
+                "status": "error",
+                "provider": route.provider,
+                "model": route.model,
+                "credential_source": route.credential_source,
+                "route_index": route_index,
+                "route_count": route_count,
+                "request_payload": _serialize_debug_payload(invoke_input),
+                "error_payload": _serialize_debug_payload(retry_error),
+            }
+        )
         logger.info(
             "Gemini second structured attempt failed",
             operation_name=operation_name,
@@ -1139,16 +1216,27 @@ def _try_google_genai_retry_recovery_after_first_failure[StructuredResponseT: Ba
             model=route.model,
             error_type=type(retry_error).__name__,
         )
-        retry_local_repair_result = _try_google_genai_local_structured_repair(
+        retry_local_repair_result, retry_local_trace_event = (
+            _try_google_genai_local_structured_repair(
             schema=schema,
             invoke_input=invoke_input,
             operation_name=operation_name,
             route=route,
             error=retry_error,
             raw_model=retry_raw_model,
+            route_index=route_index,
+            route_count=route_count,
+            )
         )
+        if retry_local_trace_event is not None:
+            trace_events.append(retry_local_trace_event)
         if retry_local_repair_result is not None:
-            return retry_local_repair_result, "google_local_json_repair_after_retry2", None
+            return (
+                retry_local_repair_result,
+                "google_local_json_repair_after_retry2",
+                None,
+                trace_events,
+            )
 
         retry_markdown_fallback_result = _try_google_genai_markdown_single_section_fallback(
             schema=schema,
@@ -1157,12 +1245,29 @@ def _try_google_genai_retry_recovery_after_first_failure[StructuredResponseT: Ba
             error=retry_error,
         )
         if retry_markdown_fallback_result is not None:
+            trace_events.append(
+                {
+                    "stage": "google_markdown_single_section_fallback",
+                    "status": "recovered",
+                    "provider": route.provider,
+                    "model": route.model,
+                    "credential_source": route.credential_source,
+                    "route_index": route_index,
+                    "route_count": route_count,
+                    "request_payload": _serialize_debug_payload(invoke_input),
+                    "raw_response_payload": _serialize_debug_payload(
+                        getattr(retry_error, "llm_output", None)
+                    ),
+                    "repair_strategy": "google_markdown_single_section_after_retry2",
+                }
+            )
             return (
                 retry_markdown_fallback_result,
                 "google_markdown_single_section_after_retry2",
                 None,
+                trace_events,
             )
-        return None, None, retry_error
+        return None, None, retry_error, trace_events
 
 
 def _should_try_google_genai_second_structured_attempt[StructuredResponseT: BaseModel](
@@ -1460,6 +1565,8 @@ def _try_openai_streaming_structured_fallback[StructuredResponseT: BaseModel](
     route: ResolvedModelRoute,
     error: Exception,
     structured_output_strategy: str,
+    route_index: int,
+    route_count: int,
 ) -> tuple[StructuredResponseT | None, dict[str, Any] | None]:
     """在原生 structured output 解析失败后尝试 OpenAI 流式兼容模式。
 
@@ -1498,6 +1605,8 @@ def _try_openai_streaming_structured_fallback[StructuredResponseT: BaseModel](
             "provider": route.provider,
             "model": route.model,
             "credential_source": route.credential_source,
+            "route_index": route_index,
+            "route_count": route_count,
             "request_payload": _serialize_debug_payload(invoke_input),
             "raw_response_payload": _serialize_debug_payload(raw_text),
             "repair_strategy": "openai_streaming_fallback",
@@ -1517,6 +1626,8 @@ def _try_openai_streaming_structured_fallback[StructuredResponseT: BaseModel](
             "provider": route.provider,
             "model": route.model,
             "credential_source": route.credential_source,
+            "route_index": route_index,
+            "route_count": route_count,
             "request_payload": _serialize_debug_payload(invoke_input),
             "error_payload": _serialize_debug_payload(fallback_error),
             "repair_strategy": "openai_streaming_fallback",

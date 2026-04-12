@@ -485,7 +485,10 @@ def test_streaming_fallback_and_google_raw_repair_write_debug_events(
             return [
                 _FakeEvent(
                     "response.output_text.delta",
-                    delta='{"sections":[{"content":"streaming fallback 恢复的结果。[cite:F0001]","content_type":"总结"}]}',
+                    delta=(
+                        '{"sections":[{"content":"streaming fallback 恢复的结果。'
+                        '[cite:F0001]","content_type":"总结"}]}'
+                    ),
                 ),
             ]
 
@@ -513,7 +516,9 @@ def test_streaming_fallback_and_google_raw_repair_write_debug_events(
     openai_result = invoke_structured_output_with_cache(
         settings=openai_settings,
         schema=LLMComposedSectionResponse,
-        model_factory=lambda settings, operation_name=None, route_override=None: _OpenAIStructuredModel(),
+        model_factory=lambda settings, operation_name=None, route_override=None: (
+            _OpenAIStructuredModel()
+        ),
         invoke_input="请输出结构化 section",
         operation_name="within_period_composition",
         model_role="text",
@@ -533,7 +538,9 @@ def test_streaming_fallback_and_google_raw_repair_write_debug_events(
         "openai_streaming_fallback",
     ]
     assert openai_trace_payload["events"][1]["status"] == "recovered"
-    assert "streaming fallback 恢复的结果" in openai_trace_payload["events"][1]["raw_response_payload"]
+    assert "streaming fallback 恢复的结果" in (
+        openai_trace_payload["events"][1]["raw_response_payload"]
+    )
 
     class _FailingStructuredModel:
         """模拟 Gemini 结构化解析失败且异常未携带可恢复负载。"""
@@ -569,7 +576,8 @@ def test_streaming_fallback_and_google_raw_repair_write_debug_events(
             self.raw_invoke_calls += 1
             return (
                 "```json\n"
-                '{\n  "content": "原始 invoke 修复出的 section。[cite:F0002]", "content_type": "讲解"\n}\n'
+                '{\n  "content": "原始 invoke 修复出的 section。[cite:F0002]", '
+                '"content_type": "讲解"\n}\n'
                 "```"
             )
 
@@ -610,7 +618,9 @@ def test_streaming_fallback_and_google_raw_repair_write_debug_events(
         "google_raw_invoke_repair",
     ]
     assert google_trace_payload["events"][1]["status"] == "recovered"
-    assert "原始 invoke 修复出的 section" in google_trace_payload["events"][1]["raw_response_payload"]
+    assert "原始 invoke 修复出的 section" in (
+        google_trace_payload["events"][1]["raw_response_payload"]
+    )
 
 
 def test_text_llm_cache_hits_without_rebuilding_model(monkeypatch, tmp_path: Path) -> None:
@@ -1566,12 +1576,13 @@ def test_google_genai_local_repair_recovers_from_ai_message_llm_output(
                         {
                             "type": "text",
                             "text": (
-                                "```json\n"
-                                "[\n"
-                                '  {"content": "修复后的 section。[cite:F0001]", "content_type": "总结"}\n'
-                                "]\n"
-                                "```"
-                            ),
+                            "```json\n"
+                            "[\n"
+                            '  {"content": "修复后的 section。[cite:F0001]", '
+                            '"content_type": "总结"}\n'
+                            "]\n"
+                            "```"
+                        ),
                         },
                     ]
                 ),
@@ -1671,7 +1682,8 @@ def test_google_genai_local_repair_recovers_from_raw_invoke_when_llm_output_miss
             self.raw_invoke_calls += 1
             return (
                 "```json\n"
-                '{\n  "content": "原始 invoke 修复出的 section。[cite:F0002]", "content_type": "讲解"\n}\n'
+                '{\n  "content": "原始 invoke 修复出的 section。[cite:F0002]", '
+                '"content_type": "讲解"\n}\n'
                 "```"
             )
 
@@ -1787,7 +1799,10 @@ def test_google_genai_markdown_single_section_fallback_after_second_failure(
     assert len(first_result.sections) == 1
     assert (
         first_result.sections[0].content
-        == "### 第二次失败但正文可用\n\n这是第二次 structured 失败时返回的完整 Markdown。[cite:F0001]"
+        == (
+            "### 第二次失败但正文可用\n\n"
+            "这是第二次 structured 失败时返回的完整 Markdown。[cite:F0001]"
+        )
     )
     assert first_result.sections[0].content_type is None
     assert retrying_model.invoke_calls == 2
