@@ -26,7 +26,7 @@ from typing import Any, get_origin
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from loguru import logger
-from openai import Stream
+from openai import APIConnectionError, APIStatusError, APITimeoutError, Stream
 from pydantic import BaseModel, ValidationError
 
 from study_content_opt.config import AppSettings
@@ -71,6 +71,7 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
         operation_name=operation_name,
     )
     last_error: Exception | None = None
+    image_count = _count_images_in_invoke_input(invoke_input)
 
     for route_index, route in enumerate(routes, start=1):
         cache_identity = _build_cache_identity(
@@ -99,12 +100,27 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                     model_role=model_role,
                     provider=route.provider,
                     model=route.model,
+                    credential_source=route.credential_source,
                     route_index=route_index,
                     route_count=len(routes),
                     is_fallback_route=route_index > 1,
                     cache_key=cache_key,
                     cache_path=str(cache_path),
                 )
+                if image_count > 0 and route.credential_source == "fallback":
+                    logger.info(
+                        "Vision image request reused fallback route cache",
+                        operation_name=operation_name,
+                        model_role=model_role,
+                        model=route.model,
+                        image_count=image_count,
+                        used_fallback=True,
+                        provider=route.provider,
+                        credential_source=route.credential_source,
+                        route_index=route_index,
+                        route_count=len(routes),
+                        fallback_base_url=route.base_url,
+                    )
                 return cached_result
 
         start_ts = perf_counter()
@@ -140,6 +156,7 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                 model_role=model_role,
                 provider=route.provider,
                 model=route.model,
+                credential_source=route.credential_source,
                 route_index=route_index,
                 route_count=len(routes),
                 is_fallback_route=route_index > 1,
@@ -295,7 +312,31 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                 return result
 
             last_error = google_retry_error or error
-            if route_index < len(routes):
+            next_route = routes[route_index] if route_index < len(routes) else None
+            if next_route is not None and _should_continue_to_next_route(
+                invoke_input=invoke_input,
+                image_count=image_count,
+                error=last_error,
+                current_route=route,
+                next_route=next_route,
+            ):
+                if image_count > 0 and next_route.credential_source == "fallback":
+                    logger.warning(
+                        "VISION IMAGE ROUTE FALLBACK",
+                        operation_name=operation_name,
+                        model_role=model_role,
+                        image_count=image_count,
+                        provider=route.provider,
+                        model=route.model,
+                        primary_base_url=route.base_url,
+                        primary_credential_source=route.credential_source,
+                        fallback_provider=next_route.provider,
+                        fallback_model=next_route.model,
+                        fallback_base_url=next_route.base_url,
+                        fallback_credential_source=next_route.credential_source,
+                        error_type=type(last_error).__name__,
+                        duration_ms=duration_ms,
+                    )
                 continue
             raise last_error
 
@@ -306,6 +347,7 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
             model_role=model_role,
             provider=route.provider,
             model=route.model,
+            credential_source=route.credential_source,
             route_index=route_index,
             route_count=len(routes),
             is_fallback_route=route_index > 1,
@@ -313,6 +355,21 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
             duration_ms=duration_ms,
             structured_output_strategy=structured_output_strategy,
         )
+        if image_count > 0 and route.credential_source == "fallback":
+            logger.info(
+                "Vision image fallback route succeeded",
+                operation_name=operation_name,
+                model_role=model_role,
+                model=route.model,
+                provider=route.provider,
+                credential_source=route.credential_source,
+                route_index=route_index,
+                route_count=len(routes),
+                image_count=image_count,
+                used_fallback=True,
+                fallback_base_url=route.base_url,
+                duration_ms=duration_ms,
+            )
 
         if settings.llm_cache_enabled:
             _validate_structured_response(
@@ -363,6 +420,7 @@ def _build_cache_identity[StructuredResponseT: BaseModel](
         "cache_version": settings.llm_cache_version,
         "operation_name": operation_name,
         "provider": resolved_route.provider,
+        "credential_source": resolved_route.credential_source,
         "model_role": model_role,
         "model": resolved_route.model,
         "schema_name": schema.__name__,
@@ -492,6 +550,116 @@ def _normalize_cache_value(value: Any, settings: AppSettings) -> Any:
     if isinstance(value, (list, tuple)):
         return [_normalize_cache_value(item, settings) for item in value]
     return value
+
+
+def _count_images_in_invoke_input(invoke_input: Any) -> int:
+    """统计本次请求输入中显式携带的图片 content part 数量。
+
+    作用：
+        为视觉 fallback 判断提供统一入口，避免业务层靠操作名或模型角色猜测是否真的带图。
+
+    关键输入输出：
+        输入为 `invoke_structured_output_with_cache()` 的原始 `invoke_input`；
+        输出为识别到的图片 content part 数量。
+
+    调用场景：
+        结构化路由循环在决定是否允许进入 fallback、以及记录日志时调用。
+    """
+
+    if isinstance(invoke_input, str):
+        return 0
+    if isinstance(invoke_input, (list, tuple)):
+        return sum(_count_images_in_message_input(item) for item in invoke_input)
+    return _count_images_in_message_input(invoke_input)
+
+
+def _count_images_in_message_input(message: Any) -> int:
+    """统计单条消息对象中的图片数量。"""
+
+    if isinstance(message, BaseMessage):
+        return _count_images_in_message_content(message.content)
+    if isinstance(message, dict):
+        return _count_images_in_message_content(message.get("content"))
+    if isinstance(message, list):
+        return _count_images_in_message_content(message)
+    return 0
+
+
+def _count_images_in_message_content(content: Any) -> int:
+    """递归统计消息 content 中的图片 part 数量。"""
+
+    if isinstance(content, str):
+        return 0
+    if isinstance(content, dict):
+        part_type = str(content.get("type", "")).strip().lower()
+        if part_type in {"image_url", "input_image"}:
+            return 1
+        return _count_images_in_message_content(content.get("content"))
+    if isinstance(content, (list, tuple)):
+        return sum(_count_images_in_message_content(item) for item in content)
+    return 0
+
+
+def _is_recoverable_upstream_error(error: Exception) -> bool:
+    """判断异常是否属于允许进入 fallback 的上游故障。
+
+    作用：
+        把兼容网关常见的 5xx、429、连接错误、超时和坏网关文本特征统一归类为可恢复错误，
+        同时避免把本地 schema/validator/参数问题误判成可重试故障。
+
+    调用场景：
+        带图请求决定是否从主路由切换到 fallback 路由时调用。
+    """
+
+    if isinstance(error, APITimeoutError | APIConnectionError):
+        return True
+    if isinstance(error, APIStatusError):
+        return error.status_code >= 500 or error.status_code in {408, 409, 429}
+    if isinstance(error, TimeoutError):
+        return True
+
+    error_text = str(error).strip().lower()
+    if not error_text:
+        return False
+    recoverable_fragments = (
+        "bad gateway",
+        "gateway timeout",
+        "timed out",
+        "timeout",
+        "connection error",
+        "temporarily unavailable",
+        "host error",
+        "bad_response_status_code",
+        "upstream",
+    )
+    return any(fragment in error_text for fragment in recoverable_fragments)
+
+
+def _should_continue_to_next_route(
+    *,
+    invoke_input: Any,
+    image_count: int,
+    error: Exception,
+    current_route: ResolvedModelRoute,
+    next_route: ResolvedModelRoute,
+) -> bool:
+    """判断当前失败后是否应继续尝试下一条路由。
+
+    作用：
+        在保持历史非带图 route-chain 行为的同时，把“带图请求自动切到稳定 GPT 路由”
+        收敛为显式 fallback 路由 + 可恢复上游故障两类条件共同满足。
+
+    调用场景：
+        `invoke_structured_output_with_cache()` 在单条路由失败、且同路由修复策略都未命中后调用。
+    """
+
+    if image_count <= 0:
+        return True
+    if current_route.credential_source == "fallback":
+        return False
+    if next_route.credential_source != "fallback":
+        return False
+    return _is_recoverable_upstream_error(error)
 
 
 def _normalize_prompt_text(prompt_text: str, settings: AppSettings) -> str:

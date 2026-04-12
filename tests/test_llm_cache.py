@@ -11,7 +11,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
+from langchain_core.exceptions import OutputParserException
+from langchain_core.messages import HumanMessage
+from openai import APITimeoutError, InternalServerError
 
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import (
@@ -23,6 +27,7 @@ from study_content_opt.domain.models import (
     SubtitleUnit,
 )
 from study_content_opt.providers.llm import (
+    build_openai_client,
     build_text_model,
     resolve_model_name,
     resolve_model_route,
@@ -183,6 +188,37 @@ def _build_subtitles() -> list[SubtitleUnit]:
             raw_index=1,
         ),
     ]
+
+
+def _build_openai_internal_server_error() -> InternalServerError:
+    """构造最小的 OpenAI 5xx 异常对象。
+
+    作用：
+        为 provider 层“上游可恢复错误”分类测试提供稳定异常样本。
+
+    调用场景：
+        带图请求 fallback 行为测试需要模拟兼容网关 502/5xx 故障。
+    """
+
+    request = httpx.Request("POST", "https://primary-gateway.example/v1/responses")
+    response = httpx.Response(502, request=request)
+    return InternalServerError(
+        "bad gateway",
+        response=response,
+        body={
+            "type": "bad_response_status_code",
+            "code": "bad_response_status_code",
+            "message": "openai_error",
+            "param": "",
+        },
+    )
+
+
+def _build_openai_timeout_error() -> APITimeoutError:
+    """构造最小的 OpenAI 超时异常对象。"""
+
+    request = httpx.Request("POST", "https://primary-gateway.example/v1/responses")
+    return APITimeoutError(request=request)
 
 
 def test_text_llm_cache_hits_without_rebuilding_model(monkeypatch, tmp_path: Path) -> None:
@@ -447,6 +483,84 @@ def test_build_text_model_allows_disabling_responses_api(monkeypatch) -> None:
     assert captured_kwargs["use_previous_response_id"] is False
 
 
+def test_resolve_model_routes_assigns_fallback_credentials_and_base_url(monkeypatch) -> None:
+    """fallback 路由应解析出独立凭证身份，并使用 fallback URL / key 构造客户端。"""
+
+    captured_chat_kwargs: dict[str, object] = {}
+    captured_client_kwargs: dict[str, object] = {}
+
+    class _CapturedChatOpenAI:
+        """记录 ChatOpenAI 初始化参数。"""
+
+        def __init__(self, **kwargs) -> None:
+            """保存参数供断言使用。"""
+
+            captured_chat_kwargs.update(kwargs)
+
+    class _CapturedOpenAI:
+        """记录 OpenAI SDK 初始化参数。"""
+
+        def __init__(self, **kwargs) -> None:
+            """保存参数供断言使用。"""
+
+            captured_client_kwargs.update(kwargs)
+
+    monkeypatch.setattr("study_content_opt.providers.llm.ChatOpenAI", _CapturedChatOpenAI)
+    monkeypatch.setattr("study_content_opt.providers.llm.OpenAI", _CapturedOpenAI)
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        openai_api_key="primary-key",
+        openai_base_url="https://primary-gateway.example/v1",
+        openai_fallback_api_key="fallback-key",
+        openai_fallback_base_url="https://fallback-gateway.example/v1",
+        llm_operation_route_chains={
+            "strategy_execution_vision_faq": [
+                {
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                },
+                {
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "credential_source": "fallback",
+                },
+            ]
+        },
+        _env_file=None,
+    )
+
+    routes = resolve_model_routes(
+        settings,
+        model_role="vision",
+        operation_name="strategy_execution_vision_faq",
+    )
+
+    assert routes[0].credential_source == "primary"
+    assert routes[0].base_url == "https://primary-gateway.example/v1"
+    assert routes[1].credential_source == "fallback"
+    assert routes[1].base_url == "https://fallback-gateway.example/v1"
+
+    model = build_text_model(
+        settings,
+        operation_name="strategy_execution_vision_faq",
+        route_override=routes[1],
+    )
+    client = build_openai_client(
+        settings,
+        operation_name="strategy_execution_vision_faq",
+        route_override=routes[1],
+    )
+
+    assert isinstance(model, _CapturedChatOpenAI)
+    assert isinstance(client, _CapturedOpenAI)
+    assert captured_chat_kwargs["api_key"] == "fallback-key"
+    assert captured_chat_kwargs["base_url"] == "https://fallback-gateway.example/v1"
+    assert captured_client_kwargs["api_key"] == "fallback-key"
+    assert captured_client_kwargs["base_url"] == "https://fallback-gateway.example/v1"
+
+
 def test_operation_model_override_changes_cache_key(monkeypatch, tmp_path: Path) -> None:
     """不同操作模型覆盖应生成不同缓存键，避免错误复用旧缓存。"""
 
@@ -507,6 +621,121 @@ def test_operation_model_override_changes_cache_key(monkeypatch, tmp_path: Path)
         settings=second_settings,
     )
     assert second_model.invoke_calls == 1
+
+
+def test_route_credential_source_changes_cache_key(monkeypatch, tmp_path: Path) -> None:
+    """同模型同请求在主路由与 fallback 路由上不应共享缓存。"""
+
+    primary_model = _FakeVisionModel()
+    fallback_model = _FakeVisionModel()
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        openai_api_key="primary-key",
+        openai_base_url="https://primary-gateway.example/v1",
+        openai_fallback_api_key="fallback-key",
+        openai_fallback_base_url="https://fallback-gateway.example/v1",
+        llm_operation_route_chains={
+            "strategy_execution_vision_faq": [
+                {
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                },
+                {
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "credential_source": "fallback",
+                },
+            ]
+        },
+        _env_file=None,
+    )
+    routes = resolve_model_routes(
+        settings,
+        model_role="vision",
+        operation_name="strategy_execution_vision_faq",
+    )
+
+    def _factory(settings, operation_name=None, route_override=None):
+        """按凭证身份返回不同模型桩。"""
+
+        if route_override is not None and route_override.credential_source == "fallback":
+            return fallback_model
+        return primary_model
+
+    invoke_input = [
+        HumanMessage(
+            content=[
+                {"type": "text", "text": "请根据图片生成 FAQ。"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,ZmFrZS1pbWFnZQ=="},
+                },
+            ]
+        )
+    ]
+    cache_payload = {
+        "strategy_name": "faq",
+        "period_id": "period_001",
+        "prompt": "请根据图片生成 FAQ。",
+        "slide_images": [b"same-image"],
+    }
+
+    primary_result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=_factory,
+        invoke_input=invoke_input,
+        operation_name="strategy_execution_vision_faq",
+        model_role="vision",
+        cache_input_payload=cache_payload,
+    )
+    fallback_result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=_factory,
+        invoke_input=invoke_input,
+        operation_name="strategy_execution_vision_faq",
+        model_role="vision",
+        cache_input_payload=cache_payload,
+    )
+
+    assert primary_result.fragments[0].content == "缓存命中的多模态策略结果。"
+    assert fallback_result.fragments[0].content == "缓存命中的多模态策略结果。"
+    assert primary_model.invoke_calls == 1
+    assert fallback_model.invoke_calls == 0
+
+    primary_routes = routes[0]
+    fallback_route = routes[1]
+    primary_cache_key = invoke_structured_output_with_cache.__globals__["_build_cache_key"](
+        invoke_structured_output_with_cache.__globals__["_build_cache_identity"](
+            settings=settings,
+            schema=LLMStrategyFragmentResponse,
+            operation_name="strategy_execution_vision_faq",
+            model_role="vision",
+            normalized_request=invoke_structured_output_with_cache.__globals__["_normalize_cache_value"](
+                cache_payload,
+                settings,
+            ),
+            route=primary_routes,
+        )
+    )
+    fallback_cache_key = invoke_structured_output_with_cache.__globals__["_build_cache_key"](
+        invoke_structured_output_with_cache.__globals__["_build_cache_identity"](
+            settings=settings,
+            schema=LLMStrategyFragmentResponse,
+            operation_name="strategy_execution_vision_faq",
+            model_role="vision",
+            normalized_request=invoke_structured_output_with_cache.__globals__["_normalize_cache_value"](
+                cache_payload,
+                settings,
+            ),
+            route=fallback_route,
+        )
+    )
+
+    assert primary_cache_key != fallback_cache_key
 
 
 def test_structured_output_invocation_uses_fallback_route_after_primary_failure(
@@ -626,6 +855,291 @@ def test_structured_output_invocation_uses_fallback_route_after_primary_failure(
 
     assert second_result.sections[0].content == first_result.sections[0].content
     assert primary_model.invoke_calls == 4
+    assert fallback_model.invoke_calls == 1
+
+
+def test_image_request_uses_fallback_route_after_upstream_error(tmp_path: Path) -> None:
+    """带图请求遇到上游故障时应切到 fallback 路由并返回结果。"""
+
+    class _PrimaryFailingVisionModel:
+        """模拟主路由上游故障。"""
+
+        def __init__(self) -> None:
+            """记录调用次数。"""
+
+            self.invoke_calls = 0
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt):
+            """抛出网关 5xx 错误。"""
+
+            self.invoke_calls += 1
+            raise _build_openai_internal_server_error()
+
+    class _SuccessfulVisionModel:
+        """模拟 fallback 路由成功返回结构化结果。"""
+
+        def __init__(self) -> None:
+            """记录调用次数。"""
+
+            self.invoke_calls = 0
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt) -> LLMStrategyFragmentResponse:
+            """返回成功的结构化结果。"""
+
+            self.invoke_calls += 1
+            return LLMStrategyFragmentResponse(
+                fragments=[
+                    {
+                        "content_type": "讲解",
+                        "content": "fallback 路由成功返回的视觉结果。",
+                    }
+                ]
+            )
+
+    primary_model = _PrimaryFailingVisionModel()
+    fallback_model = _SuccessfulVisionModel()
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        llm_operation_route_chains={
+            "strategy_execution_vision_faq": [
+                {"provider": "openai", "model": "gpt-5.4"},
+                {
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "credential_source": "fallback",
+                },
+            ]
+        },
+        _env_file=None,
+    )
+
+    def _factory(settings, operation_name=None, route_override=None):
+        """按凭证身份返回主/备模型桩。"""
+
+        if route_override is not None and route_override.credential_source == "fallback":
+            return fallback_model
+        return primary_model
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=_factory,
+        invoke_input=[
+            HumanMessage(
+                content=[
+                    {"type": "text", "text": "请根据图片生成 FAQ。"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,ZmFrZS1pbWFnZQ=="},
+                    },
+                ]
+            )
+        ],
+        operation_name="strategy_execution_vision_faq",
+        model_role="vision",
+        cache_input_payload={
+            "prompt": "请根据图片生成 FAQ。",
+            "slide_images": [b"same-image"],
+        },
+    )
+
+    assert result.fragments[0].content == "fallback 路由成功返回的视觉结果。"
+    assert primary_model.invoke_calls == 1
+    assert fallback_model.invoke_calls == 1
+
+
+def test_image_request_semantic_validation_failure_does_not_use_fallback(tmp_path: Path) -> None:
+    """带图请求若只是业务校验失败，不应切换到 fallback。"""
+
+    class _SuccessfulButInvalidVisionModel:
+        """模拟主路由返回结构正确但业务不合格的结果。"""
+
+        def __init__(self) -> None:
+            """记录调用次数。"""
+
+            self.invoke_calls = 0
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt) -> LLMStrategyFragmentResponse:
+            """返回一个会被业务校验拒绝的结构化结果。"""
+
+            self.invoke_calls += 1
+            return LLMStrategyFragmentResponse(
+                fragments=[
+                    {
+                        "content_type": "讲解",
+                        "content": "看起来结构合法，但业务上应拒绝。",
+                    }
+                ]
+            )
+
+    primary_model = _SuccessfulButInvalidVisionModel()
+
+    def _factory(settings, operation_name=None, route_override=None):
+        """所有路由都返回同一个模型桩，便于断言未切 fallback。"""
+
+        return primary_model
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        llm_operation_route_chains={
+            "strategy_execution_vision_faq": [
+                {"provider": "openai", "model": "gpt-5.4"},
+                {
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "credential_source": "fallback",
+                },
+            ]
+        },
+        _env_file=None,
+    )
+
+    with pytest.raises(ValueError, match="业务校验失败"):
+        invoke_structured_output_with_cache(
+            settings=settings,
+            schema=LLMStrategyFragmentResponse,
+            model_factory=_factory,
+            invoke_input=[
+                HumanMessage(
+                    content=[
+                        {"type": "text", "text": "请根据图片生成 FAQ。"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,ZmFrZS1pbWFnZQ=="},
+                        },
+                    ]
+                )
+            ],
+            operation_name="strategy_execution_vision_faq",
+            model_role="vision",
+            cache_input_payload={
+                "prompt": "请根据图片生成 FAQ。",
+                "slide_images": [b"same-image"],
+            },
+            response_validator=lambda result: (_ for _ in ()).throw(ValueError("业务校验失败")),
+        )
+
+    assert primary_model.invoke_calls == 1
+
+
+def test_image_request_timeout_uses_fallback_route(tmp_path: Path) -> None:
+    """带图请求遇到超时也应视为可恢复上游错误并切到 fallback。"""
+
+    class _TimeoutVisionModel:
+        """模拟主路由超时。"""
+
+        def __init__(self) -> None:
+            """记录调用次数。"""
+
+            self.invoke_calls = 0
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt):
+            """抛出超时错误。"""
+
+            self.invoke_calls += 1
+            raise _build_openai_timeout_error()
+
+    class _FallbackVisionModel:
+        """模拟 fallback 成功。"""
+
+        def __init__(self) -> None:
+            """记录调用次数。"""
+
+            self.invoke_calls = 0
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt) -> LLMStrategyFragmentResponse:
+            """返回固定成功结果。"""
+
+            self.invoke_calls += 1
+            return LLMStrategyFragmentResponse(
+                fragments=[
+                    {
+                        "content_type": "讲解",
+                        "content": "timeout 后走 fallback 成功。",
+                    }
+                ]
+            )
+
+    primary_model = _TimeoutVisionModel()
+    fallback_model = _FallbackVisionModel()
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        llm_operation_route_chains={
+            "strategy_execution_vision_multi_perspective": [
+                {"provider": "openai", "model": "gpt-5.4"},
+                {
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "credential_source": "fallback",
+                },
+            ]
+        },
+        _env_file=None,
+    )
+
+    def _factory(settings, operation_name=None, route_override=None):
+        """按凭证身份返回主/备模型桩。"""
+
+        if route_override is not None and route_override.credential_source == "fallback":
+            return fallback_model
+        return primary_model
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=_factory,
+        invoke_input=[
+            HumanMessage(
+                content=[
+                    {"type": "text", "text": "请根据图片生成多视角讲解。"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,ZmFrZS1pbWFnZQ=="},
+                    },
+                ]
+            )
+        ],
+        operation_name="strategy_execution_vision_multi_perspective",
+        model_role="vision",
+        cache_input_payload={
+            "prompt": "请根据图片生成多视角讲解。",
+            "slide_images": [b"same-image"],
+        },
+    )
+
+    assert result.fragments[0].content == "timeout 后走 fallback 成功。"
+    assert primary_model.invoke_calls == 1
     assert fallback_model.invoke_calls == 1
 
 

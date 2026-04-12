@@ -74,12 +74,17 @@ def _patch_cli_runtime(monkeypatch) -> _DummyGraph:
     """
 
     dummy_graph = _DummyGraph()
-    monkeypatch.setattr("study_content_opt.cli.setup_logging", lambda *_args, **_kwargs: _DummyLogger())
+    monkeypatch.setattr(
+        "study_content_opt.cli.setup_logging",
+        lambda *_args, **_kwargs: _DummyLogger(),
+    )
     monkeypatch.setattr("study_content_opt.cli.build_graph", lambda _settings: dummy_graph)
     return dummy_graph
 
 
-def test_run_accepts_course_dir_and_resolves_single_txt_and_pdf(tmp_path: Path, monkeypatch) -> None:
+def test_run_accepts_course_dir_and_resolves_single_txt_and_pdf(
+    tmp_path: Path, monkeypatch
+) -> None:
     """验证 `--course-dir` 会严格解析目录中的唯一 txt 与 pdf 文件。"""
 
     course_dir = tmp_path / "courses" / "demo_course"
@@ -132,3 +137,36 @@ def test_run_rejects_course_dir_with_multiple_txt_files(tmp_path: Path, monkeypa
 
     assert result.exit_code != 0
     assert "必须且只能有 1 个字幕 txt 文件" in result.output
+
+
+def test_webapp_uses_8174_as_default_port(monkeypatch) -> None:
+    """验证 `webapp` 命令未显式传端口时默认监听 8174。"""
+
+    captured: dict[str, object] = {}
+
+    def fake_create_webapp(*, artifacts_dir):
+        """返回一个可识别对象，避免测试真正创建 FastAPI 应用。"""
+
+        captured["artifacts_dir"] = artifacts_dir
+        return "fake-app"
+
+    def fake_uvicorn_run(app_obj, *, host, port) -> None:
+        """记录 uvicorn 启动参数，便于断言默认端口。"""
+
+        captured["app"] = app_obj
+        captured["host"] = host
+        captured["port"] = port
+
+    import sys
+    import types
+
+    monkeypatch.setattr("study_content_opt.cli.create_webapp", fake_create_webapp)
+    monkeypatch.setitem(sys.modules, "uvicorn", types.SimpleNamespace(run=fake_uvicorn_run))
+
+    runner = CliRunner()
+    result = runner.invoke(app, ["webapp"])
+
+    assert result.exit_code == 0
+    assert captured["app"] == "fake-app"
+    assert captured["host"] == "0.0.0.0"
+    assert captured["port"] == 8174

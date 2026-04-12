@@ -166,7 +166,7 @@ def run(
 def webapp(
     artifacts_dir: Annotated[Path | None, typer.Option(file_okay=False)] = None,
     host: Annotated[str, typer.Option()] = "0.0.0.0",
-    port: Annotated[int, typer.Option(min=1, max=65535)] = 8000,
+    port: Annotated[int, typer.Option(min=1, max=65535)] = 8174,
 ) -> None:
     """启动最小渲染层 Web 服务。
 

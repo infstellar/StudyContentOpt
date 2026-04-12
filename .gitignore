@@ -14,3 +14,5 @@ frontend/render-basic/dist/
 .specify/
 .codex/
 .claude/
+err.log
+error.log

@@ -36,6 +36,7 @@ class ResolvedModelRoute:
     provider: str
     model: str
     base_url: str | None = None
+    credential_source: str = "primary"
 
 
 def _normalize_provider_name(provider_name: str | None) -> str:
@@ -57,6 +58,27 @@ def _normalize_provider_name(provider_name: str | None) -> str:
     if normalized in {"google", "google_genai", "gemini"}:
         return "google_genai"
     return normalized or "openai"
+
+
+def _normalize_credential_source(credential_source: str | None) -> str:
+    """把路由凭证来源归一化到主/备两种稳定标识。
+
+    作用：
+        兼容 route chain 配置里可能出现的空值或大小写差异，
+        让 provider 层、缓存层和日志层都基于同一组枚举判断主路由与 fallback 路由。
+
+    关键输入输出：
+        输入为原始凭证来源字符串；
+        输出为 `primary` 或 `fallback`。
+
+    调用场景：
+        解析 `LLMOperationOverride` 与构造 `ResolvedModelRoute` 时调用。
+    """
+
+    normalized = (credential_source or "primary").strip().lower()
+    if normalized == "fallback":
+        return "fallback"
+    return "primary"
 
 
 def _looks_like_gemini_model(model_name: str | None) -> bool:
@@ -96,7 +118,12 @@ def _resolve_default_model_name(settings: AppSettings, *, model_role: str) -> st
     return settings.llm_model
 
 
-def _resolve_default_base_url(settings: AppSettings, *, provider: str) -> str | None:
+def _resolve_default_base_url(
+    settings: AppSettings,
+    *,
+    provider: str,
+    credential_source: str = "primary",
+) -> str | None:
     """根据 provider 解析默认上游地址。
 
     作用：
@@ -112,7 +139,30 @@ def _resolve_default_base_url(settings: AppSettings, *, provider: str) -> str | 
 
     if provider == "google_genai":
         return settings.google_base_url or settings.openai_base_url
+    if provider == "openai" and credential_source == "fallback":
+        # fallback URL 未单独配置时，保守复用主路由地址，避免把“是否启用 fallback”
+        # 与“是否已经补齐全部环境变量”强绑定在一起。
+        return settings.openai_fallback_base_url or settings.openai_base_url
     return settings.openai_base_url
+
+
+def _resolve_openai_api_key(settings: AppSettings, *, route: ResolvedModelRoute) -> str | None:
+    """根据路由身份选择 OpenAI-compatible 凭证。
+
+    作用：
+        支持 fallback 路由走独立 API key，同时保证未配置 fallback key 时仍能回退到主 key。
+
+    关键输入输出：
+        输入为全局配置与已解析路由；
+        输出为当前路由应使用的 API key。
+
+    调用场景：
+        `ChatOpenAI` 与原生 `OpenAI` 客户端构造前调用。
+    """
+
+    if route.credential_source == "fallback":
+        return settings.openai_fallback_api_key or settings.openai_api_key
+    return settings.openai_api_key
 
 
 def _resolve_explicit_override(
@@ -183,11 +233,18 @@ def _build_route_from_override(
 
     provider = _normalize_provider_name(override.provider or default_provider)
     model = override.model or default_model
+    credential_source = _normalize_credential_source(override.credential_source)
     base_url = override.base_url or _resolve_default_base_url(
         settings,
         provider=provider,
+        credential_source=credential_source,
     )
-    return ResolvedModelRoute(provider=provider, model=model, base_url=base_url)
+    return ResolvedModelRoute(
+        provider=provider,
+        model=model,
+        base_url=base_url,
+        credential_source=credential_source,
+    )
 
 
 def resolve_model_routes(
@@ -250,7 +307,12 @@ def resolve_model_routes(
             ResolvedModelRoute(
                 provider=provider,
                 model=legacy_override_model,
-                base_url=_resolve_default_base_url(settings, provider=provider),
+                base_url=_resolve_default_base_url(
+                    settings,
+                    provider=provider,
+                    credential_source="primary",
+                ),
+                credential_source="primary",
             )
         ]
 
@@ -258,7 +320,12 @@ def resolve_model_routes(
         ResolvedModelRoute(
             provider=default_provider,
             model=default_model,
-            base_url=_resolve_default_base_url(settings, provider=default_provider),
+            base_url=_resolve_default_base_url(
+                settings,
+                provider=default_provider,
+                credential_source="primary",
+            ),
+            credential_source="primary",
         )
     ]
 
@@ -337,7 +404,7 @@ def _build_openai_chat_model(
     openai_extra_options = _build_openai_extra_options(settings)
     return ChatOpenAI(
         model=route.model,
-        api_key=settings.openai_api_key,
+        api_key=_resolve_openai_api_key(settings, route=route),
         base_url=route.base_url,
         temperature=0,
         request_timeout=settings.llm_request_timeout_seconds,
@@ -375,7 +442,7 @@ def build_openai_client(
     if route.provider != "openai":
         raise ValueError("Only the openai provider can build a native OpenAI client.")
     return OpenAI(
-        api_key=settings.openai_api_key,
+        api_key=_resolve_openai_api_key(settings, route=route),
         base_url=route.base_url,
         timeout=settings.llm_request_timeout_seconds,
         max_retries=settings.llm_max_retries,
@@ -473,6 +540,7 @@ def _build_chat_model(
         requested_provider=settings.llm_provider,
         resolved_provider=route.provider,
         model=route.model,
+        credential_source=route.credential_source,
         operation_name=operation_name,
         model_role=model_role,
         base_url=route.base_url,
