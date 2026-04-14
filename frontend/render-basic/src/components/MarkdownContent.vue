@@ -13,6 +13,7 @@ import MarkdownIt from "markdown-it";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 
 import { typesetElement } from "../composables/useMathJax";
+import CitationFaqContent from "./CitationFaqContent.vue";
 import type { ViewerCitationSource } from "../types";
 
 const props = defineProps<{
@@ -268,6 +269,13 @@ const activeCitationSource = computed<ViewerCitationSource | null>(() => {
     return null;
   }
   return citationSourceLookup.value[citeId] ?? null;
+});
+const activeFaqPayload = computed(() => {
+  const payload = activeCitationSource.value?.structured_payload;
+  if (!payload || payload.kind !== "faq") {
+    return null;
+  }
+  return payload;
 });
 const activeCitationSourceHtml = computed(() => {
   const markdownSource =
@@ -563,7 +571,14 @@ onUnmounted(() => {
           <span>source_tag: {{ activeCitationSource?.source_tag || "none" }}</span>
           <span>content_type: {{ activeCitationSource?.content_type || "none" }}</span>
         </div>
-        <p class="inline-cite-panel-preview">
+        <template v-if="activeFaqPayload">
+          <div class="inline-cite-panel-preview faq-preview">
+            <span class="inline-cite-panel-preview-label">FAQ 问题</span>
+            <p>{{ activeFaqPayload.question }}</p>
+            <small>点击固定打开后可展开答案。</small>
+          </div>
+        </template>
+        <p v-else class="inline-cite-panel-preview">
           {{ activeCitationSource?.preview_text || "未找到该 cite 的来源详情。" }}
         </p>
       </div>
@@ -602,7 +617,12 @@ onUnmounted(() => {
             <span>content_type: {{ activeCitationSource?.content_type || "none" }}</span>
           </div>
           <div class="inline-cite-modal-content">
-            <article class="markdown-content inline-cite-modal-markdown" v-html="activeCitationSourceHtml"></article>
+            <CitationFaqContent v-if="activeFaqPayload" :payload="activeFaqPayload" />
+            <article
+              v-else
+              class="markdown-content inline-cite-modal-markdown"
+              v-html="activeCitationSourceHtml"
+            ></article>
           </div>
         </div>
       </div>

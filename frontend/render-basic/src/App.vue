@@ -11,6 +11,7 @@ import { computed, onMounted, ref } from "vue";
 
 import { fetchMaterialSummaries, fetchViewerMaterial } from "./api";
 import MarkdownContent from "./components/MarkdownContent.vue";
+import SlideTextContent from "./components/SlideTextContent.vue";
 import type { ViewerMaterial, ViewerMaterialSummary, ViewerSlide } from "./types";
 
 const materials = ref<ViewerMaterialSummary[]>([]);
@@ -117,6 +118,20 @@ function openSlidePreview(slide: ViewerSlide): void {
  */
 function closeSlidePreview(): void {
   previewingSlide.value = null;
+}
+
+/**
+ * 作用：
+ *   按统一优先级解析 slide 应展示的正文，避免侧栏与预览弹层出现不同的文本来源。
+ *
+ * 关键输入输出：
+ *   输入为单个 `ViewerSlide`；输出为优先使用 `vlm_summary`、回退到 `extracted_text` 的展示文本。
+ *
+ * 调用场景：
+ *   Slides 侧栏卡片和 slide 预览弹层都通过这里选择最终显示内容。
+ */
+function getSlideDisplayText(slide: ViewerSlide): string {
+  return slide.vlm_summary || slide.extracted_text || "暂无摘要";
 }
 
 /**
@@ -444,41 +459,6 @@ onMounted(() => {
 
     <aside class="right-panel">
       <div v-if="activePeriod" class="panel-block">
-        <p class="panel-label">Slides</p>
-        <button
-          v-for="slide in activePeriod.slides"
-          :key="slide.slide_instance_id"
-          class="slide-card"
-          :class="{ active: slide.slide_instance_id === selectedSlideInstanceId }"
-          @click="selectedSlideInstanceId = slide.slide_instance_id"
-        >
-          <img
-            v-if="slide.image_url"
-            :src="slide.image_url"
-            :alt="`slide ${slide.page_index}`"
-            class="slide-thumb"
-            loading="lazy"
-            @click.stop="openSlidePreview(slide)"
-          />
-          <div class="slide-body">
-            <strong>第 {{ slide.page_index }} 页</strong>
-            <span class="slide-meta">{{ slide.slide_type }} / {{ slide.visual_content_type }}</span>
-            <p>{{ slide.vlm_summary || slide.extracted_text || "暂无摘要" }}</p>
-          </div>
-        </button>
-      </div>
-
-      <div v-if="currentMaterial" class="panel-block">
-        <p class="panel-label">Metadata</p>
-        <dl class="meta-list">
-          <div v-for="(value, key) in currentMaterial.source_coverage" :key="key">
-            <dt>{{ key }}</dt>
-            <dd>{{ value }}</dd>
-          </div>
-        </dl>
-      </div>
-
-      <div v-if="activePeriod" class="panel-block">
         <p class="panel-label">Period Metadata</p>
         <dl class="meta-list">
           <div>
@@ -499,6 +479,41 @@ onMounted(() => {
           {{ activePeriod.metadata.duration_estimation_method }}
         </p>
         <p v-else class="meta-note">当前产物尚未提供 period metadata。</p>
+      </div>
+
+      <div v-if="activePeriod" class="panel-block">
+        <p class="panel-label">Slides</p>
+        <button
+          v-for="slide in activePeriod.slides"
+          :key="slide.slide_instance_id"
+          class="slide-card"
+          :class="{ active: slide.slide_instance_id === selectedSlideInstanceId }"
+          @click="selectedSlideInstanceId = slide.slide_instance_id"
+        >
+          <img
+            v-if="slide.image_url"
+            :src="slide.image_url"
+            :alt="`slide ${slide.page_index}`"
+            class="slide-thumb"
+            loading="lazy"
+            @click.stop="openSlidePreview(slide)"
+          />
+          <div class="slide-body">
+            <strong>第 {{ slide.page_index }} 页</strong>
+            <span class="slide-meta">{{ slide.slide_type }} / {{ slide.visual_content_type }}</span>
+            <SlideTextContent :content="getSlideDisplayText(slide)" />
+          </div>
+        </button>
+      </div>
+
+      <div v-if="currentMaterial" class="panel-block">
+        <p class="panel-label">Metadata</p>
+        <dl class="meta-list">
+          <div v-for="(value, key) in currentMaterial.source_coverage" :key="key">
+            <dt>{{ key }}</dt>
+            <dd>{{ value }}</dd>
+          </div>
+        </dl>
       </div>
     </aside>
 
@@ -525,9 +540,9 @@ onMounted(() => {
           :alt="`slide ${previewingSlide.page_index}`"
           class="preview-image"
         />
-        <p class="preview-summary">
-          {{ previewingSlide.vlm_summary || previewingSlide.extracted_text || "暂无摘要" }}
-        </p>
+        <div class="preview-summary">
+          <SlideTextContent :content="getSlideDisplayText(previewingSlide)" />
+        </div>
       </div>
     </div>
   </div>

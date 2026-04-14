@@ -226,6 +226,54 @@ def build_strategy_execution_prompt(
 """.strip()
 
 
+def build_faq_strategy_execution_prompt(
+    *,
+    strategy_name: str,
+    description: str,
+    applicability_hint: str,
+    source_tag: str,
+    task_instruction: str,
+    context: SinglePeriodStrategyContext,
+    style_instruction: str = "",
+) -> str:
+    """构造 FAQ 策略的结构化问答 prompt。"""
+
+    available_parts = ["period 摘要", "chunk 摘要"]
+    if context.period.slide_units:
+        available_parts.append("课件参考")
+    if context.raw_transcript:
+        available_parts.append("原始字幕")
+    available_inputs = "、".join(available_parts)
+    writing_style_block = render_writing_style_requirements(style_instruction)
+    context_block = render_single_period_context(context)
+    return f"""
+你是一名大学课程教学内容专家。你需要站在学生视角，为当前 period 预设最真实、最容易卡住学生的问题，并给出完整答案。
+
+## 当前策略
+- name: {strategy_name}
+- source_tag: {source_tag}
+- description: {description}
+- applicability_hint: {applicability_hint}
+
+## 任务要求
+{task_instruction}
+
+## 输出要求
+1. 以{available_inputs}为核心素材生成 1 到 8 个 FAQ fragments，每个 fragment 只包含一个问题和对应答案。
+2. `content_type` 使用中文短语描述当前问答主题，例如“概念辨析问答”“公式理解问答”。
+3. `question` 只写问题本身，不要包含 `Q1`、Markdown 标题或“问题：”前缀。
+4. `answer` 使用 Markdown，内容要详尽、有层次，可以使用列表、小标题和公式。
+5. `answer` 需要先解释直觉理解，再补充更严谨的专业说明；如果涉及误区，也要明确指出。
+6. 如果涉及公式，必须使用 MathJax 定界符 `\\(...\\)`、`\\[...\\]` 或 `$$...$$`；禁止把公式放进 ```markdown```、```tex``` 或其他 fenced code block。
+7. 不要在答案中解释“这是 FAQ 策略产出”，只回答问题本身。
+
+{writing_style_block}
+
+## 上下文
+{context_block}
+""".strip()
+
+
 def build_raw_material_restatement_prompt(
     *,
     context: SinglePeriodStrategyContext,

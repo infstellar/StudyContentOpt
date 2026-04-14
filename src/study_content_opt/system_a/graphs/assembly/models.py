@@ -131,6 +131,26 @@ class StrategyPlan(BaseModel):
     global_strategy_names: list[str] = Field(default_factory=list)
 
 
+class FAQStructuredPayload(BaseModel):
+    """FAQ 结构化载荷对象。
+
+    作用：
+        为 FAQ 这类交互式策略提供稳定的机器可读问答结构，
+        便于 viewer 在 cite companion 中直接渲染问题和答案。
+
+    调用场景：
+        FAQ 策略执行完成后写入 `StrategyFragment.structured_payload`，
+        viewer DTO 适配层再把该结构透传给前端。
+    """
+
+    kind: Literal["faq"] = "faq"
+    question: str
+    answer: str
+
+
+StructuredPayload = FAQStructuredPayload
+
+
 class StrategyFragment(BaseModel):
     """策略片段对象。
 
@@ -147,6 +167,7 @@ class StrategyFragment(BaseModel):
     content_type: str
     source_tag: str | None = None
     content: str
+    structured_payload: StructuredPayload | None = None
 
 
 class CitationSpan(BaseModel):

@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import base64
 from abc import ABC, abstractmethod
+from typing import Any
 from typing import Protocol, runtime_checkable
 
 from langchain_core.messages import HumanMessage
 from loguru import logger
+from pydantic import BaseModel
 
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import SlideVisualContentType
@@ -87,6 +89,54 @@ class BaseLLMTeachingStrategy(ABC):
     def build_task_instruction(self) -> str:
         """返回当前策略的专属任务说明。"""
 
+    def build_prompt(self, context: StrategyContext) -> str:
+        """构造当前策略的执行 prompt。"""
+
+        return build_strategy_execution_prompt(
+            strategy_name=self.name,
+            description=self.description,
+            applicability_hint=self.applicability_hint,
+            source_tag=self.source_tag,
+            task_instruction=self.build_task_instruction(),
+            context=context,
+            style_instruction=self.settings.llm_writing_style_prompt,
+        )
+
+    def get_response_schema(self) -> type[BaseModel]:
+        """返回当前策略使用的结构化响应 schema。"""
+
+        return LLMStrategyFragmentResponse
+
+    def build_fragments_from_response(
+        self,
+        response: Any,
+        *,
+        period_id: str | None,
+    ) -> list[StrategyFragment]:
+        """把结构化响应转换成通用策略片段列表。"""
+
+        fragments: list[StrategyFragment] = []
+        for item in response.fragments:
+            content = item.content.strip()
+            if not content:
+                logger.info(
+                    "Skipping empty strategy fragment",
+                    strategy_name=self.name,
+                    period_id=period_id,
+                    content_type=item.content_type,
+                )
+                continue
+            fragments.append(
+                StrategyFragment(
+                    strategy_name=self.name,
+                    period_id=period_id,
+                    content_type=item.content_type.strip() or self.name,
+                    source_tag=self.source_tag,
+                    content=content,
+                )
+            )
+        return fragments
+
     def run(self, context: StrategyContext) -> list[StrategyFragment]:
         """执行基于 LLM 的教学策略。"""
 
@@ -97,15 +147,7 @@ class BaseLLMTeachingStrategy(ABC):
         if self.input_scope == "all_periods" and not isinstance(context, AllPeriodsStrategyContext):
             raise TypeError(f"{self.name} requires AllPeriodsStrategyContext.")
 
-        prompt = build_strategy_execution_prompt(
-            strategy_name=self.name,
-            description=self.description,
-            applicability_hint=self.applicability_hint,
-            source_tag=self.source_tag,
-            task_instruction=self.build_task_instruction(),
-            context=context,
-            style_instruction=self.settings.llm_writing_style_prompt,
-        )
+        prompt = self.build_prompt(context)
         period_id = (
             context.period.period_id
             if isinstance(context, SinglePeriodStrategyContext)
@@ -183,7 +225,7 @@ class BaseLLMTeachingStrategy(ABC):
             )
             result = invoke_structured_output_with_cache(
                 settings=self.settings,
-                schema=LLMStrategyFragmentResponse,
+                schema=self.get_response_schema(),
                 model_factory=build_vision_model,
                 invoke_input=[HumanMessage(content=content_blocks)],
                 operation_name=f"strategy_execution_vision_{self.name}",
@@ -210,7 +252,7 @@ class BaseLLMTeachingStrategy(ABC):
             )
             result = invoke_structured_output_with_cache(
                 settings=self.settings,
-                schema=LLMStrategyFragmentResponse,
+                schema=self.get_response_schema(),
                 model_factory=build_text_model,
                 invoke_input=prompt,
                 operation_name=f"strategy_execution_text_{self.name}",
@@ -225,28 +267,9 @@ class BaseLLMTeachingStrategy(ABC):
             "Received strategy model response",
             strategy_name=self.name,
             period_id=period_id,
-            raw_fragment_count=len(result.fragments),
+            raw_fragment_count=len(getattr(result, "fragments", [])),
         )
-        fragments: list[StrategyFragment] = []
-        for item in result.fragments:
-            content = item.content.strip()
-            if not content:
-                logger.info(
-                    "Skipping empty strategy fragment",
-                    strategy_name=self.name,
-                    period_id=period_id,
-                    content_type=item.content_type,
-                )
-                continue
-            fragments.append(
-                StrategyFragment(
-                    strategy_name=self.name,
-                    period_id=period_id,
-                    content_type=item.content_type.strip() or self.name,
-                    source_tag=self.source_tag,
-                    content=content,
-                )
-            )
+        fragments = self.build_fragments_from_response(result, period_id=period_id)
         logger.info(
             "Completed strategy execution",
             strategy_name=self.name,

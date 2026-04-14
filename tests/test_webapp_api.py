@@ -22,6 +22,7 @@ def _write_sample_material(
     *,
     include_dirty_math: bool = False,
     include_period_metadata: bool = False,
+    include_faq_structured_payload: bool = False,
 ) -> None:
     """写入一份最小学习材料样例。
 
@@ -45,8 +46,14 @@ def _write_sample_material(
     source_pdf.parent.mkdir(parents=True, exist_ok=True)
     source_pdf.write_bytes(b"%PDF-1.4\n")
     fragment_content = "测试正文。"
+    fragment_payload: dict[str, object] | None = None
+    fragment_strategy_name = "statement"
+    fragment_source_tag = "raw_material_restatement"
+    fragment_content_type = "原始课程资料重述"
     section_content = "### 原始课程资料重述\n\n测试正文。"
     section_content_with_cite = "### 原始课程资料重述\n\n测试正文。[cite:F0001]"
+    slide_extracted_text = "Test slide text"
+    slide_vlm_summary = "测试用 slide 摘要。"
     if include_dirty_math:
         fragment_content = (
             "页面给出 \x07u_r 和 \x07u_θ 的时间导数关系。\n\n"
@@ -68,6 +75,29 @@ def _write_sample_material(
             "```\n\n"
             "解释文字。[cite:F0001]"
         )
+        slide_extracted_text = (
+            "```markdown\n"
+            "\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n"
+            "```"
+        )
+        slide_vlm_summary = (
+            "页面给出 \x07u_r 和 \x07u_θ 的时间导数关系。\n\n"
+            "```markdown\n"
+            "\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n"
+            "```"
+        )
+    if include_faq_structured_payload:
+        fragment_strategy_name = "faq"
+        fragment_source_tag = "faq"
+        fragment_content_type = "概念辨析问答"
+        fragment_content = "### 问题\n\n什么是自由度？\n\n### 回答\n\n自由度表示描述系统状态所需的独立变量个数。"
+        fragment_payload = {
+            "kind": "faq",
+            "question": "什么是自由度？",
+            "answer": "自由度表示描述系统状态所需的独立变量个数。",
+        }
+        section_content = "### 自由度说明\n\n阅读这里的解释。"
+        section_content_with_cite = "### 自由度说明\n\n阅读这里的解释。[cite:F0001]"
     material_payload = {
         "material_id": "material_test",
         "title": "Viewer Sample Material",
@@ -91,8 +121,8 @@ def _write_sample_material(
                             "end_ts_optional": 60.0,
                             "source_path": "courses/sample.pdf",
                             "image_path": ".cache/slide_0001.png",
-                            "extracted_text": "Test slide text",
-                            "vlm_summary": "测试用 slide 摘要。",
+                            "extracted_text": slide_extracted_text,
+                            "vlm_summary": slide_vlm_summary,
                             "visual_entities": ["entity_a"],
                             "formula_notes": ["E=mc^2"],
                             "slide_type": "summary",
@@ -107,17 +137,20 @@ def _write_sample_material(
             "chunks": [],
         },
         "strategy_plan": {
-            "period_strategy_map": {"period_001": ["statement"]},
+            "period_strategy_map": {
+                "period_001": [fragment_strategy_name],
+            },
             "global_strategy_names": [],
         },
         "fragments": [
             {
                 "cite_id": "F0001",
-                "strategy_name": "statement",
+                "strategy_name": fragment_strategy_name,
                 "period_id": "period_001",
-                "content_type": "原始课程资料重述",
-                "source_tag": "raw_material_restatement",
+                "content_type": fragment_content_type,
+                "source_tag": fragment_source_tag,
                 "content": fragment_content,
+                "structured_payload": fragment_payload,
             }
         ],
         "sections": [
@@ -129,13 +162,13 @@ def _write_sample_material(
                 "content": section_content,
                 "content_with_cite": section_content_with_cite,
                 "fused": False,
-                "source_strategy": "statement",
-                "source_tag": "raw_material_restatement",
-                "content_type": "原始课程资料重述",
+                "source_strategy": fragment_strategy_name,
+                "source_tag": fragment_source_tag,
+                "content_type": fragment_content_type,
                 "citation_spans": [{"start": 13, "end": 18, "cite_ids": ["F0001"]}],
                 "source_fragment_ids": ["F0001"],
-                "source_strategies": ["statement"],
-                "source_tags": ["raw_material_restatement"],
+                "source_strategies": [fragment_strategy_name],
+                "source_tags": [fragment_source_tag],
             }
         ],
         "source_coverage": {
@@ -236,6 +269,25 @@ def test_get_viewer_material_includes_period_metadata_metrics(tmp_path: Path) ->
     }
 
 
+def test_get_viewer_material_includes_structured_faq_citation_source(tmp_path: Path) -> None:
+    """材料详情接口应把 FAQ cite source 的结构化载荷一并透传给前端。"""
+
+    _write_sample_material(tmp_path, include_faq_structured_payload=True)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    citation_source = response.json()["periods"][0]["sections"][0]["citation_sources"][0]
+    assert citation_source["strategy_name"] == "faq"
+    assert citation_source["source_tag"] == "faq"
+    assert citation_source["structured_payload"] == {
+        "kind": "faq",
+        "question": "什么是自由度？",
+        "answer": "自由度表示描述系统状态所需的独立变量个数。",
+    }
+
+
 def test_get_viewer_material_sanitizes_historical_math_markup(tmp_path: Path) -> None:
     """材料详情接口应兼容历史产物中的控制字符和公式 code fence。"""
 
@@ -255,6 +307,28 @@ def test_get_viewer_material_sanitizes_historical_math_markup(tmp_path: Path) ->
     ]
     assert "\u0007" not in citation_source["full_text"]
     assert "```markdown" not in citation_source["full_text"]
+
+
+def test_get_viewer_material_sanitizes_slide_text_for_formula_rendering(tmp_path: Path) -> None:
+    """材料详情接口应在 slide DTO 输出前清洗摘要与提取文本。"""
+
+    _write_sample_material(tmp_path, include_dirty_math=True)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    payload = response.json()
+    slide = payload["periods"][0]["slides"][0]
+    assert "\u0007" not in slide["vlm_summary"]
+    assert "```markdown" not in slide["vlm_summary"]
+    assert "\\[\n\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n\\]" in slide[
+        "vlm_summary"
+    ]
+    assert "```markdown" not in slide["extracted_text"]
+    assert "\\[\n\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n\\]" in slide[
+        "extracted_text"
+    ]
 
 
 def test_get_asset_serves_project_file(tmp_path: Path) -> None:

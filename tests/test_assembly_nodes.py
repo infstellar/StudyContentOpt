@@ -54,6 +54,7 @@ from study_content_opt.system_a.graphs.assembly.prompts import (
 )
 from study_content_opt.system_a.graphs.assembly.schemas import (
     LLMComposedSectionResponse,
+    LLMFAQStrategyFragmentResponse,
     LLMPeriodStrategyAssignment,
     LLMRawMaterialRestatementResponse,
     LLMStrategyFragmentResponse,
@@ -64,6 +65,7 @@ from study_content_opt.system_a.graphs.assembly.strategies.registry import (
     StrategyRegistry,
     build_default_strategy_registry,
 )
+from study_content_opt.system_a.graphs.assembly.strategies.faq import FAQStrategy
 from study_content_opt.system_a.graphs.assembly.strategies.raw_material_restatement import (
     RawMaterialRestatementStrategy,
 )
@@ -1293,3 +1295,51 @@ def test_compose_within_period_fragments_discards_malformed_structured_output(
     assert sections[0].content == "第一段解释内容。"
     assert sections[1].content == "第二段补充内容。"
     assert any("discarded this response" in item for item in issues)
+
+
+def test_faq_strategy_emits_structured_payload_and_synthesized_content(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """FAQ 策略应输出单条结构化问答，并由程序合成兼容 Markdown。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    chunks = [item for item in _build_chunks() if item.period_id == period.period_id]
+    subtitles = _build_subtitles()
+    subtitle_lookup = {item.subtitle_id: item for item in subtitles}
+    context = build_single_period_context(
+        period=period,
+        chunks=chunks,
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+
+    def _fake_invoke(**kwargs):
+        return LLMFAQStrategyFragmentResponse(
+            fragments=[
+                {
+                    "content_type": "概念辨析问答",
+                    "question": "什么是自由度？",
+                    "answer": "自由度表示描述系统状态所需的独立变量个数。",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.strategies.base.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    fragments = FAQStrategy(settings).run(context)
+
+    assert len(fragments) == 1
+    assert fragments[0].structured_payload is not None
+    assert fragments[0].structured_payload.model_dump(mode="json") == {
+        "kind": "faq",
+        "question": "什么是自由度？",
+        "answer": "自由度表示描述系统状态所需的独立变量个数。",
+    }
+    assert "什么是自由度？" in fragments[0].content
+    assert "自由度表示描述系统状态所需的独立变量个数。" in fragments[0].content

@@ -10,6 +10,20 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+from study_content_opt.system_a.graphs.assembly.models import (
+    FAQStructuredPayload,
+    SinglePeriodStrategyContext,
+    StrategyContext,
+    StrategyFragment,
+)
+from study_content_opt.system_a.graphs.assembly.prompts import (
+    build_faq_strategy_execution_prompt,
+)
+from study_content_opt.system_a.graphs.assembly.schemas import (
+    LLMFAQStrategyFragmentResponse,
+)
 from study_content_opt.system_a.graphs.assembly.strategies.base import BaseLLMTeachingStrategy
 
 
@@ -45,3 +59,57 @@ class FAQStrategy(BaseLLMTeachingStrategy):
 4. 问题之间可以有递进关系，从基础到深入。
 5. 以 Q&A 的形式组织，每个问答对作为一个独立的内容块。
 """.strip()
+
+    def build_prompt(self, context: StrategyContext) -> str:
+        """构造 FAQ 策略的结构化问答 prompt。"""
+
+        if not isinstance(context, SinglePeriodStrategyContext):
+            raise TypeError(f"{self.name} requires SinglePeriodStrategyContext.")
+        return build_faq_strategy_execution_prompt(
+            strategy_name=self.name,
+            description=self.description,
+            applicability_hint=self.applicability_hint,
+            source_tag=self.source_tag,
+            task_instruction=self.build_task_instruction(),
+            context=context,
+            style_instruction=self.settings.llm_writing_style_prompt,
+        )
+
+    def get_response_schema(self) -> type[LLMFAQStrategyFragmentResponse]:
+        """返回 FAQ 策略使用的专用结构化 schema。"""
+
+        return LLMFAQStrategyFragmentResponse
+
+    def build_fragments_from_response(
+        self,
+        response: Any,
+        *,
+        period_id: str | None,
+    ) -> list[StrategyFragment]:
+        """把 FAQ 结构化问答结果转换为通用策略片段。"""
+
+        fragments: list[StrategyFragment] = []
+        for item in response.fragments:
+            question = item.question.strip()
+            answer = item.answer.strip()
+            if not question or not answer:
+                continue
+            fragments.append(
+                StrategyFragment(
+                    strategy_name=self.name,
+                    period_id=period_id,
+                    content_type=item.content_type.strip() or self.name,
+                    source_tag=self.source_tag,
+                    content=self._synthesize_content(question=question, answer=answer),
+                    structured_payload=FAQStructuredPayload(
+                        question=question,
+                        answer=answer,
+                    ),
+                )
+            )
+        return fragments
+
+    def _synthesize_content(self, *, question: str, answer: str) -> str:
+        """基于结构化问答稳定合成兼容 Markdown 文本。"""
+
+        return f"### 问题\n\n{question}\n\n### 回答\n\n{answer}".strip()

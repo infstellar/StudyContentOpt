@@ -43,6 +43,20 @@ class LLMStrategyFragmentResponse(BaseModel):
     fragments: list[LLMStrategyFragmentItem] = Field(default_factory=list)
 
 
+class LLMFAQStrategyFragmentItem(BaseModel):
+    """FAQ 单个问答片段项。"""
+
+    content_type: str
+    question: str
+    answer: str
+
+
+class LLMFAQStrategyFragmentResponse(BaseModel):
+    """FAQ 策略执行结果。"""
+
+    fragments: list[LLMFAQStrategyFragmentItem] = Field(default_factory=list)
+
+
 class LLMComposedSectionItem(BaseModel):
     """单个融合段落项。"""
 

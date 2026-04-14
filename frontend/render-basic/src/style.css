@@ -353,6 +353,24 @@ button {
   line-height: 1.75;
 }
 
+.inline-cite-panel-preview.faq-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.inline-cite-panel-preview.faq-preview p,
+.inline-cite-panel-preview.faq-preview small {
+  margin: 0;
+}
+
+.inline-cite-panel-preview-label {
+  color: #33557f;
+  font-size: 0.8rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
 .inline-cite-modal-overlay {
   position: fixed;
   inset: 0;
@@ -406,6 +424,57 @@ button {
 
 .inline-cite-modal-markdown :is(h1, h2, h3, h4) {
   margin-top: 0;
+}
+
+.citation-faq-content {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.citation-faq-block,
+.citation-faq-answer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border: 1px solid rgba(35, 82, 160, 0.12);
+  border-radius: 18px;
+  background: linear-gradient(180deg, #f8fbff 0%, #f2f7ff 100%);
+}
+
+.citation-faq-label {
+  color: #47658f;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.citation-faq-question {
+  margin: 0;
+  color: #15355f;
+  font-size: 1.05rem;
+  line-height: 1.7;
+  font-weight: 600;
+}
+
+.citation-faq-toggle {
+  align-self: flex-start;
+  padding: 9px 14px;
+  border: 1px solid rgba(32, 93, 193, 0.16);
+  border-radius: 999px;
+  background: #eef4ff;
+  color: #1c4f93;
+  font-size: 0.92rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.citation-faq-toggle:hover,
+.citation-faq-toggle:focus-visible {
+  background: #e4eeff;
+  outline: none;
 }
 
 .markdown-content .inline-cite-popover-title {
@@ -463,6 +532,38 @@ button {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.slide-text-content {
+  color: #304156;
+  font-size: 0.92rem;
+  line-height: 1.55;
+}
+
+.slide-text-content :is(p, ul, ol, pre, blockquote) {
+  margin: 0;
+}
+
+.slide-text-content :is(p, li) {
+  color: inherit;
+}
+
+.slide-text-content :is(p + p, p + ul, p + ol, p + pre, pre + p, ul + p, ol + p, blockquote + p) {
+  margin-top: 0.45rem;
+}
+
+.slide-text-content pre {
+  overflow-x: auto;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(21, 32, 51, 0.06);
+  font-size: 0.82rem;
+}
+
+.slide-text-content :is(h1, h2, h3, h4) {
+  margin: 0;
+  color: #17355e;
+  font-size: 0.95rem;
 }
 
 .slide-meta {
@@ -542,6 +643,11 @@ button {
 .preview-summary {
   margin: 14px 0 0;
   color: #304156;
+}
+
+.preview-summary .slide-text-content {
+  font-size: 1rem;
+  line-height: 1.7;
 }
 
 @media (max-width: 1120px) {

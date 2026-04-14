@@ -30,6 +30,12 @@ export interface ViewerCitationSpan {
   cite_ids: string[];
 }
 
+export interface ViewerFaqStructuredPayload {
+  kind: "faq";
+  question: string;
+  answer: string;
+}
+
 export interface ViewerCitationSource {
   cite_id: string;
   strategy_name: string;
@@ -37,6 +43,7 @@ export interface ViewerCitationSource {
   content_type?: string | null;
   preview_text: string;
   full_text: string;
+  structured_payload?: ViewerFaqStructuredPayload | null;
 }
 
 export interface ViewerSection {

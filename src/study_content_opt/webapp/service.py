@@ -25,6 +25,7 @@ from study_content_opt.webapp.models import (
     InteractionContext,
     ViewerCitationSpan,
     ViewerCitationSource,
+    ViewerFAQStructuredPayload,
     ViewerMaterial,
     ViewerMaterialSummary,
     ViewerPeriodMetadata,
@@ -301,6 +302,7 @@ class ArtifactMaterialService:
                     content_type=fragment.content_type,
                     preview_text=self._build_preview_text(sanitized_full_text),
                     full_text=sanitized_full_text,
+                    structured_payload=self._build_viewer_structured_payload(fragment),
                 )
             )
         return ViewerSection(
@@ -353,6 +355,21 @@ class ArtifactMaterialService:
             return normalized
         return normalized[:137].rstrip() + "..."
 
+    def _build_viewer_structured_payload(
+        self,
+        fragment: StrategyFragment,
+    ) -> ViewerFAQStructuredPayload | None:
+        """把通用策略片段中的结构化载荷映射为 viewer DTO。"""
+
+        payload = fragment.structured_payload
+        if payload is None:
+            return None
+        if payload.kind == "faq":
+            return ViewerFAQStructuredPayload.model_validate(
+                payload.model_dump(mode="json"),
+            )
+        return None
+
     def _build_viewer_slide(
         self,
         *,
@@ -361,7 +378,19 @@ class ArtifactMaterialService:
         slide_index: int,
         slide_unit,
     ) -> ViewerSlide:
-        """把原始 slide 转换为 viewer slide。"""
+        """把原始 slide 转换为 viewer slide。
+
+        作用：
+            为 slide 侧栏和预览弹层输出可直接消费的 viewer DTO，
+            并在输出前复用正文同源的 Markdown 兼容清洗规则。
+
+        关键输入输出：
+            输入为当前 period 上下文和单个 `slide_unit`；
+            输出为已经补齐资源 URL、交互上下文和可渲染文本字段的 `ViewerSlide`。
+
+        调用场景：
+            `build_material_detail()` 在组织每个 period 的 `slides[]` 列表时调用。
+        """
 
         slide_instance_id = f"{period_id}:{slide_unit.slide_id}:{slide_index}"
         return ViewerSlide(
@@ -373,8 +402,8 @@ class ArtifactMaterialService:
             source_file_url=self._build_asset_url(slide_unit.source_path),
             slide_type=slide_unit.slide_type,
             visual_content_type=str(slide_unit.visual_content_type),
-            extracted_text=slide_unit.extracted_text,
-            vlm_summary=slide_unit.vlm_summary,
+            extracted_text=sanitize_markdown_text(slide_unit.extracted_text),
+            vlm_summary=sanitize_markdown_text(slide_unit.vlm_summary),
             visual_entities=list(slide_unit.visual_entities),
             formula_notes=list(slide_unit.formula_notes),
             interaction_context=InteractionContext(

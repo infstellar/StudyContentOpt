@@ -66,6 +66,25 @@ class ViewerCitationSpan(BaseModel):
     cite_ids: list[str] = Field(default_factory=list)
 
 
+class ViewerFAQStructuredPayload(BaseModel):
+    """viewer FAQ 结构化载荷对象。
+
+    作用：
+        为 cite companion 中的 FAQ 组件提供稳定的交互字段，
+        避免前端从 Markdown 文本里逆向解析问题和答案。
+
+    调用场景：
+        FAQ 类型的 `ViewerCitationSource` 会附带该对象。
+    """
+
+    kind: Literal["faq"]
+    question: str
+    answer: str
+
+
+ViewerStructuredPayload = ViewerFAQStructuredPayload
+
+
 class ViewerCitationSource(BaseModel):
     """viewer 单条引用来源对象。
 
@@ -83,6 +102,7 @@ class ViewerCitationSource(BaseModel):
     content_type: str | None = None
     preview_text: str
     full_text: str
+    structured_payload: ViewerStructuredPayload | None = None
 
 
 class ViewerSection(BaseModel):
