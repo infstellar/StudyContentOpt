@@ -185,6 +185,59 @@ class StrategySlideProvenance(BaseModel):
     page_index: int
     vlm_summary: str = ""
     extracted_text: str = ""
+    visual_entities: list[str] = Field(default_factory=list)
+    formula_notes: list[str] = Field(default_factory=list)
+
+
+class RawMaterialSubtitleExplanation(BaseModel):
+    """原始字幕解释单元对象。
+
+    作用：
+        为单条原始字幕补充稳定的解释文本或 omission 原因，
+        作为原始资料解释层中最小的可引用单元。
+
+    调用场景：
+        原始资料解释层生成后写入 `RawMaterialPeriodExplanation.subtitle_explanations`，
+        viewer 在 cite companion 中按 `subtitle_id` 读取该对象。
+    """
+
+    subtitle_id: str
+    start_ts: float
+    end_ts: float
+    raw_text: str
+    explanation: str | None = None
+    omission_reason: str | None = None
+
+
+class RawMaterialPeriodExplanation(BaseModel):
+    """period 级原始资料解释对象。
+
+    作用：
+        聚合同一个 period 的字幕解释单元，并保存可直接展示的 companion 视图内容。
+
+    调用场景：
+        assembly 在落盘前把每个 period 的原始资料解释写入该对象，
+        viewer 详情接口再按 `period_id` 透传到前端。
+    """
+
+    period_id: str
+    subtitle_explanations: list[RawMaterialSubtitleExplanation] = Field(default_factory=list)
+    companion_content: str | None = None
+
+
+class RawMaterialExplanationLayer(BaseModel):
+    """原始资料解释层对象。
+
+    作用：
+        独立承载字幕 explanation units 与 period companion 视图输入，
+        与正文策略层、最终正文 section 和 period metadata 统计口径解耦。
+
+    调用场景：
+        `build_raw_material_explanation_layer()` 产出后写入图状态，
+        `render_artifacts()` 落盘到最终学习材料对象。
+    """
+
+    periods: list[RawMaterialPeriodExplanation] = Field(default_factory=list)
 
 
 class StrategyFragment(BaseModel):
@@ -291,6 +344,7 @@ class LearningMaterial(BaseModel):
     strategy_plan: StrategyPlan
     fragments: list[StrategyFragment] = Field(default_factory=list)
     sections: list[ComposedSection] = Field(default_factory=list)
+    raw_material_explanation_layer: RawMaterialExplanationLayer | None = None
     period_metadata: list[PeriodMetadata] = Field(default_factory=list)
     source_coverage: dict[str, int | float] = Field(default_factory=dict)
     generation_metadata: dict[str, str | int | float | bool] = Field(default_factory=dict)

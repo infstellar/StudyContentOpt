@@ -32,6 +32,7 @@ from study_content_opt.system_a.graphs.assembly.models import (
     ContentCore,
     LearningMaterial,
     PeriodMetadata,
+    RawMaterialExplanationLayer,
     SinglePeriodStrategyContext,
     StrategySlideProvenance,
     StrategyFragment,
@@ -41,6 +42,9 @@ from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
     sanitize_markdown_text,
 )
 from study_content_opt.system_a.graphs.assembly.orchestration import plan_strategies_with_llm
+from study_content_opt.system_a.graphs.assembly.strategies.raw_material_restatement import (
+    RawMaterialExplanationBuilder,
+)
 from study_content_opt.system_a.graphs.assembly.strategies.registry import (
     StrategyRegistry,
     build_default_strategy_registry,
@@ -136,6 +140,42 @@ def build_content_core(state: GraphState, _: AppSettings) -> GraphState:
         mounted_slide_count=mounted_slide_count,
     )
     return {"content_core": content_core}
+
+
+def build_raw_material_explanation_layer(
+    state: GraphState,
+    settings: AppSettings,
+) -> GraphState:
+    """构造独立于正文策略的原始资料解释层。
+
+    作用：
+        逐个 period 生成字幕 explanation units，并把 slide canonical semantics
+        组织进独立 companion 视图，避免这部分内容再伪装成正文策略片段。
+
+    关键输入输出：
+        输入为内容内核与原始字幕索引；输出为 `raw_material_explanation_layer`。
+
+    调用场景：
+        assembly 子图在策略编排前调用，作为 viewer 与 cite companion 的独立数据来源。
+    """
+
+    content_core = state["content_core"]
+    subtitle_lookup = {item.subtitle_id: item for item in state.get("subtitle_units", [])}
+    chunk_lookup = build_chunk_lookup(content_core.chunks)
+    builder = RawMaterialExplanationBuilder(settings)
+    explanations = []
+    for period in content_core.periods:
+        context = build_single_period_context(
+            period=period,
+            chunks=chunk_lookup.get(period.period_id, []),
+            subtitle_lookup=subtitle_lookup,
+            include_raw_transcript=True,
+            include_slide_images=False,
+        )
+        explanations.append(builder.build_period_explanation(context))
+    return {
+        "raw_material_explanation_layer": RawMaterialExplanationLayer(periods=explanations)
+    }
 
 
 def orchestrate_strategies(state: GraphState, settings: AppSettings) -> GraphState:
@@ -408,13 +448,6 @@ def _normalize_period_strategy_fragments(
     issues: list[str] = []
 
     for fragment in fragments:
-        if (
-            fragment.strategy_name == "raw_material_restatement"
-            or fragment.source_tag == "raw_material_restatement"
-        ):
-            normalized_fragments.append(fragment)
-            continue
-
         valid_subtitle_ids: list[str] = []
         valid_slide_ids: list[str] = []
         invalid_subtitle_ids = [
@@ -462,6 +495,8 @@ def _normalize_period_strategy_fragments(
                             page_index=slide_lookup[item].page_index,
                             vlm_summary=slide_lookup[item].vlm_summary,
                             extracted_text=slide_lookup[item].extracted_text,
+                            visual_entities=list(slide_lookup[item].visual_entities),
+                            formula_notes=list(slide_lookup[item].formula_notes),
                         )
                         for item in valid_slide_ids
                     ],
@@ -783,6 +818,7 @@ def render_artifacts(state: GraphState, _: AppSettings) -> GraphState:
         strategy_plan=state["strategy_plan"],
         fragments=state.get("strategy_fragments", []),
         sections=state.get("composed_sections", []),
+        raw_material_explanation_layer=state.get("raw_material_explanation_layer"),
         period_metadata=_build_period_metadata(state, _),
         source_coverage=_build_source_coverage(state),
         generation_metadata={

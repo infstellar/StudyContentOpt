@@ -117,6 +117,8 @@ describe("MarkdownContent cite companion", () => {
                 start_ts: 0,
                 end_ts: 12,
                 text: "第一条字幕",
+                explanation: "第一条字幕的解释。",
+                omission_reason: null,
               },
             ],
             source_slides: [
@@ -125,6 +127,8 @@ describe("MarkdownContent cite companion", () => {
                 page_index: 1,
                 vlm_summary: "第一页摘要",
                 extracted_text: "第一页文字",
+                visual_entities: [],
+                formula_notes: [],
               },
             ],
           },
@@ -143,6 +147,8 @@ describe("MarkdownContent cite companion", () => {
                 start_ts: 12,
                 end_ts: 24,
                 text: "第二条字幕",
+                explanation: "第二条字幕的解释。",
+                omission_reason: null,
               },
             ],
             source_slides: [
@@ -151,6 +157,8 @@ describe("MarkdownContent cite companion", () => {
                 page_index: 2,
                 vlm_summary: "第二页摘要",
                 extracted_text: "第二页文字",
+                visual_entities: [],
+                formula_notes: [],
               },
             ],
           },
@@ -164,6 +172,7 @@ describe("MarkdownContent cite companion", () => {
     await flushPromises();
 
     expect(document.body.textContent).toContain("第一条字幕");
+    expect(document.body.textContent).toContain("第一条字幕的解释。");
     expect(document.body.textContent).toContain("slide_0001");
     expect(document.body.textContent).not.toContain("第二条字幕");
     expect(document.body.textContent).not.toContain("slide_0002");

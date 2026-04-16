@@ -41,6 +41,8 @@ export interface ViewerCitationSubtitleSource {
   start_ts: number;
   end_ts: number;
   text: string;
+  explanation?: string | null;
+  omission_reason?: string | null;
 }
 
 export interface ViewerCitationSlideSource {
@@ -48,6 +50,16 @@ export interface ViewerCitationSlideSource {
   page_index: number;
   vlm_summary: string;
   extracted_text: string;
+  visual_entities: string[];
+  formula_notes: string[];
+}
+
+export interface ViewerCompanionBlock {
+  period_id: string;
+  title: string;
+  content: string;
+  renderer_type: string;
+  default_collapsed: boolean;
 }
 
 export interface ViewerCitationSource {
@@ -115,6 +127,7 @@ export interface ViewerPeriod {
   teaching_goal: string;
   topic_tags: string[];
   metadata?: ViewerPeriodMetadata | null;
+  companion_block?: ViewerCompanionBlock | null;
   sections: ViewerSection[];
   slides: ViewerSlide[];
 }

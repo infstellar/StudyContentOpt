@@ -23,7 +23,8 @@ def _write_sample_material(
     include_dirty_math: bool = False,
     include_period_metadata: bool = False,
     include_faq_structured_payload: bool = False,
-    include_fragment_provenance: bool = False,
+    include_fragment_provenance: bool = True,
+    include_explanation_layer: bool = True,
 ) -> None:
     """写入一份最小学习材料样例。
 
@@ -53,10 +54,10 @@ def _write_sample_material(
     fragment_source_subtitles: list[dict[str, object]] = []
     fragment_source_slides: list[dict[str, object]] = []
     fragment_strategy_name = "statement"
-    fragment_source_tag = "raw_material_restatement"
-    fragment_content_type = "原始课程资料重述"
-    section_content = "### 原始课程资料重述\n\n测试正文。"
-    section_content_with_cite = "### 原始课程资料重述\n\n测试正文。[cite:F0001]"
+    fragment_source_tag = "statement"
+    fragment_content_type = "基础陈述"
+    section_content = "### 基础陈述\n\n测试正文。"
+    section_content_with_cite = "### 基础陈述\n\n测试正文。[cite:F0001]"
     slide_extracted_text = "Test slide text"
     slide_vlm_summary = "测试用 slide 摘要。"
     if include_dirty_math:
@@ -211,6 +212,25 @@ def _write_sample_material(
             "section_count": 1,
         },
     }
+    if include_explanation_layer:
+        material_payload["raw_material_explanation_layer"] = {
+            "periods": [
+                {
+                    "period_id": "period_001",
+                    "subtitle_explanations": [
+                        {
+                            "subtitle_id": "sub_0001",
+                            "start_ts": 0.0,
+                            "end_ts": 12.0,
+                            "raw_text": "老师先定义自由度。",
+                            "explanation": "这里是在给“自由度”一个学生可理解的入口解释。",
+                            "omission_reason": None,
+                        }
+                    ],
+                    "companion_content": "### 原始资料解释\n\n这是独立 companion 视图。",
+                }
+            ]
+        }
     if include_period_metadata:
         material_payload["period_metadata"] = [
             {
@@ -265,16 +285,20 @@ def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
     assert payload["periods"][0]["slides"][0]["slide_instance_id"].startswith(
         "period_001:slide_0001"
     )
-    assert payload["periods"][0]["sections"][0]["renderer_type"] == "raw_material_restatement"
-    assert payload["periods"][0]["sections"][0]["default_collapsed"] is True
+    assert payload["periods"][0]["sections"][0]["renderer_type"] == "markdown_default"
+    assert payload["periods"][0]["sections"][0]["default_collapsed"] is False
     assert payload["periods"][0]["sections"][0]["content_with_cite"].endswith("[cite:F0001]")
     assert payload["periods"][0]["sections"][0]["source_fragment_ids"] == ["F0001"]
-    assert payload["periods"][0]["sections"][0]["source_tags"] == ["raw_material_restatement"]
+    assert payload["periods"][0]["sections"][0]["source_tags"] == ["statement"]
+    assert payload["periods"][0]["companion_block"]["content"] == "### 原始资料解释\n\n这是独立 companion 视图。"
     assert payload["periods"][0]["sections"][0]["citation_sources"][0]["cite_id"] == "F0001"
     assert (
         payload["periods"][0]["sections"][0]["citation_sources"][0]["strategy_name"] == "statement"
     )
     assert payload["periods"][0]["sections"][0]["citation_sources"][0]["full_text"] == "测试正文。"
+    assert payload["periods"][0]["sections"][0]["citation_sources"][0]["source_subtitles"][0][
+        "explanation"
+    ] == "这里是在给“自由度”一个学生可理解的入口解释。"
 
 
 def test_get_viewer_material_includes_period_metadata_metrics(tmp_path: Path) -> None:
@@ -334,6 +358,8 @@ def test_get_viewer_material_includes_fragment_provenance_details(tmp_path: Path
             "start_ts": 0.0,
             "end_ts": 12.0,
             "text": "老师先定义自由度。",
+            "explanation": "这里是在给“自由度”一个学生可理解的入口解释。",
+            "omission_reason": None,
         }
     ]
     assert citation_source["source_slides"] == [
@@ -342,6 +368,8 @@ def test_get_viewer_material_includes_fragment_provenance_details(tmp_path: Path
             "page_index": 1,
             "vlm_summary": "本页在定义自由度。",
             "extracted_text": "自由度定义",
+            "visual_entities": [],
+            "formula_notes": [],
         }
     ]
 

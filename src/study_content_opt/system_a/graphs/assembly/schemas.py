@@ -131,3 +131,9 @@ class LLMRawMaterialRestatementResponse(BaseModel):
 
     subtitle_coverages: list[LLMRawMaterialSubtitleCoverageItem] = Field(default_factory=list)
     slide_coverages: list[LLMRawMaterialSlideCoverageItem] = Field(default_factory=list)
+
+
+class LLMRawMaterialSubtitleExplanationResponse(BaseModel):
+    """原始资料解释层的字幕解释结构化输出。"""
+
+    subtitle_coverages: list[LLMRawMaterialSubtitleCoverageItem] = Field(default_factory=list)

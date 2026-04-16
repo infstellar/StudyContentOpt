@@ -15,15 +15,12 @@ from study_content_opt.system_a.graphs.assembly.strategies.faq import FAQStrateg
 from study_content_opt.system_a.graphs.assembly.strategies.multi_perspective import (
     MultiPerspectiveStrategy,
 )
-from study_content_opt.system_a.graphs.assembly.strategies.raw_material_restatement import (
-    RawMaterialRestatementStrategy,
-)
 from study_content_opt.system_a.graphs.assembly.strategies.rhetorical_question import (
     RhetoricalQuestionStrategy,
 )
 from study_content_opt.system_a.graphs.assembly.strategies.statement import StatementStrategy
 
-MANDATORY_PERIOD_STRATEGY_NAMES: tuple[str, ...] = ("raw_material_restatement",)
+MANDATORY_PERIOD_STRATEGY_NAMES: tuple[str, ...] = ()
 
 
 class StrategyRegistry:
@@ -89,7 +86,6 @@ def build_default_strategy_registry(settings: AppSettings) -> StrategyRegistry:
 
     return StrategyRegistry(
         [
-            RawMaterialRestatementStrategy(settings),
             StatementStrategy(settings),
             RhetoricalQuestionStrategy(settings),
             MultiPerspectiveStrategy(settings),

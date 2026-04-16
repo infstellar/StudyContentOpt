@@ -15,18 +15,198 @@ from study_content_opt.domain.models import SlideUnit, SubtitleUnit
 from study_content_opt.providers.llm import build_text_model
 from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
 from study_content_opt.system_a.graphs.assembly.models import (
+    RawMaterialPeriodExplanation,
+    RawMaterialSubtitleExplanation,
     SinglePeriodStrategyContext,
     StrategyFragment,
 )
 from study_content_opt.system_a.graphs.assembly.prompts import (
+    build_raw_material_explanation_prompt,
     build_raw_material_restatement_prompt,
 )
 from study_content_opt.system_a.graphs.assembly.schemas import (
     LLMRawMaterialRestatementResponse,
+    LLMRawMaterialSubtitleExplanationResponse,
     LLMRawMaterialSlideCoverageItem,
     LLMRawMaterialSubtitleCoverageItem,
 )
 from study_content_opt.system_a.graphs.assembly.strategies.base import BaseLLMTeachingStrategy
+
+
+class RawMaterialExplanationBuilder:
+    """原始资料解释层构造器。
+
+    作用：
+        为单个 period 生成字幕 explanation units，并把字幕解释与 slide canonical semantics
+        组织成独立的 companion Markdown 视图。
+
+    核心字段含义：
+        `settings` 仅用于创建结构化字幕解释调用时复用统一的模型与缓存配置。
+
+    调用场景：
+        `build_raw_material_explanation_layer()` 在 assembly 阶段调用，
+        其输出不会再回流到正文策略或正文融合链路。
+    """
+
+    def __init__(self, settings) -> None:
+        """保存全局配置，供字幕解释生成时复用。"""
+
+        self.settings = settings
+
+    def build_period_explanation(
+        self,
+        context: SinglePeriodStrategyContext,
+    ) -> RawMaterialPeriodExplanation:
+        """构造单个 period 的原始资料解释对象。
+
+        作用：
+            调用结构化模型逐条生成字幕 explanation / omission，
+            再结合当前 period 的 slide canonical semantics 产出 companion 视图。
+
+        关键输入输出：
+            输入为单个 period 上下文；
+            输出为包含字幕 explanation units 与 companion Markdown 的 period 级解释对象。
+
+        调用场景：
+            assembly 在构建原始资料解释层时逐 period 调用。
+        """
+
+        if not isinstance(context, SinglePeriodStrategyContext):
+            raise TypeError("RawMaterialExplanationBuilder requires SinglePeriodStrategyContext.")
+
+        prompt = build_raw_material_explanation_prompt(
+            context=context,
+            style_instruction=self.settings.llm_writing_style_prompt,
+        )
+        response = invoke_structured_output_with_cache(
+            settings=self.settings,
+            schema=LLMRawMaterialSubtitleExplanationResponse,
+            model_factory=build_text_model,
+            invoke_input=prompt,
+            operation_name="raw_material_subtitle_explanations",
+            model_role="text",
+            cache_input_payload={
+                "period_id": context.period.period_id,
+                "prompt": prompt,
+            },
+        )
+        subtitle_explanations = self._normalize_subtitle_coverages(
+            subtitle_units=context.subtitle_units,
+            coverages=response.subtitle_coverages,
+        )
+        return RawMaterialPeriodExplanation(
+            period_id=context.period.period_id,
+            subtitle_explanations=subtitle_explanations,
+            companion_content=self._render_companion_markdown(
+                subtitle_explanations=subtitle_explanations,
+                slide_units=context.period.slide_units,
+            ),
+        )
+
+    def _normalize_subtitle_coverages(
+        self,
+        *,
+        subtitle_units: list[SubtitleUnit],
+        coverages: list[LLMRawMaterialSubtitleCoverageItem],
+    ) -> list[RawMaterialSubtitleExplanation]:
+        """按输入字幕顺序补齐并清洗字幕 explanation 结果。"""
+
+        coverage_lookup = {
+            item.subtitle_id: item for item in coverages if item.subtitle_id and item.subtitle_id
+        }
+        normalized_items: list[RawMaterialSubtitleExplanation] = []
+        for unit in subtitle_units:
+            item = coverage_lookup.get(unit.subtitle_id)
+            explanation = item.explanation.strip() if item and item.explanation else None
+            omission_reason = (
+                item.omission_reason.strip() if item and item.omission_reason else None
+            )
+            if explanation is None and omission_reason is None:
+                omission_reason = "模型未返回该字幕单元的解释或略讲原因，已自动标记为遗漏。"
+            normalized_items.append(
+                RawMaterialSubtitleExplanation(
+                    subtitle_id=unit.subtitle_id,
+                    start_ts=unit.start_ts,
+                    end_ts=unit.end_ts,
+                    raw_text=unit.text.strip(),
+                    explanation=explanation,
+                    omission_reason=omission_reason,
+                )
+            )
+        return normalized_items
+
+    def _render_companion_markdown(
+        self,
+        *,
+        subtitle_explanations: list[RawMaterialSubtitleExplanation],
+        slide_units: list[SlideUnit],
+    ) -> str:
+        """把解释层对象渲染为 period 开头 companion Markdown。
+
+        作用：
+            复用当前“逐条原文 + 解释”的阅读节奏，同时把 slide 的 canonical semantics
+            直接投影进 companion 视图，而不再要求第二份 slide 解释结果。
+
+        调用场景：
+            `build_period_explanation()` 在产出 companion 视图时调用。
+        """
+
+        lines = ["### 原始资料解释", ""]
+        lines.extend(["#### 字幕逐条解说", ""])
+        if subtitle_explanations:
+            for entry in subtitle_explanations:
+                lines.extend(self._render_single_subtitle_entry(entry))
+        else:
+            lines.extend(["_当前 period 未提供可引用字幕。_", ""])
+
+        lines.extend(["#### PPT 逐页解说", ""])
+        if slide_units:
+            for entry in slide_units:
+                lines.extend(self._render_single_slide_projection(entry))
+        else:
+            lines.extend(["_当前 period 未关联 PPT 页面。_", ""])
+        return "\n".join(lines).strip()
+
+    def _render_single_subtitle_entry(
+        self,
+        entry: RawMaterialSubtitleExplanation,
+    ) -> list[str]:
+        """把单条字幕 explanation unit 渲染为引用块和说明文本。"""
+
+        lines = [
+            f"> [字幕 {entry.subtitle_id} | {self._format_timestamp(entry.start_ts)}-{self._format_timestamp(entry.end_ts)}] "
+            f"{entry.raw_text or '（空字幕）'}"
+        ]
+        if entry.explanation:
+            lines.extend(["", entry.explanation, ""])
+        else:
+            lines.extend(["", f"_未展开原因：{entry.omission_reason}_", ""])
+        return lines
+
+    def _render_single_slide_projection(self, entry: SlideUnit) -> list[str]:
+        """把单页 slide 的 canonical semantics 渲染为解释性展示。"""
+
+        lines = [f"> [PPT 第 {entry.page_index} 页 | {entry.slide_id}]"]
+        if entry.extracted_text.strip():
+            lines.append(f"> 抽取文字：{entry.extracted_text.strip()}")
+        if entry.vlm_summary.strip():
+            lines.extend(["", entry.vlm_summary.strip()])
+        else:
+            lines.extend(["", "_当前页暂无可用 slide 摘要。_"])
+        if entry.visual_entities:
+            lines.append("")
+            lines.append(f"- 关键实体：{', '.join(entry.visual_entities)}")
+        if entry.formula_notes:
+            lines.append(f"- 公式线索：{', '.join(entry.formula_notes)}")
+        lines.append("")
+        return lines
+
+    def _format_timestamp(self, seconds: float) -> str:
+        """把秒数格式化为 `MM:SS` 形式。"""
+
+        total_seconds = max(int(seconds), 0)
+        minutes, remain_seconds = divmod(total_seconds, 60)
+        return f"{minutes:02d}:{remain_seconds:02d}"
 
 
 class RawMaterialRestatementStrategy(BaseLLMTeachingStrategy):

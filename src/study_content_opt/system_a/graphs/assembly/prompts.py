@@ -370,6 +370,59 @@ def build_raw_material_restatement_prompt(
 """.strip()
 
 
+def build_raw_material_explanation_prompt(
+    *,
+    context: SinglePeriodStrategyContext,
+    style_instruction: str = "",
+) -> str:
+    """构造原始资料解释层的字幕解释 prompt。
+
+    作用：
+        指导模型按字幕单元逐条生成 explanation / omission 结果，
+        并明确 slide 解释继续复用已有 canonical semantics，不新增第二份输出。
+
+    关键输入输出：
+        输入为单个 period 上下文与可选文风要求；
+        输出为专供原始资料解释层字幕说明生成使用的 prompt 字符串。
+
+    调用场景：
+        `RawMaterialExplanationBuilder` 在生成字幕 explanation units 前调用。
+    """
+
+    writing_style_block = render_writing_style_requirements(style_instruction)
+    return f"""
+你是一名课程资料解释助手。你的任务是把当前 period 的原始字幕整理成“逐条原文 + 解释”的覆盖结果。
+
+## 当前 period
+- period_id: {context.period.period_id}
+- title: {context.period.title}
+- teaching_goal: {context.period.teaching_goal}
+- period_summary: {context.content_briefs.period_summary}
+
+## 工作目标
+1. 逐条覆盖每个字幕单元，而不是按自然语言自由拆句。
+2. 对于每一条字幕，要么给出解释，要么给出 omission_reason。
+3. 允许对纯重复、寒暄、过渡句等不值得展开的字幕略讲，但必须明确说明原因。
+4. 不需要为 PPT 额外生成第二份解释；slide 的解释将继续复用已有 canonical semantics。
+
+## 结构化输出要求
+1. `subtitle_coverages` 中必须覆盖下面出现的每个 `subtitle_id`，且每个 id 只出现一次。
+2. 如果某项需要解释：
+   - `explanation` 写清“这句话在讲什么、为什么重要、该如何理解”。
+   - `omission_reason` 留空。
+3. 如果某项不展开：
+   - `explanation` 留空。
+   - `omission_reason` 必须具体说明为什么略过，例如“与上一条重复”“仅为课堂寒暄”“只是章节过渡”。
+4. 不要遗漏任何输入项，不要新增列表外的 id。
+5. 解释要忠实于原始资料，可以整理表达，但不要引入原始资料中没有根据的新事实。
+
+{writing_style_block}
+
+## 字幕单元列表
+{render_subtitle_units_for_reference(context.subtitle_units)}
+""".strip()
+
+
 def build_orchestration_prompt(
     *,
     period_brief_text: str,

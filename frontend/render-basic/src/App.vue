@@ -394,6 +394,26 @@ onMounted(() => {
         <section class="section-group">
           <h2>{{ activePeriod.title }}</h2>
           <div
+            v-if="activePeriod.companion_block"
+            class="section-card companion-card"
+          >
+            <details :open="!activePeriod.companion_block.default_collapsed">
+              <summary class="section-summary">
+                <span class="section-summary-row">
+                  <span class="section-chip">{{ activePeriod.companion_block.title }}</span>
+                  <span class="section-chip strategy-chip">
+                    renderer_type: {{ activePeriod.companion_block.renderer_type }}
+                  </span>
+                </span>
+              </summary>
+              <MarkdownContent
+                :content="activePeriod.companion_block.content"
+                :content-with-cite="activePeriod.companion_block.content"
+                :citation-sources="[]"
+              />
+            </details>
+          </div>
+          <div
             v-for="section in activePeriod.sections"
             :key="section.section_id"
             class="section-card"

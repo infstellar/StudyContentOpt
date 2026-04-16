@@ -20,9 +20,14 @@ from fastapi import HTTPException, status
 from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
     sanitize_markdown_text,
 )
-from study_content_opt.system_a.graphs.assembly.models import LearningMaterial, StrategyFragment
+from study_content_opt.system_a.graphs.assembly.models import (
+    LearningMaterial,
+    RawMaterialPeriodExplanation,
+    StrategyFragment,
+)
 from study_content_opt.webapp.models import (
     InteractionContext,
+    ViewerCompanionBlock,
     ViewerCitationSpan,
     ViewerCitationSource,
     ViewerCitationSlideSource,
@@ -123,6 +128,7 @@ class ArtifactMaterialService:
             for fragment in learning_material.fragments
             if fragment.cite_id is not None
         }
+        explanation_lookup = self._build_raw_material_explanation_lookup(learning_material)
         sections_by_period_id = self._group_sections_by_period(learning_material)
         period_metadata_lookup = {
             item.period_id: ViewerPeriodMetadata.model_validate(item.model_dump(mode="json"))
@@ -133,6 +139,7 @@ class ArtifactMaterialService:
                 section=section,
                 material_id=learning_material.material_id,
                 fragment_lookup=fragment_lookup,
+                explanation_lookup=explanation_lookup,
             )
             for section in learning_material.sections
             if section.placement == "before_all"
@@ -142,6 +149,7 @@ class ArtifactMaterialService:
                 section=section,
                 material_id=learning_material.material_id,
                 fragment_lookup=fragment_lookup,
+                explanation_lookup=explanation_lookup,
             )
             for section in learning_material.sections
             if section.placement == "after_all"
@@ -153,11 +161,15 @@ class ArtifactMaterialService:
                 teaching_goal=period.teaching_goal,
                 topic_tags=list(period.topic_tags),
                 metadata=period_metadata_lookup.get(period.period_id),
+                companion_block=self._build_viewer_companion_block(
+                    explanation_lookup.get(period.period_id)
+                ),
                 sections=[
                     self._build_viewer_section(
                         section=section,
                         material_id=learning_material.material_id,
                         fragment_lookup=fragment_lookup,
+                        explanation_lookup=explanation_lookup,
                     )
                     for section in sections_by_period_id.get(period.period_id, [])
                 ],
@@ -259,12 +271,24 @@ class ArtifactMaterialService:
             grouped.setdefault(section.period_id, []).append(section)
         return grouped
 
+    def _build_raw_material_explanation_lookup(
+        self,
+        learning_material: LearningMaterial,
+    ) -> dict[str, RawMaterialPeriodExplanation]:
+        """按 period_id 建立原始资料解释层查找表。"""
+
+        explanation_layer = learning_material.raw_material_explanation_layer
+        if explanation_layer is None:
+            return {}
+        return {item.period_id: item for item in explanation_layer.periods}
+
     def _build_viewer_section(
         self,
         *,
         section,
         material_id: str,
         fragment_lookup: dict[str, StrategyFragment],
+        explanation_lookup: dict[str, RawMaterialPeriodExplanation],
     ) -> ViewerSection:
         """把原始 section 转换为 viewer section。
 
@@ -295,6 +319,15 @@ class ArtifactMaterialService:
             fragment = fragment_lookup.get(fragment_id)
             if fragment is None:
                 continue
+            explanation_period = explanation_lookup.get(fragment.period_id or section.period_id)
+            subtitle_explanation_lookup = (
+                {
+                    item.subtitle_id: item
+                    for item in explanation_period.subtitle_explanations
+                }
+                if explanation_period is not None
+                else {}
+            )
             sanitized_full_text = sanitize_markdown_text(fragment.content)
             citation_sources.append(
                 ViewerCitationSource(
@@ -313,6 +346,19 @@ class ArtifactMaterialService:
                             start_ts=item.start_ts,
                             end_ts=item.end_ts,
                             text=sanitize_markdown_text(item.text),
+                            explanation=(
+                                sanitize_markdown_text(
+                                    subtitle_explanation_lookup[item.subtitle_id].explanation or ""
+                                )
+                                if item.subtitle_id in subtitle_explanation_lookup
+                                and subtitle_explanation_lookup[item.subtitle_id].explanation
+                                else None
+                            ),
+                            omission_reason=(
+                                subtitle_explanation_lookup[item.subtitle_id].omission_reason
+                                if item.subtitle_id in subtitle_explanation_lookup
+                                else None
+                            ),
                         )
                         for item in fragment.source_subtitles
                     ],
@@ -322,6 +368,8 @@ class ArtifactMaterialService:
                             page_index=item.page_index,
                             vlm_summary=sanitize_markdown_text(item.vlm_summary),
                             extracted_text=sanitize_markdown_text(item.extracted_text),
+                            visual_entities=list(item.visual_entities),
+                            formula_notes=list(item.formula_notes),
                         )
                         for item in fragment.source_slides
                     ],
@@ -356,6 +404,20 @@ class ArtifactMaterialService:
                 section_id=section.section_id,
                 anchor_type="section",
             ),
+        )
+
+    def _build_viewer_companion_block(
+        self,
+        explanation: RawMaterialPeriodExplanation | None,
+    ) -> ViewerCompanionBlock | None:
+        """把 period 级原始资料解释对象映射为 viewer companion 视图。"""
+
+        if explanation is None or not explanation.companion_content:
+            return None
+        return ViewerCompanionBlock(
+            period_id=explanation.period_id,
+            title="原始资料解释",
+            content=sanitize_markdown_text(explanation.companion_content),
         )
 
     def _build_preview_text(self, content: str) -> str:

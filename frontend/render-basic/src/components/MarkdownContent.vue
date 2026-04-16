@@ -681,7 +681,13 @@ onUnmounted(() => {
                         formatCitationTimestamp(subtitle.end_ts)
                       }}
                     </span>
+                    <p class="inline-cite-provenance-kind">原始</p>
                     <p>{{ subtitle.text }}</p>
+                    <template v-if="subtitle.explanation || subtitle.omission_reason">
+                      <p class="inline-cite-provenance-kind">解释</p>
+                      <p v-if="subtitle.explanation">{{ subtitle.explanation }}</p>
+                      <p v-else>未展开原因：{{ subtitle.omission_reason }}</p>
+                    </template>
                   </li>
                 </ul>
               </div>
@@ -691,8 +697,16 @@ onUnmounted(() => {
                   <li v-for="slide in activeCitationSlides" :key="slide.slide_id">
                     <strong>{{ slide.slide_id }}</strong>
                     <span>第 {{ slide.page_index }} 页</span>
-                    <p v-if="slide.vlm_summary">{{ slide.vlm_summary }}</p>
+                    <p v-if="slide.extracted_text" class="inline-cite-provenance-kind">原始</p>
                     <p v-if="slide.extracted_text">{{ slide.extracted_text }}</p>
+                    <p v-if="slide.vlm_summary" class="inline-cite-provenance-kind">解释</p>
+                    <p v-if="slide.vlm_summary">{{ slide.vlm_summary }}</p>
+                    <p v-if="slide.visual_entities.length > 0">
+                      关键实体：{{ slide.visual_entities.join("、") }}
+                    </p>
+                    <p v-if="slide.formula_notes.length > 0">
+                      公式线索：{{ slide.formula_notes.join("、") }}
+                    </p>
                   </li>
                 </ul>
               </div>

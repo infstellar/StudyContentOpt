@@ -20,6 +20,9 @@ from study_content_opt.system_a.graphs.assembly.models import (
     StrategyFragment,
     StrategyPlan,
 )
+from study_content_opt.system_a.graphs.assembly.schemas import (
+    LLMRawMaterialSubtitleExplanationResponse,
+)
 from study_content_opt.system_a.graphs.assembly.strategies.registry import StrategyRegistry
 
 
@@ -166,6 +169,31 @@ def _fake_compose_within_period_fragments_with_llm(*, period, fragments, **kwarg
     ]
 
 
+def _fake_raw_material_explanation_invoke(**kwargs):
+    """返回固定的字幕解释结构化结果，避免冒烟测试触发真实模型。"""
+
+    return LLMRawMaterialSubtitleExplanationResponse(
+        subtitle_coverages=[
+            {
+                "subtitle_id": "sub_0001",
+                "explanation": "这里补充第一段字幕的解释。",
+            },
+            {
+                "subtitle_id": "sub_0002",
+                "omission_reason": "该句与上一句重复，省略展开。",
+            },
+            {
+                "subtitle_id": "sub_0003",
+                "explanation": "这里补充第二段字幕的解释。",
+            },
+            {
+                "subtitle_id": "sub_0004",
+                "omission_reason": "该句作为收束语句，不单独展开。",
+            },
+        ],
+    )
+
+
 def test_graph_smoke(tmp_path: Path, monkeypatch) -> None:
     """主图在使用桩策略和桩编排器时应能生成最终学习材料。"""
 
@@ -205,6 +233,10 @@ def test_graph_smoke(tmp_path: Path, monkeypatch) -> None:
         assembly_nodes,
         "compose_within_period_fragments_with_llm",
         _fake_compose_within_period_fragments_with_llm,
+    )
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.strategies.raw_material_restatement.invoke_structured_output_with_cache",
+        _fake_raw_material_explanation_invoke,
     )
 
     graph = build_graph(AppSettings(output_dir=tmp_path, llm_model="test-model"))

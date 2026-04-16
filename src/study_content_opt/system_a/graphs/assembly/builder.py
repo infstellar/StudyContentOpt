@@ -14,6 +14,7 @@ from langgraph.graph import END, START, StateGraph
 from study_content_opt.config import AppSettings
 from study_content_opt.system_a.graphs.assembly.nodes import (
     build_content_core,
+    build_raw_material_explanation_layer,
     compose_fragments,
     execute_strategies,
     orchestrate_strategies,
@@ -32,6 +33,10 @@ def build_assembly_subgraph(settings: AppSettings):
             (
                 "build_content_core",
                 bind_node(build_content_core, settings),
+            ),
+            (
+                "build_raw_material_explanation_layer",
+                bind_node(build_raw_material_explanation_layer, settings),
             ),
             ("orchestrate_strategies", bind_node(orchestrate_strategies, settings)),
             ("execute_strategies", bind_node(execute_strategies, settings)),

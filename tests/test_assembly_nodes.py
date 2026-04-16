@@ -37,10 +37,14 @@ from study_content_opt.system_a.graphs.assembly.models import (
     ComposedSection,
     ContentCore,
     LearningMaterial,
+    RawMaterialExplanationLayer,
+    RawMaterialPeriodExplanation,
+    RawMaterialSubtitleExplanation,
     StrategyFragment,
     StrategyPlan,
 )
 from study_content_opt.system_a.graphs.assembly.nodes import (
+    build_raw_material_explanation_layer,
     build_content_core,
     compose_fragments,
     execute_strategies,
@@ -48,7 +52,7 @@ from study_content_opt.system_a.graphs.assembly.nodes import (
 )
 from study_content_opt.system_a.graphs.assembly.orchestration import normalize_strategy_plan
 from study_content_opt.system_a.graphs.assembly.prompts import (
-    build_raw_material_restatement_prompt,
+    build_raw_material_explanation_prompt,
     build_strategy_execution_prompt,
     build_within_period_composition_prompt,
 )
@@ -56,7 +60,7 @@ from study_content_opt.system_a.graphs.assembly.schemas import (
     LLMComposedSectionResponse,
     LLMFAQStrategyFragmentResponse,
     LLMPeriodStrategyAssignment,
-    LLMRawMaterialRestatementResponse,
+    LLMRawMaterialSubtitleExplanationResponse,
     LLMStrategyFragmentResponse,
     LLMStrategyPlanResponse,
 )
@@ -67,7 +71,7 @@ from study_content_opt.system_a.graphs.assembly.strategies.registry import (
 )
 from study_content_opt.system_a.graphs.assembly.strategies.faq import FAQStrategy
 from study_content_opt.system_a.graphs.assembly.strategies.raw_material_restatement import (
-    RawMaterialRestatementStrategy,
+    RawMaterialExplanationBuilder,
 )
 
 
@@ -353,11 +357,8 @@ def test_normalize_strategy_plan_separates_period_and_global_assignments() -> No
         ),
     )
 
-    assert plan.period_strategy_map["period_001"] == [
-        "raw_material_restatement",
-        "statement",
-    ]
-    assert plan.period_strategy_map["period_002"] == ["raw_material_restatement"]
+    assert plan.period_strategy_map["period_001"] == ["statement"]
+    assert plan.period_strategy_map["period_002"] == []
     assert plan.global_strategy_names == []
 
 
@@ -381,10 +382,10 @@ def test_build_single_period_context_can_include_raw_transcript() -> None:
     assert context.include_slide_images is True
 
 
-def test_raw_material_restatement_strategy_renders_quote_blocks_and_omissions(
+def test_build_raw_material_explanation_layer_builds_subtitle_units_and_companion_markdown(
     monkeypatch,
 ) -> None:
-    """原始资料重述策略应把结构化覆盖结果渲染成引用块，并自动补遗漏说明。"""
+    """原始资料解释层应输出字幕解释单元与独立 companion 视图。"""
 
     period = _build_periods()[0].model_copy(
         update={
@@ -412,7 +413,7 @@ def test_raw_material_restatement_strategy_renders_quote_blocks_and_omissions(
         include_raw_transcript=True,
         include_slide_images=False,
     )
-    strategy = RawMaterialRestatementStrategy(
+    builder = RawMaterialExplanationBuilder(
         AppSettings(
             llm_model="test-model",
             llm_cache_enabled=False,
@@ -420,7 +421,7 @@ def test_raw_material_restatement_strategy_renders_quote_blocks_and_omissions(
     )
 
     def _fake_invoke(**kwargs):
-        return LLMRawMaterialRestatementResponse(
+        return LLMRawMaterialSubtitleExplanationResponse(
             subtitle_coverages=[
                 {
                     "subtitle_id": "sub_0001",
@@ -431,12 +432,6 @@ def test_raw_material_restatement_strategy_renders_quote_blocks_and_omissions(
                     "omission_reason": "这条与上一条高度重复，略去单独展开。",
                 },
             ],
-            slide_coverages=[
-                {
-                    "slide_id": "slide_001",
-                    "explanation": "这一页用来配合老师定义核心概念。",
-                }
-            ],
         )
 
     monkeypatch.setattr(
@@ -444,19 +439,23 @@ def test_raw_material_restatement_strategy_renders_quote_blocks_and_omissions(
         _fake_invoke,
     )
 
-    fragments = strategy.run(context)
+    explanation = builder.build_period_explanation(context)
 
-    assert len(fragments) == 1
-    content = fragments[0].content
-    assert "### 原始课程资料重述" in content
-    assert "> [字幕 sub_0001 | 00:00-00:10] First part introduction." in content
-    assert "这里在解释老师如何引出核心概念。" in content
-    assert "_未展开原因：这条与上一条高度重复，略去单独展开。_" in content
-    assert "> [PPT 第 1 页 | slide_001]" in content
-    assert "这一页用来配合老师定义核心概念。" in content
-    assert "- PPT 第 2 页 `slide_002`：模型未返回该 PPT 页的解释或略讲原因，已自动标记为遗漏。" in content
-    assert fragments[0].source_subtitle_ids == []
-    assert fragments[0].source_slide_ids == []
+    assert explanation.period_id == period.period_id
+    assert [item.subtitle_id for item in explanation.subtitle_explanations] == [
+        "sub_0001",
+        "sub_0002",
+    ]
+    assert explanation.subtitle_explanations[0].explanation == "这里在解释老师如何引出核心概念。"
+    assert (
+        explanation.subtitle_explanations[1].omission_reason
+        == "这条与上一条高度重复，略去单独展开。"
+    )
+    assert explanation.companion_content is not None
+    assert "### 原始资料解释" in explanation.companion_content
+    assert "> [字幕 sub_0001 | 00:00-00:10] First part introduction." in explanation.companion_content
+    assert "> [PPT 第 1 页 | slide_001]" in explanation.companion_content
+    assert "第一页在介绍核心概念。" in explanation.companion_content
 
 
 def test_execute_strategies_injects_raw_transcript_per_strategy(monkeypatch) -> None:
@@ -1041,65 +1040,40 @@ def test_sanitize_markdown_text_only_converts_pure_formula_fences() -> None:
     assert "```markdown" not in sanitized
 
 
-def test_compose_within_period_fragments_keeps_raw_material_outside_llm(
+def test_build_raw_material_explanation_layer_does_not_enter_strategy_fragments(
     monkeypatch,
-    tmp_path: Path,
 ) -> None:
-    """原始资料重述片段应机械保留，不参与结构性融合输入。"""
-
-    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
-    period = _build_periods()[0]
-    registry = build_default_strategy_registry(settings)
-    fragments = [
-        StrategyFragment(
-            cite_id="F0001",
-            strategy_name="raw_material_restatement",
-            period_id=period.period_id,
-            content_type="原始课程资料重述",
-            source_tag="raw_material_restatement",
-            content="### 原始资料\n\n第一句原始内容。",
-        ),
-        StrategyFragment(
-            cite_id="F0002",
-            strategy_name="statement",
-            period_id=period.period_id,
-            content_type="正文",
-            source_tag="exposition",
-            content="第二句解释内容。",
-        ),
-    ]
+    """原始资料解释层不应作为策略片段回流到正文组合链路。"""
 
     def _fake_invoke(**kwargs):
-        prompt = kwargs["invoke_input"]
-        assert "第一句原始内容" not in prompt
-        assert "cite_id: F0001" not in prompt
-        assert "第二句解释内容" in prompt
-        return LLMComposedSectionResponse(
-            sections=[
+        return LLMRawMaterialSubtitleExplanationResponse(
+            subtitle_coverages=[
                 {
-                    "content": "第二句解释内容。[cite:F0002]",
-                    "content_type": "正文",
-                }
-            ]
+                    "subtitle_id": "sub_0001",
+                    "explanation": "解释一。",
+                },
+                {
+                    "subtitle_id": "sub_0002",
+                    "omission_reason": "略。",
+                },
+            ],
         )
 
     monkeypatch.setattr(
-        "study_content_opt.system_a.graphs.assembly.composition.invoke_structured_output_with_cache",
+        "study_content_opt.system_a.graphs.assembly.strategies.raw_material_restatement.invoke_structured_output_with_cache",
         _fake_invoke,
     )
 
-    sections = compose_within_period_fragments_with_llm(
-        period=period,
-        fragments=fragments,
-        registry=registry,
-        settings=settings,
+    state = build_raw_material_explanation_layer(
+        {
+            "content_core": ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1]),
+            "subtitle_units": _build_subtitles()[:2],
+        },
+        AppSettings(llm_model="test-model", llm_cache_enabled=False),
     )
 
-    assert len(sections) == 2
-    assert sections[0].content == "### 原始资料\n\n第一句原始内容。"
-    assert sections[0].source_tags == ["raw_material_restatement"]
-    assert sections[1].content == "第二句解释内容。"
-    assert sections[1].source_fragment_ids == ["F0002"]
+    assert "raw_material_explanation_layer" in state
+    assert "strategy_fragments" not in state
 
 
 def test_compose_within_period_fragments_falls_back_when_llm_over_compresses(
@@ -1160,8 +1134,8 @@ def test_compose_within_period_fragments_falls_back_when_llm_over_compresses(
     assert any("compressed content too aggressively" in item for item in issues)
 
 
-def test_build_raw_material_restatement_prompt_requires_full_coverage() -> None:
-    """原始资料重述 prompt 应明确要求逐字幕和逐页覆盖，并说明 omissions。"""
+def test_build_raw_material_explanation_prompt_requires_subtitle_coverage() -> None:
+    """原始资料解释 prompt 应明确要求逐字幕覆盖并说明 omissions。"""
 
     period = _build_periods()[0].model_copy(
         update={
@@ -1183,17 +1157,88 @@ def test_build_raw_material_restatement_prompt_requires_full_coverage() -> None:
         include_slide_images=False,
     )
 
-    prompt = build_raw_material_restatement_prompt(
+    prompt = build_raw_material_explanation_prompt(
         context=context,
         style_instruction="解释要平实、清楚。",
     )
 
     assert "逐条覆盖每个字幕单元" in prompt
-    assert "逐页覆盖每个 PPT 页面" in prompt
+    assert "不需要为 PPT 额外生成第二份解释" in prompt
     assert "要么给出解释，要么给出 omission_reason" in prompt
     assert "subtitle_id: sub_0001" in prompt
-    assert "slide_id: slide_001" in prompt
     assert "解释要平实、清楚。" in prompt
+
+
+def test_render_artifacts_writes_raw_material_explanation_layer_and_ignores_it_in_metadata(
+    tmp_path: Path,
+) -> None:
+    """最终学习材料应独立落盘 explanation layer，且不把它计入正文统计。"""
+
+    state = render_artifacts(
+        {
+            "output_dir": str(tmp_path),
+            "content_core": ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1]),
+            "strategy_plan": StrategyPlan(
+                period_strategy_map={
+                    "period_001": ["statement"],
+                },
+                global_strategy_names=[],
+            ),
+            "strategy_fragments": [
+                StrategyFragment(
+                    cite_id="F0001",
+                    strategy_name="statement",
+                    period_id="period_001",
+                    content_type="基础陈述",
+                    source_tag="statement",
+                    content="第一段片段。",
+                ),
+            ],
+            "composed_sections": [
+                ComposedSection(
+                    section_id="section_period_001_001",
+                    placement="within_period",
+                    period_id="period_001",
+                    order=1,
+                    content="正文内容。",
+                    fused=False,
+                    source_strategy="statement",
+                    source_tag="statement",
+                    content_type="基础陈述",
+                    source_fragment_ids=["F0001"],
+                ),
+            ],
+            "raw_material_explanation_layer": RawMaterialExplanationLayer(
+                periods=[
+                    RawMaterialPeriodExplanation(
+                        period_id="period_001",
+                        subtitle_explanations=[
+                            RawMaterialSubtitleExplanation(
+                                subtitle_id="sub_0001",
+                                start_ts=0.0,
+                                end_ts=10.0,
+                                raw_text="First part introduction.",
+                                explanation="这里是解释内容。",
+                            )
+                        ],
+                        companion_content="### 原始资料解释\n\n这里是 companion。",
+                    )
+                ]
+            ),
+            "subtitle_units": _build_subtitles()[:1],
+            "validation_issues": [],
+        },
+        AppSettings(
+            llm_model="test-model",
+            period_metadata_estimated_units_per_second=2.0,
+        ),
+    )
+
+    learning_material = state["learning_material"]
+    assert isinstance(learning_material, LearningMaterial)
+    assert learning_material.raw_material_explanation_layer is not None
+    assert learning_material.raw_material_explanation_layer.periods[0].companion_content
+    assert learning_material.period_metadata[0].output_text_unit_count == 4
 
 
 def test_compose_within_period_fragments_preserves_multi_source_provenance(monkeypatch) -> None:

@@ -99,6 +99,8 @@ class ViewerCitationSubtitleSource(BaseModel):
     start_ts: float
     end_ts: float
     text: str
+    explanation: str | None = None
+    omission_reason: str | None = None
 
 
 class ViewerCitationSlideSource(BaseModel):
@@ -115,6 +117,26 @@ class ViewerCitationSlideSource(BaseModel):
     page_index: int
     vlm_summary: str
     extracted_text: str
+    visual_entities: list[str] = Field(default_factory=list)
+    formula_notes: list[str] = Field(default_factory=list)
+
+
+class ViewerCompanionBlock(BaseModel):
+    """viewer period companion 视图对象。
+
+    作用：
+        表示挂在某个 period 开头的原始资料解释视图，
+        与正文 section 并列存在，但不属于正文主线。
+
+    调用场景：
+        材料详情接口在组织单个 `ViewerPeriod` 时按需附带该对象。
+    """
+
+    period_id: str
+    title: str
+    content: str
+    renderer_type: str = "raw_material_explanation"
+    default_collapsed: bool = True
 
 
 class ViewerCitationSource(BaseModel):
@@ -232,6 +254,7 @@ class ViewerPeriod(BaseModel):
     teaching_goal: str
     topic_tags: list[str] = Field(default_factory=list)
     metadata: ViewerPeriodMetadata | None = None
+    companion_block: ViewerCompanionBlock | None = None
     sections: list[ViewerSection] = Field(default_factory=list)
     slides: list[ViewerSlide] = Field(default_factory=list)
 
