@@ -33,7 +33,9 @@ from study_content_opt.system_a.graphs.assembly.models import (
     LearningMaterial,
     PeriodMetadata,
     SinglePeriodStrategyContext,
+    StrategySlideProvenance,
     StrategyFragment,
+    StrategySubtitleProvenance,
 )
 from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
     sanitize_markdown_text,
@@ -115,6 +117,7 @@ class _PeriodStrategyTaskResult:
     period_id: str
     strategy_name: str
     fragments: list[StrategyFragment]
+    issues: list[str]
 
 
 def build_content_core(state: GraphState, _: AppSettings) -> GraphState:
@@ -197,6 +200,7 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
     )
 
     fragments = []
+    issues = list(state.get("validation_issues", []))
     for strategy_name in strategy_plan.global_strategy_names:
         strategy = registry.get(strategy_name)
         logger.info(
@@ -324,6 +328,7 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
     )
     for result in ordered_period_results:
         fragments.extend(result.fragments)
+        issues.extend(result.issues)
         logger.info(
             "Executed period strategy",
             period_id=result.period_id,
@@ -340,7 +345,10 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
             len(names) for names in strategy_plan.period_strategy_map.values()
         ),
     )
-    return {"strategy_fragments": _assign_fragment_cite_ids(fragments)}
+    return {
+        "strategy_fragments": _assign_fragment_cite_ids(fragments),
+        "validation_issues": issues,
+    }
 
 
 def _execute_single_period_strategy_task(
@@ -357,15 +365,111 @@ def _execute_single_period_strategy_task(
     调用场景：
         `execute_strategies()` 在 single-period 策略阶段并行执行任务时调用。
     """
-
     produced_fragments = spec.strategy.run(spec.context)
+    normalized_fragments, issues = _normalize_period_strategy_fragments(
+        fragments=produced_fragments,
+        context=spec.context,
+    )
     return _PeriodStrategyTaskResult(
         period_index=spec.period_index,
         strategy_index=spec.strategy_index,
         period_id=spec.period_id,
         strategy_name=spec.strategy_name,
-        fragments=produced_fragments,
+        fragments=normalized_fragments,
+        issues=issues,
     )
+
+
+def _normalize_period_strategy_fragments(
+    *,
+    fragments: list[StrategyFragment],
+    context: SinglePeriodStrategyContext,
+) -> tuple[list[StrategyFragment], list[str]]:
+    """校验并富化普通策略 fragment 的 provenance。
+
+    作用：
+        只对普通单 period 策略产物做来源校验与快照补齐，
+        保证最终落盘的 provenance 既合法又足够支撑 viewer 弹窗展示。
+
+    关键输入输出：
+        输入为策略原始片段列表和对应的单 period 上下文；
+        输出为富化后的片段列表，以及需要写入 `validation_issues` 的问题描述。
+
+    调用场景：
+        `_execute_single_period_strategy_task()` 在单策略执行完成后调用。
+    """
+
+    if not fragments:
+        return [], []
+
+    subtitle_lookup = {item.subtitle_id: item for item in context.subtitle_units}
+    slide_lookup = {item.slide_id: item for item in context.period.slide_units}
+    normalized_fragments: list[StrategyFragment] = []
+    issues: list[str] = []
+
+    for fragment in fragments:
+        if (
+            fragment.strategy_name == "raw_material_restatement"
+            or fragment.source_tag == "raw_material_restatement"
+        ):
+            normalized_fragments.append(fragment)
+            continue
+
+        valid_subtitle_ids: list[str] = []
+        valid_slide_ids: list[str] = []
+        invalid_subtitle_ids = [
+            item for item in fragment.source_subtitle_ids if item not in subtitle_lookup
+        ]
+        invalid_slide_ids = [item for item in fragment.source_slide_ids if item not in slide_lookup]
+
+        for item in fragment.source_subtitle_ids:
+            if item in subtitle_lookup and item not in valid_subtitle_ids:
+                valid_subtitle_ids.append(item)
+        for item in fragment.source_slide_ids:
+            if item in slide_lookup and item not in valid_slide_ids:
+                valid_slide_ids.append(item)
+
+        if invalid_subtitle_ids:
+            issues.append(
+                "Strategy fragment provenance contains unknown subtitle ids: "
+                f"strategy={fragment.strategy_name}, period_id={context.period.period_id}, "
+                f"ids={', '.join(invalid_subtitle_ids)}"
+            )
+        if invalid_slide_ids:
+            issues.append(
+                "Strategy fragment provenance contains unknown slide ids: "
+                f"strategy={fragment.strategy_name}, period_id={context.period.period_id}, "
+                f"ids={', '.join(invalid_slide_ids)}"
+            )
+
+        normalized_fragments.append(
+            fragment.model_copy(
+                update={
+                    "source_subtitle_ids": valid_subtitle_ids,
+                    "source_slide_ids": valid_slide_ids,
+                    "source_subtitles": [
+                        StrategySubtitleProvenance(
+                            subtitle_id=subtitle_lookup[item].subtitle_id,
+                            start_ts=subtitle_lookup[item].start_ts,
+                            end_ts=subtitle_lookup[item].end_ts,
+                            text=subtitle_lookup[item].text,
+                        )
+                        for item in valid_subtitle_ids
+                    ],
+                    "source_slides": [
+                        StrategySlideProvenance(
+                            slide_id=slide_lookup[item].slide_id,
+                            page_index=slide_lookup[item].page_index,
+                            vlm_summary=slide_lookup[item].vlm_summary,
+                            extracted_text=slide_lookup[item].extracted_text,
+                        )
+                        for item in valid_slide_ids
+                    ],
+                }
+            )
+        )
+
+    return normalized_fragments, issues
 
 
 def _assign_fragment_cite_ids(fragments: list[StrategyFragment]) -> list[StrategyFragment]:

@@ -35,6 +35,8 @@ class LLMStrategyFragmentItem(BaseModel):
 
     content_type: str
     content: str
+    source_subtitle_ids: list[str] = Field(default_factory=list)
+    source_slide_ids: list[str] = Field(default_factory=list)
 
 
 class LLMStrategyFragmentResponse(BaseModel):
@@ -49,6 +51,8 @@ class LLMFAQStrategyFragmentItem(BaseModel):
     content_type: str
     question: str
     answer: str
+    source_subtitle_ids: list[str] = Field(default_factory=list)
+    source_slide_ids: list[str] = Field(default_factory=list)
 
 
 class LLMFAQStrategyFragmentResponse(BaseModel):

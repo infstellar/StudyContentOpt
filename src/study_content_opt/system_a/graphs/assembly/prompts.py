@@ -144,6 +144,29 @@ def render_slide_units_for_reference(slide_units: list[SlideUnit]) -> str:
     return "\n".join(rendered_lines)
 
 
+def render_fragment_provenance_reference_block(context: SinglePeriodStrategyContext) -> str:
+    """渲染普通策略可引用的 provenance 清单。
+
+    作用：
+        为普通教学策略提供稳定的字幕 / PPT 引用视图，
+        让模型能在生成 fragment 时返回可校验的来源 id，而不是自由提及来源。
+
+    关键输入输出：
+        输入为单 period 策略上下文；输出为包含字幕与 PPT 引用列表的文本块。
+
+    调用场景：
+        普通策略与 FAQ 策略在构造执行 prompt 时都会复用。
+    """
+
+    return f"""
+## 可引用字幕列表
+{render_subtitle_units_for_reference(context.subtitle_units)}
+
+## 可引用 PPT 列表
+{render_slide_units_for_reference(context.period.slide_units)}
+""".strip()
+
+
 def render_period_brief(period_brief: PeriodBrief) -> str:
     """把单个 period 概览渲染成紧凑文本。"""
 
@@ -187,6 +210,11 @@ def build_strategy_execution_prompt(
         if isinstance(context, SinglePeriodStrategyContext)
         else render_all_periods_context(context)
     )
+    provenance_reference_block = (
+        render_fragment_provenance_reference_block(context)
+        if isinstance(context, SinglePeriodStrategyContext)
+        else ""
+    )
     if isinstance(context, SinglePeriodStrategyContext):
         available_parts = ["period 摘要", "chunk 摘要"]
         if context.period.slide_units:
@@ -218,11 +246,16 @@ def build_strategy_execution_prompt(
 5. 如果涉及公式，必须使用 MathJax 定界符 `\\(...\\)`、`\\[...\\]` 或 `$$...$$`；禁止把公式放进 ```markdown```、```tex``` 或其他 fenced code block。
 6. 不要在正文里解释"这是某某策略产出"。
 7. 对于每个概念，不仅要给出定义，还要解释其直觉含义、物理意义或实际应用。
+8. 对于每个 fragment，额外返回 `source_subtitle_ids` 与 `source_slide_ids`，表示这段内容实际参考了哪些原字幕和 PPT 页。
+9. `source_subtitle_ids` 与 `source_slide_ids` 只能从下方“可引用字幕列表”和“可引用 PPT 列表”中选择，禁止编造不存在的 id。
+10. provenance 应尽量克制，只保留支撑当前 fragment 的最小必要来源；如果没有使用某类来源，可以返回空列表。
 
 {writing_style_block}
 
 ## 上下文
 {context_block}
+
+{provenance_reference_block}
 """.strip()
 
 
@@ -246,6 +279,7 @@ def build_faq_strategy_execution_prompt(
     available_inputs = "、".join(available_parts)
     writing_style_block = render_writing_style_requirements(style_instruction)
     context_block = render_single_period_context(context)
+    provenance_reference_block = render_fragment_provenance_reference_block(context)
     return f"""
 你是一名大学课程教学内容专家。你需要站在学生视角，为当前 period 预设最真实、最容易卡住学生的问题，并给出完整答案。
 
@@ -266,11 +300,16 @@ def build_faq_strategy_execution_prompt(
 5. `answer` 需要先解释直觉理解，再补充更严谨的专业说明；如果涉及误区，也要明确指出。
 6. 如果涉及公式，必须使用 MathJax 定界符 `\\(...\\)`、`\\[...\\]` 或 `$$...$$`；禁止把公式放进 ```markdown```、```tex``` 或其他 fenced code block。
 7. 不要在答案中解释“这是 FAQ 策略产出”，只回答问题本身。
+8. 对于每个 FAQ fragment，额外返回 `source_subtitle_ids` 与 `source_slide_ids`，表示这个问答实际参考了哪些原字幕和 PPT 页。
+9. `source_subtitle_ids` 与 `source_slide_ids` 只能从下方“可引用字幕列表”和“可引用 PPT 列表”中选择，禁止编造新的 id。
+10. provenance 应尽量克制，只保留支撑当前问答的最小必要来源；如果没有使用某类来源，可以返回空列表。
 
 {writing_style_block}
 
 ## 上下文
 {context_block}
+
+{provenance_reference_block}
 """.strip()
 
 
@@ -397,20 +436,24 @@ def build_within_period_composition_prompt(
 
 输出要求：
 1. 你只能做结构性整合：重排序、分组、补充少量过渡句和小标题，使行文更顺畅。
-2. 允许去除不同策略之间明显重复或近重复的句子、段落与问答，但只能删除重复表达，不能删除独有信息。
-3. 如果多个片段表达的是同一个意思，请融合保留信息，保证信息完整、清楚，优先保留信息最完整、最清楚的一版。并在该段结尾保留所有相关来源的cite。
-4. 除“重复内容去重”之外，禁止删减、概括、压缩、摘要化改写或省略输入片段中的独有信息；不要把多句内容浓缩成一句总结。
-5. 如果需要调整结构，只能搬动原句位置，或在句子之间插入少量过渡句；过渡句应服务于衔接，不要喧宾夺主。
-6. section 数量由内容需要决定，不要为了压缩篇幅或压缩 section 数量而合并过多片段。
-7. 你只需要在 `content` 中输出 Markdown 正文，并在每个自然段末尾追加 cite 标记，格式为 `[cite:F0001]` 或 `[cite:F0001,F0002]`。
-8. 每个自然段至少以一个 cite 结尾；cite 覆盖范围是“从上一个 cite 之后到当前 cite 为止”的文本。
-9. cite 只能引用输入片段里已经给出的 `cite_id`，禁止编造新的 cite id。
-10. 一个 cite 片段允许引用多个来源；如果一段内容综合了多个输入片段，请在该段结尾同时列出多个 cite id。
-11. `content_type` 使用中文短语描述当前 section 的主要内容形态。
-12. `content` 必须使用有层次的 Markdown 输出。每个 section 应有清晰标题，应使用 `###` 小标题、列表或引用块组织内容，避免整段平铺。
-13. Markdown 层次要服务于阅读清晰度：先总述，再分点展开，再给必要的例子或说明。
-14. `content` 要详尽、有层次感，并完整保留去重后的关键信息。
-15. 如果涉及公式，必须使用 MathJax 定界符 `\\(...\\)`、`\\[...\\]` 或 `$$...$$`；禁止把公式放进 ```markdown```、```tex``` 或其他 fenced code block。
+2. 正文的首要任务是组织学习主线，帮助读者顺畅理解“这一段在讲什么、为什么重要、应该建立什么认识”。
+3. 允许去除不同策略之间明显重复或近重复的句子、段落与问答；如果多个片段表达相近，请融合保留主线所需信息，并在该段结尾保留所有相关来源的 cite。
+4. 优先把语义相近、服务同一理解目标的片段融合成更少但更完整的 section，不要为了保留片段边界而生成过多只对应单个 cite 的 section。
+5. 正文需要保留支撑理解主线的关键解释、关键区别与必要结论，但不必把所有补充细节都展开在正文里。
+6. 对首次阅读不是必需的补充说明、延伸例子或次级细节，可以不在正文完全展开；只要通过 cite 保持可追溯即可。
+7. 可以重写、压缩和重组表达，但应保持原始教学意图不变；不要把正文压缩成只有空泛结论的提纲，也不要丢失支撑主线理解所必需的信息。
+8. 如果需要调整结构，可以重排内容、合并相近片段，并补充少量过渡句或小标题；过渡句应服务于衔接，不要喧宾夺主。
+9. section 数量由内容需要决定；优先追求连贯、清楚，而不是机械对应输入片段数量。
+10. 你只需要在 `content` 中输出 Markdown 正文，并在每个自然段末尾追加 cite 标记，格式为 `[cite:F0001]` 或 `[cite:F0001,F0002]`。
+11. 合理组织段落，保证用户能够流畅阅读，抓住重点。
+12. 每个自然段至少以一个 cite 结尾；cite 覆盖范围是“从上一个 cite 之后到当前 cite 为止”的文本。
+13. cite 只能引用输入片段里已经给出的 `cite_id`，禁止编造新的 cite id。
+14. 如果一段内容综合了多个输入片段，请在该段结尾同时列出多个 cite id。
+15. `content_type` 使用中文短语描述当前 section 的主要内容形态。
+16. `content` 必须使用有层次的 Markdown 输出。每个 section 应有清晰标题，应使用 `###` 小标题、列表或引用块组织内容，避免整段平铺。
+17. Markdown 层次要服务于阅读清晰度：先总述，再分点展开，再给必要的例子或说明。
+18. `content` 应清楚、紧凑且有层次，重点保留支撑主线理解的关键信息。
+19. 如果涉及公式，必须使用 MathJax 定界符 `\\(...\\)`、`\\[...\\]` 或 `$$...$$`；禁止把公式放进 ```markdown```、```tex``` 或其他 fenced code block。
 
 {writing_style_block}
 """.strip()

@@ -151,6 +151,42 @@ class FAQStructuredPayload(BaseModel):
 StructuredPayload = FAQStructuredPayload
 
 
+class StrategySubtitleProvenance(BaseModel):
+    """fragment 字幕来源快照对象。
+
+    作用：
+        保存单个 fragment 实际引用的字幕明细，
+        让最终产物和 viewer 都能展示稳定的字幕来源，而不依赖外部字幕文件。
+
+    调用场景：
+        普通策略 fragment 在 provenance 校验通过后写入该对象，
+        cite 弹窗读取该对象展示字幕原文与时间范围。
+    """
+
+    subtitle_id: str
+    start_ts: float
+    end_ts: float
+    text: str
+
+
+class StrategySlideProvenance(BaseModel):
+    """fragment PPT 来源快照对象。
+
+    作用：
+        保存单个 fragment 实际引用的 PPT 页明细，
+        让最终产物和 viewer 都能展示 slide 来源，而不需要再回查原始对齐状态。
+
+    调用场景：
+        普通策略 fragment 在 provenance 校验通过后写入该对象，
+        cite 弹窗读取该对象展示页码与文字摘要。
+    """
+
+    slide_id: str
+    page_index: int
+    vlm_summary: str = ""
+    extracted_text: str = ""
+
+
 class StrategyFragment(BaseModel):
     """策略片段对象。
 
@@ -167,6 +203,10 @@ class StrategyFragment(BaseModel):
     content_type: str
     source_tag: str | None = None
     content: str
+    source_subtitle_ids: list[str] = Field(default_factory=list)
+    source_slide_ids: list[str] = Field(default_factory=list)
+    source_subtitles: list[StrategySubtitleProvenance] = Field(default_factory=list)
+    source_slides: list[StrategySlideProvenance] = Field(default_factory=list)
     structured_payload: StructuredPayload | None = None
 
 

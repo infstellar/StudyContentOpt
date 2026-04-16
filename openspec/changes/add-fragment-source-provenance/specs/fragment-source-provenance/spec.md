@@ -8,6 +8,11 @@
 - **THEN** 系统为该 fragment 保存结构化的字幕与 PPT 来源字段
 - **AND** 这些字段可以为空列表，但必须使用可机器读取的结构，而不是仅依赖正文文本
 
+#### Scenario: FAQ 与其他普通策略共用同一 provenance 契约
+- **WHEN** `faq` 生成普通教学策略 fragment
+- **THEN** 系统必须按与其他普通策略一致的 provenance 字段、prompt 约束与校验规则处理该 fragment
+- **AND** 系统不得仅因为策略类型是 `faq` 就切换到独立的 provenance 契约
+
 #### Scenario: provenance 与 fragment 一起进入最终学习材料产物
 - **WHEN** assembly 阶段写出 `learning_material.json`
 - **THEN** fragment 的结构化字幕与 PPT 来源必须随 fragment 一起持久化到最终产物中
@@ -57,6 +62,11 @@ viewer/BFF MUST 在 cite 来源详情 DTO 中透传 fragment provenance，使前
 - **WHEN** 用户点击一个普通策略 fragment 对应的 cite
 - **THEN** viewer 返回的 citation source 必须包含该 fragment 的字幕与 PPT 来源明细
 - **AND** 前端无需再从 fragment 正文中解析这些来源
+
+#### Scenario: cite 弹窗不展示其他 fragment 的 provenance
+- **WHEN** 用户点击某个 `cite_id` 打开 cite 弹窗
+- **THEN** 系统只返回该 `cite_id` 对应 fragment 的 provenance 明细
+- **AND** 系统不得自动附带同一 section 中其他 fragment 的 provenance 聚合结果
 
 #### Scenario: 历史产物缺少 provenance 时保持兼容
 - **WHEN** viewer 读取的历史 `learning_material.json` 中 fragment 不包含 provenance 字段

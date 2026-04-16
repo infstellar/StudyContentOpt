@@ -94,4 +94,78 @@ describe("MarkdownContent cite companion", () => {
     expect(document.body.textContent).toContain("普通来源正文。");
     expect(document.body.querySelector(".citation-faq-content")).toBeNull();
   });
+
+  it("只会展示当前被点击 cite 对应 fragment 的 provenance", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content: "正文",
+        contentWithCite: "正文[cite:F0001][cite:F0002]",
+        citationSources: [
+          {
+            cite_id: "F0001",
+            strategy_name: "statement",
+            source_tag: "exposition",
+            content_type: "正文讲解",
+            preview_text: "第一个来源预览",
+            full_text: "第一个来源正文。",
+            source_subtitle_ids: ["sub_0001"],
+            source_slide_ids: ["slide_0001"],
+            source_subtitles: [
+              {
+                subtitle_id: "sub_0001",
+                start_ts: 0,
+                end_ts: 12,
+                text: "第一条字幕",
+              },
+            ],
+            source_slides: [
+              {
+                slide_id: "slide_0001",
+                page_index: 1,
+                vlm_summary: "第一页摘要",
+                extracted_text: "第一页文字",
+              },
+            ],
+          },
+          {
+            cite_id: "F0002",
+            strategy_name: "statement",
+            source_tag: "exposition",
+            content_type: "正文讲解",
+            preview_text: "第二个来源预览",
+            full_text: "第二个来源正文。",
+            source_subtitle_ids: ["sub_0002"],
+            source_slide_ids: ["slide_0002"],
+            source_subtitles: [
+              {
+                subtitle_id: "sub_0002",
+                start_ts: 12,
+                end_ts: 24,
+                text: "第二条字幕",
+              },
+            ],
+            source_slides: [
+              {
+                slide_id: "slide_0002",
+                page_index: 2,
+                vlm_summary: "第二页摘要",
+                extracted_text: "第二页文字",
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    await flushPromises();
+    const citeTokens = wrapper.findAll("[data-cite-token='true']");
+    await citeTokens[0].trigger("click");
+    await flushPromises();
+
+    expect(document.body.textContent).toContain("第一条字幕");
+    expect(document.body.textContent).toContain("slide_0001");
+    expect(document.body.textContent).not.toContain("第二条字幕");
+    expect(document.body.textContent).not.toContain("slide_0002");
+  });
 });

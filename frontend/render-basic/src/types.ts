@@ -36,6 +36,20 @@ export interface ViewerFaqStructuredPayload {
   answer: string;
 }
 
+export interface ViewerCitationSubtitleSource {
+  subtitle_id: string;
+  start_ts: number;
+  end_ts: number;
+  text: string;
+}
+
+export interface ViewerCitationSlideSource {
+  slide_id: string;
+  page_index: number;
+  vlm_summary: string;
+  extracted_text: string;
+}
+
 export interface ViewerCitationSource {
   cite_id: string;
   strategy_name: string;
@@ -44,6 +58,10 @@ export interface ViewerCitationSource {
   preview_text: string;
   full_text: string;
   structured_payload?: ViewerFaqStructuredPayload | null;
+  source_subtitle_ids: string[];
+  source_slide_ids: string[];
+  source_subtitles: ViewerCitationSubtitleSource[];
+  source_slides: ViewerCitationSlideSource[];
 }
 
 export interface ViewerSection {

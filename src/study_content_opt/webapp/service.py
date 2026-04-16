@@ -25,6 +25,8 @@ from study_content_opt.webapp.models import (
     InteractionContext,
     ViewerCitationSpan,
     ViewerCitationSource,
+    ViewerCitationSlideSource,
+    ViewerCitationSubtitleSource,
     ViewerFAQStructuredPayload,
     ViewerMaterial,
     ViewerMaterialSummary,
@@ -303,6 +305,26 @@ class ArtifactMaterialService:
                     preview_text=self._build_preview_text(sanitized_full_text),
                     full_text=sanitized_full_text,
                     structured_payload=self._build_viewer_structured_payload(fragment),
+                    source_subtitle_ids=list(fragment.source_subtitle_ids),
+                    source_slide_ids=list(fragment.source_slide_ids),
+                    source_subtitles=[
+                        ViewerCitationSubtitleSource(
+                            subtitle_id=item.subtitle_id,
+                            start_ts=item.start_ts,
+                            end_ts=item.end_ts,
+                            text=sanitize_markdown_text(item.text),
+                        )
+                        for item in fragment.source_subtitles
+                    ],
+                    source_slides=[
+                        ViewerCitationSlideSource(
+                            slide_id=item.slide_id,
+                            page_index=item.page_index,
+                            vlm_summary=sanitize_markdown_text(item.vlm_summary),
+                            extracted_text=sanitize_markdown_text(item.extracted_text),
+                        )
+                        for item in fragment.source_slides
+                    ],
                 )
             )
         return ViewerSection(

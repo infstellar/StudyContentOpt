@@ -273,6 +273,39 @@ class _DelayedSinglePeriodStrategy:
         ]
 
 
+class _ProvenanceSinglePeriodStrategy:
+    """用于验证 fragment provenance 校验与富化的最小策略桩。"""
+
+    input_scope = "single_period"
+    output_placement = "within_period"
+    source_tag = "test"
+    description = "test"
+    applicability_hint = "test"
+    integration_hint = "test"
+    requires_raw_transcript = True
+    requires_slide_images = False
+
+    def __init__(self, *, name: str) -> None:
+        """保存策略名，便于在测试里识别产物。"""
+
+        self.name = name
+
+    def run(self, context) -> list[StrategyFragment]:
+        """返回带合法与非法 provenance id 的最小片段。"""
+
+        return [
+            StrategyFragment(
+                strategy_name=self.name,
+                period_id=context.period.period_id,
+                content_type="测试片段",
+                source_tag=self.source_tag,
+                content="测试内容。",
+                source_subtitle_ids=["sub_0001", "sub_invalid"],
+                source_slide_ids=["slide_001", "slide_invalid"],
+            )
+        ]
+
+
 def test_build_content_core_collects_stable_outputs() -> None:
     """内容内核节点应只保留 period/chunk 两类稳定输出。"""
 
@@ -422,6 +455,8 @@ def test_raw_material_restatement_strategy_renders_quote_blocks_and_omissions(
     assert "> [PPT 第 1 页 | slide_001]" in content
     assert "这一页用来配合老师定义核心概念。" in content
     assert "- PPT 第 2 页 `slide_002`：模型未返回该 PPT 页的解释或略讲原因，已自动标记为遗漏。" in content
+    assert fragments[0].source_subtitle_ids == []
+    assert fragments[0].source_slide_ids == []
 
 
 def test_execute_strategies_injects_raw_transcript_per_strategy(monkeypatch) -> None:
@@ -519,6 +554,53 @@ def test_execute_strategies_preserves_fragment_order_when_parallel(monkeypatch) 
         "F0001",
         "F0002",
     ]
+
+
+def test_execute_strategies_validates_and_enriches_fragment_source_provenance(
+    monkeypatch,
+) -> None:
+    """执行层应过滤非法 provenance id，并把合法来源富化到 fragment。"""
+
+    strategy = _ProvenanceSinglePeriodStrategy(name="with_provenance")
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.build_default_strategy_registry",
+        lambda settings: StrategyRegistry([strategy]),
+    )
+
+    periods = _build_periods()[:1]
+    periods[0] = periods[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(
+                    slide_id="slide_001",
+                    page_index=1,
+                    vlm_summary="第一页摘要",
+                    extracted_text="第一页文字",
+                )
+            ]
+        }
+    )
+
+    state = execute_strategies(
+        {
+            "content_core": ContentCore(periods=periods, chunks=_build_chunks()[:1]),
+            "strategy_plan": StrategyPlan(
+                period_strategy_map={"period_001": ["with_provenance"]},
+                global_strategy_names=[],
+            ),
+            "subtitle_units": _build_subtitles()[:2],
+            "validation_issues": [],
+        },
+        AppSettings(llm_model="test-model"),
+    )
+
+    fragment = state["strategy_fragments"][0]
+    assert fragment.source_subtitle_ids == ["sub_0001"]
+    assert fragment.source_slide_ids == ["slide_001"]
+    assert [item.subtitle_id for item in fragment.source_subtitles] == ["sub_0001"]
+    assert [item.slide_id for item in fragment.source_slides] == ["slide_001"]
+    assert any("sub_invalid" in item for item in state["validation_issues"])
+    assert any("slide_invalid" in item for item in state["validation_issues"])
 
 
 def test_execute_strategies_builds_same_context_variant_once_per_period(monkeypatch) -> None:
@@ -875,6 +957,41 @@ def test_build_strategy_execution_prompt_includes_style_instruction() -> None:
     assert "## 文风要求" in prompt
     assert "不要分点回复，写成有层次的一段话。" in prompt
     assert "禁止把公式放进 ```markdown```、```tex``` 或其他 fenced code block" in prompt
+    assert "source_subtitle_ids" in prompt
+    assert "source_slide_ids" in prompt
+    assert "subtitle_id: sub_0001" in prompt
+
+
+def test_faq_strategy_prompt_uses_same_provenance_contract() -> None:
+    """FAQ prompt 应与其他普通策略共用 provenance 输出约束。"""
+
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    period = _build_periods()[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(
+                    slide_id="slide_001",
+                    page_index=1,
+                    vlm_summary="第一页摘要",
+                    extracted_text="第一页文字",
+                )
+            ]
+        }
+    )
+    context = build_single_period_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+
+    prompt = FAQStrategy(AppSettings(llm_model="test-model")).build_prompt(context)
+
+    assert "source_subtitle_ids" in prompt
+    assert "source_slide_ids" in prompt
+    assert "subtitle_id: sub_0001" in prompt
+    assert "slide_id: slide_001" in prompt
 
 
 def test_build_within_period_composition_prompt_includes_style_instruction() -> None:
@@ -891,9 +1008,10 @@ def test_build_within_period_composition_prompt_includes_style_instruction() -> 
 
     assert "## 文风要求" in prompt
     assert "不要使用破折号，不要频繁使用双引号。" in prompt
-    assert "允许去除不同策略之间明显重复或近重复的句子" in prompt
-    assert "保留信息最完整、最清楚的一版" in prompt
-    assert "section 数量由内容需要决定" in prompt
+    assert "正文的首要任务是组织学习主线" in prompt
+    assert "不必把所有补充细节都展开在正文里" in prompt
+    assert "不要为了保留片段边界而生成过多只对应单个 cite 的 section" in prompt
+    assert "优先把语义相近、服务同一理解目标的片段融合成更少但更完整的 section" in prompt
     assert "必须使用有层次的 Markdown 输出" in prompt
     assert "[cite:F0001]" in prompt
     assert "每个自然段至少以一个 cite 结尾" in prompt

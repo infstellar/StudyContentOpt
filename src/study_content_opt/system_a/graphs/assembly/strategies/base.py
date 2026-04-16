@@ -133,6 +133,8 @@ class BaseLLMTeachingStrategy(ABC):
                     content_type=item.content_type.strip() or self.name,
                     source_tag=self.source_tag,
                     content=content,
+                    source_subtitle_ids=list(item.source_subtitle_ids),
+                    source_slide_ids=list(item.source_slide_ids),
                 )
             )
         return fragments

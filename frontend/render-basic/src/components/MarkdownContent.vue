@@ -70,6 +70,20 @@ function escapeHtml(value: string): string {
 
 /**
  * 作用：
+ *   把字幕秒数格式化为紧凑时间戳，便于在 cite provenance 中展示。
+ *
+ * 调用场景：
+ *   cite 弹窗展示字幕来源明细时调用。
+ */
+function formatCitationTimestamp(seconds: number): string {
+  const totalSeconds = Math.max(Math.floor(seconds), 0);
+  const minutes = Math.floor(totalSeconds / 60);
+  const remainSeconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(remainSeconds).padStart(2, "0")}`;
+}
+
+/**
+ * 作用：
  *   生成渲染阶段使用的安全占位符，避免 Markdown 解析时把 cite 当成普通文本输出。
  *
  * 关键输入输出：
@@ -284,6 +298,30 @@ const activeCitationSourceHtml = computed(() => {
     "未找到该 cite 的来源详情。";
   return renderMarkdownWithProtectedMath(markdownSource);
 });
+/**
+ * 作用：
+ *   为 cite 弹窗提供向后兼容的字幕 provenance 列表。
+ *
+ * 调用场景：
+ *   历史产物或 FAQ cite 未携带 provenance 字段时，模板层通过该计算属性安全回退为空数组。
+ */
+const activeCitationSubtitles = computed(
+  () => activeCitationSource.value?.source_subtitles ?? []
+);
+
+/**
+ * 作用：
+ *   为 cite 弹窗提供向后兼容的 PPT provenance 列表。
+ *
+ * 调用场景：
+ *   历史产物或 FAQ cite 未携带 provenance 字段时，模板层通过该计算属性安全回退为空数组。
+ */
+const activeCitationSlides = computed(() => activeCitationSource.value?.source_slides ?? []);
+
+const hasActiveProvenance = computed(
+  () =>
+    activeCitationSubtitles.value.length > 0 || activeCitationSlides.value.length > 0
+);
 
 /**
  * 作用：
@@ -581,6 +619,14 @@ onUnmounted(() => {
         <p v-else class="inline-cite-panel-preview">
           {{ activeCitationSource?.preview_text || "未找到该 cite 的来源详情。" }}
         </p>
+        <div v-if="hasActiveProvenance" class="inline-cite-provenance-summary">
+          <span v-if="activeCitationSubtitles.length">
+            字幕 {{ activeCitationSubtitles.length }} 条
+          </span>
+          <span v-if="activeCitationSlides.length">
+            PPT {{ activeCitationSlides.length }} 页
+          </span>
+        </div>
       </div>
     </div>
     <div
@@ -623,6 +669,34 @@ onUnmounted(() => {
               class="markdown-content inline-cite-modal-markdown"
               v-html="activeCitationSourceHtml"
             ></article>
+            <section v-if="hasActiveProvenance" class="inline-cite-provenance">
+              <h5>引用依据</h5>
+              <div v-if="activeCitationSubtitles.length" class="inline-cite-provenance-group">
+                <span class="inline-cite-provenance-label">字幕</span>
+                <ul>
+                  <li v-for="subtitle in activeCitationSubtitles" :key="subtitle.subtitle_id">
+                    <strong>{{ subtitle.subtitle_id }}</strong>
+                    <span>
+                      {{ formatCitationTimestamp(subtitle.start_ts) }}-{{
+                        formatCitationTimestamp(subtitle.end_ts)
+                      }}
+                    </span>
+                    <p>{{ subtitle.text }}</p>
+                  </li>
+                </ul>
+              </div>
+              <div v-if="activeCitationSlides.length" class="inline-cite-provenance-group">
+                <span class="inline-cite-provenance-label">PPT</span>
+                <ul>
+                  <li v-for="slide in activeCitationSlides" :key="slide.slide_id">
+                    <strong>{{ slide.slide_id }}</strong>
+                    <span>第 {{ slide.page_index }} 页</span>
+                    <p v-if="slide.vlm_summary">{{ slide.vlm_summary }}</p>
+                    <p v-if="slide.extracted_text">{{ slide.extracted_text }}</p>
+                  </li>
+                </ul>
+              </div>
+            </section>
           </div>
         </div>
       </div>

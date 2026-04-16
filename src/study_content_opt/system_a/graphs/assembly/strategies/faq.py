@@ -101,6 +101,8 @@ class FAQStrategy(BaseLLMTeachingStrategy):
                     content_type=item.content_type.strip() or self.name,
                     source_tag=self.source_tag,
                     content=self._synthesize_content(question=question, answer=answer),
+                    source_subtitle_ids=list(item.source_subtitle_ids),
+                    source_slide_ids=list(item.source_slide_ids),
                     structured_payload=FAQStructuredPayload(
                         question=question,
                         answer=answer,

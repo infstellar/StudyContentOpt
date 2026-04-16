@@ -77,23 +77,39 @@
 
 - 让所有策略统一强制返回 provenance：语义上不统一，还会增加 `raw_material_restatement` 的无效重复数据。
 
-### 决策 4：viewer 在 cite source 层透传 provenance 明细，而不是在 section 层做二次推断
+### 决策 4：cite 弹窗只展示当前被点击 fragment 的 provenance
 
 选择：
 
 - 在 `ViewerCitationSource` 中新增面向 fragment provenance 的字段，直接透传 fragment 对应的字幕与 slide 引用详情。
-- cite 弹窗从 section 的 `source_fragment_ids` 出发，展示单个 fragment 及其底层来源。
+- cite 弹窗以当前被点击的单个 `cite_id` 为展示单位，只展示该 fragment 及其底层来源。
 
 原因：
 
-- cite 弹窗本来就以 fragment source 为展示单位，把 provenance 放在 citation source 层最贴近现有交互入口。
-- 避免前端再去通过 `period_id + fragment.content` 猜测应该显示哪些字幕或 slides。
+- 这符合现有 cite 交互模型：用户点开的不是“整个 section 的来源”，而是某个具体 fragment 的来源。
+- 把 provenance 放在 citation source 层最贴近现有交互入口，也能避免把 section 错误地建模为字幕 / PPT 的直接拥有者。
 
 备选方案：
 
-- 在 `ViewerSection` 顶层追加聚合后的字幕 / slide 列表：实现简单，但会丢掉“这些来源属于哪个 fragment”的层次信息。
+- 在 `ViewerSection` 顶层追加聚合后的字幕 / slide 列表，或在弹窗中同时展示 section 级聚合视图：都会混淆 `section -> fragment -> provenance` 的责任边界。
 
-### 决策 5：对 provenance 做合法性校验，并对未知 id 走保守降级
+### 决策 5：FAQ 与其他普通策略共用同一 provenance 契约
+
+选择：
+
+- `faq` 与 `statement`、`multi_perspective`、`rhetorical_question` 一样，统一视为普通教学策略 fragment。
+- FAQ 不设置专属的 provenance prompt 规则，也不单独限制引用数量上限。
+
+原因：
+
+- FAQ 在本次能力中并不是特殊来源类型，而是与其他普通策略同级的 fragment。
+- 统一契约可以降低 prompt、schema、校验和前端展示的分支复杂度，避免过早把 FAQ 做成特例。
+
+备选方案：
+
+- 为 FAQ 设置单独的引用数量上限或专属 prompt：短期可能更“保守”，但会增加额外分支，并削弱“普通策略统一建模”的一致性。
+
+### 决策 6：对 provenance 做合法性校验，并对未知 id 走保守降级
 
 选择：
 
@@ -115,6 +131,7 @@
 - [模型过度引用整个 period] → 通过 prompt 强调“最小必要来源”，并在测试中覆盖小范围引用场景。
 - [策略 schema 变复杂] → 保持 provenance 字段扁平化，只返回 id 列表，不在第一版引入 span 级映射。
 - [viewer 弹窗信息量增加] → 继续以 fragment 为单元分组展示，避免直接把所有字幕和 slides 混成一层列表。
+- [FAQ 被误当成特殊策略继续分叉] → 明确 FAQ 与其他普通策略完全共用同一 provenance 契约，不增加 FAQ 专属规则。
 - [历史产物无 provenance] → 明确字段可选，服务层缺失时回退为现有 `preview_text/full_text` 展示。
 - [与 FAQ companion 变更产生交叉] → 保持 FAQ companion 只消费 fragment 级 cite，本变更只负责为 citation source 增加 provenance 数据，不绑定具体交互组件实现。
 
@@ -133,5 +150,4 @@
 
 ## Open Questions
 
-- cite 弹窗第一版是否需要同时显示 provenance 的“去重聚合视图”和“按 fragment 分组视图”，还是只保留按 fragment 分组即可。
-- `faq` 是否与其他普通策略完全共用同一 provenance prompt 约束，还是需要单独控制引用数量上限。
+- 当前无。

@@ -85,6 +85,38 @@ class ViewerFAQStructuredPayload(BaseModel):
 ViewerStructuredPayload = ViewerFAQStructuredPayload
 
 
+class ViewerCitationSubtitleSource(BaseModel):
+    """viewer 字幕来源详情对象。
+
+    作用：
+        表达某个 fragment 引用的单条字幕快照，供 cite 弹窗直接展示时间范围与原文。
+
+    调用场景：
+        `ViewerCitationSource` 在透传 fragment provenance 时会附带该对象列表。
+    """
+
+    subtitle_id: str
+    start_ts: float
+    end_ts: float
+    text: str
+
+
+class ViewerCitationSlideSource(BaseModel):
+    """viewer PPT 来源详情对象。
+
+    作用：
+        表达某个 fragment 引用的单页 PPT 快照，供 cite 弹窗直接展示页码与文字摘要。
+
+    调用场景：
+        `ViewerCitationSource` 在透传 fragment provenance 时会附带该对象列表。
+    """
+
+    slide_id: str
+    page_index: int
+    vlm_summary: str
+    extracted_text: str
+
+
 class ViewerCitationSource(BaseModel):
     """viewer 单条引用来源对象。
 
@@ -103,6 +135,10 @@ class ViewerCitationSource(BaseModel):
     preview_text: str
     full_text: str
     structured_payload: ViewerStructuredPayload | None = None
+    source_subtitle_ids: list[str] = Field(default_factory=list)
+    source_slide_ids: list[str] = Field(default_factory=list)
+    source_subtitles: list[ViewerCitationSubtitleSource] = Field(default_factory=list)
+    source_slides: list[ViewerCitationSlideSource] = Field(default_factory=list)
 
 
 class ViewerSection(BaseModel):

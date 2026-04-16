@@ -23,6 +23,7 @@ def _write_sample_material(
     include_dirty_math: bool = False,
     include_period_metadata: bool = False,
     include_faq_structured_payload: bool = False,
+    include_fragment_provenance: bool = False,
 ) -> None:
     """写入一份最小学习材料样例。
 
@@ -47,6 +48,10 @@ def _write_sample_material(
     source_pdf.write_bytes(b"%PDF-1.4\n")
     fragment_content = "测试正文。"
     fragment_payload: dict[str, object] | None = None
+    fragment_source_subtitle_ids: list[str] = []
+    fragment_source_slide_ids: list[str] = []
+    fragment_source_subtitles: list[dict[str, object]] = []
+    fragment_source_slides: list[dict[str, object]] = []
     fragment_strategy_name = "statement"
     fragment_source_tag = "raw_material_restatement"
     fragment_content_type = "原始课程资料重述"
@@ -98,6 +103,25 @@ def _write_sample_material(
         }
         section_content = "### 自由度说明\n\n阅读这里的解释。"
         section_content_with_cite = "### 自由度说明\n\n阅读这里的解释。[cite:F0001]"
+    if include_fragment_provenance:
+        fragment_source_subtitle_ids = ["sub_0001"]
+        fragment_source_slide_ids = ["slide_0001"]
+        fragment_source_subtitles = [
+            {
+                "subtitle_id": "sub_0001",
+                "start_ts": 0.0,
+                "end_ts": 12.0,
+                "text": "老师先定义自由度。",
+            }
+        ]
+        fragment_source_slides = [
+            {
+                "slide_id": "slide_0001",
+                "page_index": 1,
+                "vlm_summary": "本页在定义自由度。",
+                "extracted_text": "自由度定义",
+            }
+        ]
     material_payload = {
         "material_id": "material_test",
         "title": "Viewer Sample Material",
@@ -151,6 +175,10 @@ def _write_sample_material(
                 "source_tag": fragment_source_tag,
                 "content": fragment_content,
                 "structured_payload": fragment_payload,
+                "source_subtitle_ids": fragment_source_subtitle_ids,
+                "source_slide_ids": fragment_source_slide_ids,
+                "source_subtitles": fragment_source_subtitles,
+                "source_slides": fragment_source_slides,
             }
         ],
         "sections": [
@@ -286,6 +314,36 @@ def test_get_viewer_material_includes_structured_faq_citation_source(tmp_path: P
         "question": "什么是自由度？",
         "answer": "自由度表示描述系统状态所需的独立变量个数。",
     }
+
+
+def test_get_viewer_material_includes_fragment_provenance_details(tmp_path: Path) -> None:
+    """材料详情接口应把 fragment 对应的字幕与 PPT provenance 明细透传给前端。"""
+
+    _write_sample_material(tmp_path, include_fragment_provenance=True)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    citation_source = response.json()["periods"][0]["sections"][0]["citation_sources"][0]
+    assert citation_source["source_subtitle_ids"] == ["sub_0001"]
+    assert citation_source["source_slide_ids"] == ["slide_0001"]
+    assert citation_source["source_subtitles"] == [
+        {
+            "subtitle_id": "sub_0001",
+            "start_ts": 0.0,
+            "end_ts": 12.0,
+            "text": "老师先定义自由度。",
+        }
+    ]
+    assert citation_source["source_slides"] == [
+        {
+            "slide_id": "slide_0001",
+            "page_index": 1,
+            "vlm_summary": "本页在定义自由度。",
+            "extracted_text": "自由度定义",
+        }
+    ]
 
 
 def test_get_viewer_material_sanitizes_historical_math_markup(tmp_path: Path) -> None:
