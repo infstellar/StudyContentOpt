@@ -177,4 +177,204 @@ describe("MarkdownContent cite companion", () => {
     expect(document.body.textContent).not.toContain("第二条字幕");
     expect(document.body.textContent).not.toContain("slide_0002");
   });
+
+  it("会把 pinned cite 详情渲染为带图片与原始/解释分组的证据卡", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content: "正文",
+        contentWithCite: "正文[cite:F1001]",
+        citationSources: [
+          {
+            cite_id: "F1001",
+            strategy_name: "statement",
+            source_tag: "exposition",
+            content_type: "正文讲解",
+            preview_text: "证据预览",
+            full_text: "### 来源正文\n\n这里是 cite 对应的来源正文。",
+            source_subtitle_ids: ["sub_0101"],
+            source_slide_ids: ["slide_0101"],
+            source_subtitles: [
+              {
+                subtitle_id: "sub_0101",
+                start_ts: 5,
+                end_ts: 18,
+                text: "这是字幕原文。",
+                explanation: "这是字幕解释。",
+                omission_reason: null,
+              },
+            ],
+            source_slides: [
+              {
+                slide_id: "slide_0101",
+                page_index: 3,
+                image_url: "/api/assets?path=.cache/slide_0101.png",
+                vlm_summary:
+                  "```markdown\n\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n```",
+                extracted_text: "PPT 原始文字",
+                visual_entities: ["坐标系"],
+                formula_notes: [
+                  "```markdown\n\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n```",
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    await flushPromises();
+    await wrapper.get("[data-cite-token='true']").trigger("click");
+    await flushPromises();
+
+    expect(document.body.querySelectorAll(".inline-cite-evidence-card")).toHaveLength(2);
+    expect(document.body.textContent).toContain("来源正文");
+    expect(document.body.textContent).toContain("原始");
+    expect(document.body.textContent).toContain("解释");
+    const slideImage = document.body.querySelector(
+      ".inline-cite-evidence-card img"
+    ) as HTMLImageElement | null;
+    expect(slideImage?.getAttribute("src")).toBe("/api/assets?path=.cache/slide_0101.png");
+    expect(document.body.textContent).not.toContain("```markdown");
+    expect(document.body.textContent).toContain("\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta");
+  });
+
+  it("会在 cite PPT 证据缺少图片时回退为 text-only 卡片", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content: "正文",
+        contentWithCite: "正文[cite:F1002]",
+        citationSources: [
+          {
+            cite_id: "F1002",
+            strategy_name: "statement",
+            source_tag: "exposition",
+            content_type: "正文讲解",
+            preview_text: "证据预览",
+            full_text: "来源正文。",
+            source_subtitle_ids: [],
+            source_slide_ids: ["slide_0102"],
+            source_subtitles: [],
+            source_slides: [
+              {
+                slide_id: "slide_0102",
+                page_index: 4,
+                image_url: null,
+                vlm_summary: "这一页解释牛顿第二定律。",
+                extracted_text: "F = ma",
+                visual_entities: [],
+                formula_notes: [],
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    await flushPromises();
+    await wrapper.get("[data-cite-token='true']").trigger("click");
+    await flushPromises();
+
+    expect(document.body.textContent).toContain("slide_0102");
+    expect(document.body.textContent).toContain("F = ma");
+    expect(document.body.querySelector(".inline-cite-evidence-card img")).toBeNull();
+  });
+
+  it("会让 hover cite 预览保持轻量摘要，而不是提前展开证据卡", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content: "正文",
+        contentWithCite: "正文[cite:F1003]",
+        citationSources: [
+          {
+            cite_id: "F1003",
+            strategy_name: "statement",
+            source_tag: "exposition",
+            content_type: "正文讲解",
+            preview_text: "这是轻量预览。",
+            full_text: "来源正文。",
+            source_subtitle_ids: ["sub_0201"],
+            source_slide_ids: ["slide_0201"],
+            source_subtitles: [
+              {
+                subtitle_id: "sub_0201",
+                start_ts: 0,
+                end_ts: 6,
+                text: "字幕原文",
+                explanation: "字幕解释",
+                omission_reason: null,
+              },
+            ],
+            source_slides: [
+              {
+                slide_id: "slide_0201",
+                page_index: 1,
+                image_url: "/api/assets?path=.cache/slide_0201.png",
+                vlm_summary: "slide 摘要",
+                extracted_text: "slide 原文",
+                visual_entities: [],
+                formula_notes: [],
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    await flushPromises();
+    await wrapper.get("[data-cite-token='true']").trigger("mouseover");
+    await flushPromises();
+
+    expect(document.body.textContent).toContain("这是轻量预览。");
+    expect(document.body.textContent).toContain("字幕 1 条");
+    expect(document.body.textContent).toContain("PPT 1 页");
+    expect(document.body.querySelector(".inline-cite-evidence-card")).toBeNull();
+    expect(document.body.textContent).not.toContain("字幕解释");
+  });
+
+  it("不会把 cite 证据卡中的普通代码块误判为数学公式", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content: "正文",
+        contentWithCite: "正文[cite:F1004]",
+        citationSources: [
+          {
+            cite_id: "F1004",
+            strategy_name: "statement",
+            source_tag: "exposition",
+            content_type: "正文讲解",
+            preview_text: "证据预览",
+            full_text: "来源正文。",
+            source_subtitle_ids: [],
+            source_slide_ids: ["slide_0301"],
+            source_subtitles: [],
+            source_slides: [
+              {
+                slide_id: "slide_0301",
+                page_index: 2,
+                image_url: null,
+                vlm_summary: "```python\nprint('hello')\n```",
+                extracted_text: "",
+                visual_entities: [],
+                formula_notes: [],
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    await flushPromises();
+    await wrapper.get("[data-cite-token='true']").trigger("click");
+    await flushPromises();
+
+    const codeBlock = document.body.querySelector(
+      ".inline-cite-evidence-markdown pre code.language-python"
+    );
+    expect(codeBlock?.textContent).toContain("print('hello')");
+    expect(document.body.textContent).not.toContain("\\dot{\\mathbf");
+  });
 });

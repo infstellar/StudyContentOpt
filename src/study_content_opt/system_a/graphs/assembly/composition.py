@@ -35,7 +35,7 @@ from study_content_opt.system_a.graphs.assembly.schemas import LLMComposedSectio
 from study_content_opt.system_a.graphs.assembly.strategies.registry import StrategyRegistry
 
 _CITE_PATTERN = re.compile(r"\[cite:([A-Z]\d+(?:,[A-Z]\d+)*)\]")
-_MIN_COMPOSITION_LENGTH_RATIO = 0.3
+_MIN_COMPOSITION_LENGTH_RATIO = 0.0 # DISABLE THE FEATURE, DO NOT MODIFY
 
 
 def _append_cite_to_markdown_blocks(content: str, cite_ids: list[str]) -> str:

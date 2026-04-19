@@ -107,7 +107,8 @@ class ViewerCitationSlideSource(BaseModel):
     """viewer PPT 来源详情对象。
 
     作用：
-        表达某个 fragment 引用的单页 PPT 快照，供 cite 弹窗直接展示页码与文字摘要。
+        表达某个 fragment 引用的单页 PPT 快照，供 cite 弹窗直接展示页码、
+        图片锚点与文字摘要。
 
     调用场景：
         `ViewerCitationSource` 在透传 fragment provenance 时会附带该对象列表。
@@ -115,6 +116,7 @@ class ViewerCitationSlideSource(BaseModel):
 
     slide_id: str
     page_index: int
+    image_url: str | None = None
     vlm_summary: str
     extracted_text: str
     visual_entities: list[str] = Field(default_factory=list)

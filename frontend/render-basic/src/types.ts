@@ -48,6 +48,7 @@ export interface ViewerCitationSubtitleSource {
 export interface ViewerCitationSlideSource {
   slide_id: string;
   page_index: number;
+  image_url?: string | null;
   vlm_summary: string;
   extracted_text: string;
   visual_entities: string[];

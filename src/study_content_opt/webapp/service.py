@@ -129,6 +129,7 @@ class ArtifactMaterialService:
             if fragment.cite_id is not None
         }
         explanation_lookup = self._build_raw_material_explanation_lookup(learning_material)
+        slide_image_lookup = self._build_citation_slide_image_lookup(learning_material)
         sections_by_period_id = self._group_sections_by_period(learning_material)
         period_metadata_lookup = {
             item.period_id: ViewerPeriodMetadata.model_validate(item.model_dump(mode="json"))
@@ -140,6 +141,7 @@ class ArtifactMaterialService:
                 material_id=learning_material.material_id,
                 fragment_lookup=fragment_lookup,
                 explanation_lookup=explanation_lookup,
+                slide_image_lookup=slide_image_lookup,
             )
             for section in learning_material.sections
             if section.placement == "before_all"
@@ -150,6 +152,7 @@ class ArtifactMaterialService:
                 material_id=learning_material.material_id,
                 fragment_lookup=fragment_lookup,
                 explanation_lookup=explanation_lookup,
+                slide_image_lookup=slide_image_lookup,
             )
             for section in learning_material.sections
             if section.placement == "after_all"
@@ -170,6 +173,7 @@ class ArtifactMaterialService:
                         material_id=learning_material.material_id,
                         fragment_lookup=fragment_lookup,
                         explanation_lookup=explanation_lookup,
+                        slide_image_lookup=slide_image_lookup,
                     )
                     for section in sections_by_period_id.get(period.period_id, [])
                 ],
@@ -289,6 +293,7 @@ class ArtifactMaterialService:
         material_id: str,
         fragment_lookup: dict[str, StrategyFragment],
         explanation_lookup: dict[str, RawMaterialPeriodExplanation],
+        slide_image_lookup: dict[tuple[str, str], str | None],
     ) -> ViewerSection:
         """把原始 section 转换为 viewer section。
 
@@ -319,7 +324,8 @@ class ArtifactMaterialService:
             fragment = fragment_lookup.get(fragment_id)
             if fragment is None:
                 continue
-            explanation_period = explanation_lookup.get(fragment.period_id or section.period_id)
+            resolved_period_id = fragment.period_id or section.period_id
+            explanation_period = explanation_lookup.get(resolved_period_id)
             subtitle_explanation_lookup = (
                 {
                     item.subtitle_id: item
@@ -366,10 +372,17 @@ class ArtifactMaterialService:
                         ViewerCitationSlideSource(
                             slide_id=item.slide_id,
                             page_index=item.page_index,
+                            image_url=(
+                                slide_image_lookup.get((resolved_period_id, item.slide_id))
+                                if resolved_period_id is not None
+                                else None
+                            ),
                             vlm_summary=sanitize_markdown_text(item.vlm_summary),
                             extracted_text=sanitize_markdown_text(item.extracted_text),
                             visual_entities=list(item.visual_entities),
-                            formula_notes=list(item.formula_notes),
+                            formula_notes=[
+                                sanitize_markdown_text(note) for note in item.formula_notes
+                            ],
                         )
                         for item in fragment.source_slides
                     ],
@@ -419,6 +432,31 @@ class ArtifactMaterialService:
             title="原始资料解释",
             content=sanitize_markdown_text(explanation.companion_content),
         )
+
+    def _build_citation_slide_image_lookup(
+        self,
+        learning_material: LearningMaterial,
+    ) -> dict[tuple[str, str], str | None]:
+        """按 period 与 slide 身份建立 cite 侧可复用的图片 URL 查找表。
+
+        作用：
+            让 cite DTO 在不依赖前端反查 `periods[].slides[]` 的前提下，
+            直接获得当前 slide 对应的图片锚点 URL。
+
+        关键输入输出：
+            输入为完整学习材料对象；输出为 `(period_id, slide_id) -> image_url` 查找表。
+
+        调用场景：
+            `load_viewer_material()` 在构造 cite source DTO 前调用。
+        """
+
+        slide_image_lookup: dict[tuple[str, str], str | None] = {}
+        for period in learning_material.content_core.periods:
+            for slide_unit in period.slide_units:
+                slide_image_lookup[(period.period_id, slide_unit.slide_id)] = (
+                    self._build_asset_url(slide_unit.image_path)
+                )
+        return slide_image_lookup
 
     def _build_preview_text(self, content: str) -> str:
         """把 fragment 正文压缩为 hover 卡片中的短摘要。

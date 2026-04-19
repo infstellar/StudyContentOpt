@@ -14,12 +14,15 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 
 import { typesetElement } from "../composables/useMathJax";
 import CitationFaqContent from "./CitationFaqContent.vue";
-import type { ViewerCitationSource } from "../types";
+import type { ViewerCitationSlideSource, ViewerCitationSource } from "../types";
 
 const props = defineProps<{
   content: string;
   contentWithCite?: string | null;
   citationSources?: ViewerCitationSource[];
+}>();
+const emit = defineEmits<{
+  openCitationSlidePreview: [slide: ViewerCitationSlideSource];
 }>();
 
 const containerRef = ref<HTMLElement | null>(null);
@@ -322,6 +325,50 @@ const hasActiveProvenance = computed(
   () =>
     activeCitationSubtitles.value.length > 0 || activeCitationSlides.value.length > 0
 );
+
+/**
+ * 作用：
+ *   把 cite 证据卡中的正文统一走 Markdown + MathJax 渲染链，
+ *   让原始锚点、解释文本和公式线索共享一致的兼容行为。
+ *
+ * 关键输入输出：
+ *   输入为可能为空的 Markdown 文本；输出为可直接插入 `v-html` 的 HTML 片段。
+ *
+ * 调用场景：
+ *   pinned cite modal 渲染字幕与 PPT 证据卡时调用。
+ */
+function renderEvidenceMarkdown(source: string | null | undefined): string {
+  if (!source?.trim()) {
+    return "";
+  }
+  return renderMarkdownWithProtectedMath(source);
+}
+
+/**
+ * 作用：
+ *   为 omission 场景生成统一的回退说明文本，继续复用证据卡渲染链。
+ *
+ * 调用场景：
+ *   字幕证据卡在没有 explanation、只有 omission_reason 时调用。
+ */
+function buildOmissionMarkdown(omissionReason: string | null | undefined): string {
+  if (!omissionReason?.trim()) {
+    return "";
+  }
+  return `未展开原因：${omissionReason}`;
+}
+
+/**
+ * 作用：
+ *   把 cite 里的 PPT 图片点击事件上抛给外层页面，
+ *   以便复用与右侧栏一致的 slide 预览弹层。
+ *
+ * 调用场景：
+ *   用户在 pinned cite modal 中点击 PPT 证据图时调用。
+ */
+function openCitationSlidePreview(slide: ViewerCitationSlideSource): void {
+  emit("openCitationSlidePreview", slide);
+}
 
 /**
  * 作用：
@@ -663,54 +710,124 @@ onUnmounted(() => {
             <span>content_type: {{ activeCitationSource?.content_type || "none" }}</span>
           </div>
           <div class="inline-cite-modal-content">
-            <CitationFaqContent v-if="activeFaqPayload" :payload="activeFaqPayload" />
-            <article
-              v-else
-              class="markdown-content inline-cite-modal-markdown"
-              v-html="activeCitationSourceHtml"
-            ></article>
-            <section v-if="hasActiveProvenance" class="inline-cite-provenance">
-              <h5>引用依据</h5>
-              <div v-if="activeCitationSubtitles.length" class="inline-cite-provenance-group">
-                <span class="inline-cite-provenance-label">字幕</span>
-                <ul>
-                  <li v-for="subtitle in activeCitationSubtitles" :key="subtitle.subtitle_id">
-                    <strong>{{ subtitle.subtitle_id }}</strong>
-                    <span>
-                      {{ formatCitationTimestamp(subtitle.start_ts) }}-{{
-                        formatCitationTimestamp(subtitle.end_ts)
-                      }}
-                    </span>
-                    <p class="inline-cite-provenance-kind">原始</p>
-                    <p>{{ subtitle.text }}</p>
-                    <template v-if="subtitle.explanation || subtitle.omission_reason">
-                      <p class="inline-cite-provenance-kind">解释</p>
-                      <p v-if="subtitle.explanation">{{ subtitle.explanation }}</p>
-                      <p v-else>未展开原因：{{ subtitle.omission_reason }}</p>
-                    </template>
-                  </li>
-                </ul>
-              </div>
-              <div v-if="activeCitationSlides.length" class="inline-cite-provenance-group">
-                <span class="inline-cite-provenance-label">PPT</span>
-                <ul>
-                  <li v-for="slide in activeCitationSlides" :key="slide.slide_id">
-                    <strong>{{ slide.slide_id }}</strong>
-                    <span>第 {{ slide.page_index }} 页</span>
-                    <p v-if="slide.extracted_text" class="inline-cite-provenance-kind">原始</p>
-                    <p v-if="slide.extracted_text">{{ slide.extracted_text }}</p>
-                    <p v-if="slide.vlm_summary" class="inline-cite-provenance-kind">解释</p>
-                    <p v-if="slide.vlm_summary">{{ slide.vlm_summary }}</p>
-                    <p v-if="slide.visual_entities.length > 0">
-                      关键实体：{{ slide.visual_entities.join("、") }}
-                    </p>
-                    <p v-if="slide.formula_notes.length > 0">
-                      公式线索：{{ slide.formula_notes.join("、") }}
-                    </p>
-                  </li>
-                </ul>
-              </div>
-            </section>
+            <div class="inline-cite-evidence-layout">
+              <section class="inline-cite-source-block">
+                <span class="inline-cite-evidence-section-label">来源正文</span>
+                <CitationFaqContent v-if="activeFaqPayload" :payload="activeFaqPayload" />
+                <article
+                  v-else
+                  class="markdown-content inline-cite-modal-markdown"
+                  v-html="activeCitationSourceHtml"
+                ></article>
+              </section>
+              <section v-if="hasActiveProvenance" class="inline-cite-evidence-section">
+                <span class="inline-cite-evidence-section-label">引用依据</span>
+                <div class="inline-cite-evidence-list">
+                  <article
+                    v-for="subtitle in activeCitationSubtitles"
+                    :key="subtitle.subtitle_id"
+                    class="inline-cite-evidence-card inline-cite-evidence-card--subtitle"
+                  >
+                    <header class="inline-cite-evidence-card-header">
+                      <div>
+                        <span class="inline-cite-evidence-kind">字幕</span>
+                        <h5>{{ subtitle.subtitle_id }}</h5>
+                      </div>
+                      <span class="inline-cite-evidence-meta">
+                        {{ formatCitationTimestamp(subtitle.start_ts) }}-{{
+                          formatCitationTimestamp(subtitle.end_ts)
+                        }}
+                      </span>
+                    </header>
+                    <div class="inline-cite-evidence-card-body">
+                      <section class="inline-cite-evidence-group">
+                        <span class="inline-cite-evidence-group-label">原始</span>
+                        <div
+                          class="markdown-content inline-cite-evidence-markdown"
+                          v-html="renderEvidenceMarkdown(subtitle.text)"
+                        ></div>
+                      </section>
+                      <section
+                        v-if="subtitle.explanation || subtitle.omission_reason"
+                        class="inline-cite-evidence-group"
+                      >
+                        <span class="inline-cite-evidence-group-label">解释</span>
+                        <div
+                          class="markdown-content inline-cite-evidence-markdown"
+                          v-html="
+                            renderEvidenceMarkdown(
+                              subtitle.explanation ||
+                                buildOmissionMarkdown(subtitle.omission_reason)
+                            )
+                          "
+                        ></div>
+                      </section>
+                    </div>
+                  </article>
+                  <article
+                    v-for="slide in activeCitationSlides"
+                    :key="slide.slide_id"
+                    class="inline-cite-evidence-card inline-cite-evidence-card--slide"
+                  >
+                    <header class="inline-cite-evidence-card-header">
+                      <div>
+                        <span class="inline-cite-evidence-kind">PPT</span>
+                        <h5>{{ slide.slide_id }}</h5>
+                      </div>
+                      <span class="inline-cite-evidence-meta">第 {{ slide.page_index }} 页</span>
+                    </header>
+                    <div class="inline-cite-evidence-card-body">
+                      <button
+                        v-if="slide.image_url"
+                        type="button"
+                        class="inline-cite-evidence-image-button"
+                        @click="openCitationSlidePreview(slide)"
+                      >
+                        <img
+                          class="inline-cite-evidence-image"
+                          :src="slide.image_url"
+                          :alt="`${slide.slide_id} 第 ${slide.page_index} 页`"
+                        />
+                      </button>
+                      <section v-if="slide.extracted_text" class="inline-cite-evidence-group">
+                        <span class="inline-cite-evidence-group-label">原始</span>
+                        <div
+                          class="markdown-content inline-cite-evidence-markdown"
+                          v-html="renderEvidenceMarkdown(slide.extracted_text)"
+                        ></div>
+                      </section>
+                      <section
+                        v-if="
+                          slide.vlm_summary ||
+                          slide.visual_entities.length > 0 ||
+                          slide.formula_notes.length > 0
+                        "
+                        class="inline-cite-evidence-group"
+                      >
+                        <span class="inline-cite-evidence-group-label">解释</span>
+                        <div
+                          v-if="slide.vlm_summary"
+                          class="markdown-content inline-cite-evidence-markdown"
+                          v-html="renderEvidenceMarkdown(slide.vlm_summary)"
+                        ></div>
+                        <p
+                          v-if="slide.visual_entities.length > 0"
+                          class="inline-cite-evidence-note"
+                        >
+                          关键实体：{{ slide.visual_entities.join("、") }}
+                        </p>
+                        <div
+                          v-for="(formulaNote, index) in slide.formula_notes"
+                          :key="`${slide.slide_id}-formula-${index}`"
+                          class="markdown-content inline-cite-evidence-markdown"
+                          v-html="renderEvidenceMarkdown(formulaNote)"
+                        ></div>
+                      </section>
+                    </div>
+                  </article>
+                </div>
+              </section>
+            </div>
           </div>
         </div>
       </div>

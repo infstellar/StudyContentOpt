@@ -12,7 +12,12 @@ import { computed, onMounted, ref } from "vue";
 import { fetchMaterialSummaries, fetchViewerMaterial } from "./api";
 import MarkdownContent from "./components/MarkdownContent.vue";
 import SlideTextContent from "./components/SlideTextContent.vue";
-import type { ViewerMaterial, ViewerMaterialSummary, ViewerSlide } from "./types";
+import type {
+  ViewerCitationSlideSource,
+  ViewerMaterial,
+  ViewerMaterialSummary,
+  ViewerSlide,
+} from "./types";
 
 const materials = ref<ViewerMaterialSummary[]>([]);
 const currentMaterial = ref<ViewerMaterial | null>(null);
@@ -107,6 +112,55 @@ function selectPeriod(periodId: string): void {
  */
 function openSlidePreview(slide: ViewerSlide): void {
   previewingSlide.value = slide;
+}
+
+/**
+ * 作用：
+ *   把 cite 弹层里的 PPT 证据映射到统一的 slide 预览弹层，
+ *   优先复用当前材料中已有的 `ViewerSlide`，找不到时再构造回退预览对象。
+ *
+ * 关键输入输出：
+ *   输入为 cite 中的单个 PPT 来源；输出通过响应式状态打开统一 preview overlay。
+ *
+ * 调用场景：
+ *   `MarkdownContent` 在 cite pinned modal 中点击 PPT 图片时调用。
+ */
+function openCitationSlidePreview(slide: ViewerCitationSlideSource): void {
+  const matchedSlide = currentMaterial.value?.periods
+    .flatMap((period) => period.slides)
+    .find(
+      (item) =>
+        item.slide_id === slide.slide_id &&
+        item.page_index === slide.page_index &&
+        item.image_url === slide.image_url
+    );
+  if (matchedSlide) {
+    openSlidePreview(matchedSlide);
+    return;
+  }
+
+  openSlidePreview({
+    slide_instance_id: `citation:${slide.slide_id}:${slide.page_index}`,
+    period_id: activePeriodId.value,
+    slide_id: slide.slide_id,
+    page_index: slide.page_index,
+    image_url: slide.image_url ?? null,
+    source_file_url: null,
+    slide_type: "citation",
+    visual_content_type: "citation_source",
+    extracted_text: slide.extracted_text,
+    vlm_summary: slide.vlm_summary,
+    visual_entities: [...slide.visual_entities],
+    formula_notes: [...slide.formula_notes],
+    renderer_type: "slide_card",
+    interaction_context: {
+      material_id: currentMaterial.value?.material_id ?? "",
+      period_id: activePeriodId.value,
+      slide_instance_id: `citation:${slide.slide_id}:${slide.page_index}`,
+      slide_id: slide.slide_id,
+      anchor_type: "slide",
+    },
+  });
 }
 
 /**
@@ -387,6 +441,7 @@ onMounted(() => {
               :content="section.content"
               :content-with-cite="section.content_with_cite"
               :citation-sources="section.citation_sources"
+              @open-citation-slide-preview="openCitationSlidePreview"
             />
           </div>
         </section>
@@ -410,6 +465,7 @@ onMounted(() => {
                 :content="activePeriod.companion_block.content"
                 :content-with-cite="activePeriod.companion_block.content"
                 :citation-sources="[]"
+                @open-citation-slide-preview="openCitationSlidePreview"
               />
             </details>
           </div>
@@ -440,6 +496,7 @@ onMounted(() => {
                 :content="section.content"
                 :content-with-cite="section.content_with_cite"
                 :citation-sources="section.citation_sources"
+                @open-citation-slide-preview="openCitationSlidePreview"
               />
             </details>
           </div>
@@ -471,6 +528,7 @@ onMounted(() => {
               :content="section.content"
               :content-with-cite="section.content_with_cite"
               :citation-sources="section.citation_sources"
+              @open-citation-slide-preview="openCitationSlidePreview"
             />
           </div>
         </section>

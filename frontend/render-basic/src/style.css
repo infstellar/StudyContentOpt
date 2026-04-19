@@ -426,6 +426,113 @@ button {
   margin-top: 0;
 }
 
+.inline-cite-evidence-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.inline-cite-source-block,
+.inline-cite-evidence-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.inline-cite-evidence-section-label {
+  color: #47658f;
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+}
+
+.inline-cite-evidence-list {
+  display: grid;
+  gap: 14px;
+}
+
+.inline-cite-evidence-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px;
+  border: 1px solid rgba(36, 84, 160, 0.12);
+  border-radius: 20px;
+  background: linear-gradient(180deg, #fbfdff 0%, #f4f8ff 100%);
+}
+
+.inline-cite-evidence-card-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.inline-cite-evidence-card-header h5 {
+  margin: 4px 0 0;
+  color: #16365f;
+  font-size: 1rem;
+}
+
+.inline-cite-evidence-kind,
+.inline-cite-evidence-group-label {
+  color: #47658f;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.inline-cite-evidence-meta {
+  color: #617896;
+  font-size: 0.86rem;
+  white-space: nowrap;
+}
+
+.inline-cite-evidence-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.inline-cite-evidence-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.78);
+}
+
+.inline-cite-evidence-markdown {
+  font-size: 0.96rem;
+}
+
+.inline-cite-evidence-markdown :is(h1, h2, h3, h4) {
+  margin-top: 0;
+}
+
+.inline-cite-evidence-markdown p,
+.inline-cite-evidence-note {
+  margin: 0;
+}
+
+.inline-cite-evidence-image-button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: zoom-in;
+}
+
+.inline-cite-evidence-image {
+  width: min(100%, 420px);
+  border: 1px solid rgba(24, 65, 129, 0.12);
+  border-radius: 16px;
+  background: #fff;
+  object-fit: contain;
+  box-shadow: 0 10px 28px rgba(18, 46, 88, 0.12);
+}
+
 .citation-faq-content {
   display: flex;
   flex-direction: column;
@@ -609,7 +716,7 @@ button {
 .preview-overlay {
   position: fixed;
   inset: 0;
-  z-index: 20;
+  z-index: 60;
   display: flex;
   align-items: center;
   justify-content: center;

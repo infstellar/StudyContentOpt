@@ -25,6 +25,7 @@ def _write_sample_material(
     include_faq_structured_payload: bool = False,
     include_fragment_provenance: bool = True,
     include_explanation_layer: bool = True,
+    include_slide_image_asset: bool = True,
 ) -> None:
     """写入一份最小学习材料样例。
 
@@ -43,7 +44,8 @@ def _write_sample_material(
     cache_dir = project_root / ".cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     image_path = cache_dir / "slide_0001.png"
-    image_path.write_bytes(b"fake-image")
+    if include_slide_image_asset:
+        image_path.write_bytes(b"fake-image")
     source_pdf = project_root / "courses" / "sample.pdf"
     source_pdf.parent.mkdir(parents=True, exist_ok=True)
     source_pdf.write_bytes(b"%PDF-1.4\n")
@@ -113,14 +115,43 @@ def _write_sample_material(
                 "start_ts": 0.0,
                 "end_ts": 12.0,
                 "text": "老师先定义自由度。",
+                "explanation": (
+                    "```markdown\n"
+                    "\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n"
+                    "```"
+                    if include_dirty_math
+                    else None
+                ),
             }
         ]
         fragment_source_slides = [
             {
                 "slide_id": "slide_0001",
                 "page_index": 1,
-                "vlm_summary": "本页在定义自由度。",
-                "extracted_text": "自由度定义",
+                "vlm_summary": (
+                    "页面给出 \x07u_r 的变化关系。\n\n"
+                    "```markdown\n"
+                    "\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n"
+                    "```"
+                    if include_dirty_math
+                    else "本页在定义自由度。"
+                ),
+                "extracted_text": (
+                    "```markdown\n"
+                    "\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n"
+                    "```"
+                    if include_dirty_math
+                    else "自由度定义"
+                ),
+                "formula_notes": (
+                    [
+                        "```markdown\n"
+                        "\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n"
+                        "```"
+                    ]
+                    if include_dirty_math
+                    else []
+                ),
             }
         ]
     material_payload = {
@@ -145,7 +176,9 @@ def _write_sample_material(
                             "start_ts_optional": 0.0,
                             "end_ts_optional": 60.0,
                             "source_path": "courses/sample.pdf",
-                            "image_path": ".cache/slide_0001.png",
+                            "image_path": (
+                                ".cache/slide_0001.png" if include_slide_image_asset else None
+                            ),
                             "extracted_text": slide_extracted_text,
                             "vlm_summary": slide_vlm_summary,
                             "visual_entities": ["entity_a"],
@@ -223,7 +256,13 @@ def _write_sample_material(
                             "start_ts": 0.0,
                             "end_ts": 12.0,
                             "raw_text": "老师先定义自由度。",
-                            "explanation": "这里是在给“自由度”一个学生可理解的入口解释。",
+                            "explanation": (
+                                "```markdown\n"
+                                "\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n"
+                                "```"
+                                if include_dirty_math
+                                else "这里是在给“自由度”一个学生可理解的入口解释。"
+                            ),
                             "omission_reason": None,
                         }
                     ],
@@ -366,6 +405,7 @@ def test_get_viewer_material_includes_fragment_provenance_details(tmp_path: Path
         {
             "slide_id": "slide_0001",
             "page_index": 1,
+            "image_url": "/api/assets?path=.cache/slide_0001.png",
             "vlm_summary": "本页在定义自由度。",
             "extracted_text": "自由度定义",
             "visual_entities": [],
@@ -393,6 +433,17 @@ def test_get_viewer_material_sanitizes_historical_math_markup(tmp_path: Path) ->
     ]
     assert "\u0007" not in citation_source["full_text"]
     assert "```markdown" not in citation_source["full_text"]
+    assert "```markdown" not in citation_source["source_subtitles"][0]["explanation"]
+    assert "\\[\n\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n\\]" in citation_source[
+        "source_subtitles"
+    ][0]["explanation"]
+    assert "\u0007" not in citation_source["source_slides"][0]["vlm_summary"]
+    assert "```markdown" not in citation_source["source_slides"][0]["vlm_summary"]
+    assert "```markdown" not in citation_source["source_slides"][0]["extracted_text"]
+    assert "```markdown" not in citation_source["source_slides"][0]["formula_notes"][0]
+    assert "\\[\n\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n\\]" in citation_source[
+        "source_slides"
+    ][0]["formula_notes"][0]
 
 
 def test_get_viewer_material_sanitizes_slide_text_for_formula_rendering(tmp_path: Path) -> None:
@@ -414,6 +465,29 @@ def test_get_viewer_material_sanitizes_slide_text_for_formula_rendering(tmp_path
     assert "```markdown" not in slide["extracted_text"]
     assert "\\[\n\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n\\]" in slide[
         "extracted_text"
+    ]
+
+
+def test_get_viewer_material_keeps_text_only_cite_slide_when_image_is_missing(tmp_path: Path) -> None:
+    """材料详情接口应在 cite slide 缺图时保留 text-only 回退，而不是隐藏整条来源。"""
+
+    _write_sample_material(tmp_path, include_slide_image_asset=False)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    citation_source = response.json()["periods"][0]["sections"][0]["citation_sources"][0]
+    assert citation_source["source_slides"] == [
+        {
+            "slide_id": "slide_0001",
+            "page_index": 1,
+            "image_url": None,
+            "vlm_summary": "本页在定义自由度。",
+            "extracted_text": "自由度定义",
+            "visual_entities": [],
+            "formula_notes": [],
+        }
     ]
 
 

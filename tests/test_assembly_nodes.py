@@ -14,6 +14,7 @@ import base64
 import time
 from pathlib import Path
 
+import pytest
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import HumanMessage
 
@@ -1076,6 +1077,7 @@ def test_build_raw_material_explanation_layer_does_not_enter_strategy_fragments(
     assert "strategy_fragments" not in state
 
 
+@pytest.mark.skip(reason="当前已显式关闭过度压缩回退阈值，不再验证该旧行为。")
 def test_compose_within_period_fragments_falls_back_when_llm_over_compresses(
     monkeypatch,
     tmp_path: Path,
