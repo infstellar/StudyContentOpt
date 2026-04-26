@@ -57,6 +57,7 @@ def build_run_request(
         主运行脚本在执行图之前写入该对象。
     """
 
+    status = "composition_failed" if state.get("composition_failed") else "ok"
     return {
         "sample_size": sample_size,
         "transcript_path": str(transcript_path),
@@ -102,7 +103,7 @@ def build_run_result(
         else 0,
         "artifact_paths": list(state.get("artifact_paths", [])),
         "validation_issue_count": len(issues),
-        "status": "ok",
+        "status": status,
         "finished_at": datetime.now(UTC).isoformat(),
     }
 

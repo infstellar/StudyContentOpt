@@ -1961,6 +1961,7 @@ def _load_cached_response[StructuredResponseT: BaseModel](
             "Ignoring semantically invalid LLM cache payload",
             operation_name=operation_name,
             cache_path=str(cache_path),
+            bad_cache_hit=True,
             error=str(error),
         )
         _safe_delete_cache_file(cache_path)

@@ -35,7 +35,128 @@ from study_content_opt.system_a.graphs.assembly.schemas import LLMComposedSectio
 from study_content_opt.system_a.graphs.assembly.strategies.registry import StrategyRegistry
 
 _CITE_PATTERN = re.compile(r"\[cite:([A-Z]\d+(?:,[A-Z]\d+)*)\]")
-_MIN_COMPOSITION_LENGTH_RATIO = 0.0 # DISABLE THE FEATURE, DO NOT MODIFY
+
+
+class CompositionFailureError(RuntimeError):
+    """单个 period 的 LLM-B 组合失败。
+
+    作用：
+        把 LLM-B 组合失败从普通 validation issue 升级为显式领域错误，
+        让上层节点可以阻止失败结果被当作完整学习材料接受。
+
+    核心字段含义：
+        `period_id` 标识失败的 period；`fragment_count` 表示本次参与 LLM-B
+        组合的片段数；`stage` 标识失败阶段；`reason` 保存可读失败原因。
+
+    调用场景：
+        `compose_within_period_fragments_with_llm()` 在组合结果未通过接受条件时抛出，
+        `compose_fragments()` 捕获后聚合为全局失败状态。
+    """
+
+    def __init__(
+        self,
+        *,
+        period_id: str,
+        fragment_count: int,
+        stage: str,
+        reason: str,
+    ) -> None:
+        """保存失败上下文并构造可读错误消息。"""
+
+        self.period_id = period_id
+        self.fragment_count = fragment_count
+        self.stage = stage
+        self.reason = reason
+        super().__init__(self.to_issue())
+
+    def to_issue(self) -> str:
+        """把失败上下文转换为 validation issue 文案。"""
+
+        return (
+            "Composition failure for period "
+            f"'{self.period_id}' at {self.stage}: {self.reason}"
+        )
+
+
+class EmptyCompositionSectionsError(ValueError):
+    """LLM-B 返回了结构合法但不可用的空融合结果。
+
+    作用：
+        区分“JSON/schema 解析失败”和“业务语义上没有产出 section”的情况，
+        让调用方可以显式拒绝本次组合，同时避免把空结果写入缓存。
+
+    核心字段含义：
+        该异常不携带额外字段，错误消息用于日志和调试 trace。
+
+    调用场景：
+        `compose_within_period_fragments_with_llm()` 传入缓存层的 response validator
+        在发现无可用 section 时抛出。
+    """
+
+
+def _validate_non_empty_composition_response(
+    response: LLMComposedSectionResponse,
+) -> None:
+    """校验 LLM-B 融合响应至少包含一个可用 section。
+
+    作用：
+        把 `{"sections": []}` 或只有空正文的响应视为语义失败，
+        防止这类 provider 成功响应进入结构化缓存。
+
+    关键输入输出：
+        输入为 LLM-B 的结构化响应；输出为空，校验失败时抛出异常。
+
+    调用场景：
+        `compose_within_period_fragments_with_llm()` 调用缓存层时作为
+        `response_validator` 传入。
+    """
+
+    if any(item.content.strip() for item in response.sections):
+        return
+    raise EmptyCompositionSectionsError("LLM-B composition response contains no usable sections.")
+
+
+def _raise_composition_failure(
+    *,
+    period_id: str,
+    fragment_count: int,
+    stage: str,
+    reason: str,
+    issues: list[str] | None,
+    error_type: str | None = None,
+) -> None:
+    """记录并抛出 LLM-B 组合失败。
+
+    作用：
+        统一 composition failure 的日志、validation issue 和异常对象，
+        避免各失败分支自行拼接不一致的文案。
+
+    关键输入输出：
+        输入为失败 period、片段数量、阶段和原因；输出为抛出
+        `CompositionFailureError`，不会正常返回。
+
+    调用场景：
+        `compose_within_period_fragments_with_llm()` 在解析、校验或空输出失败时调用。
+    """
+
+    error = CompositionFailureError(
+        period_id=period_id,
+        fragment_count=fragment_count,
+        stage=stage,
+        reason=reason,
+    )
+    logger.warning(
+        "LLM-B composition failed",
+        operation_name="within_period_composition",
+        period_id=period_id,
+        fragment_count=fragment_count,
+        stage=stage,
+        reason=reason,
+        error_type=error_type or type(error).__name__,
+    )
+    if issues is not None:
+        issues.append(error.to_issue())
+    raise error
 
 
 def _append_cite_to_markdown_blocks(content: str, cite_ids: list[str]) -> str:
@@ -277,32 +398,6 @@ def _split_fragments_for_composition(
     return preserved_fragments, composable_fragments
 
 
-def _is_composition_too_compressed(
-    *,
-    source_fragments: list[StrategyFragment],
-    composed_sections: list[ComposedSection],
-) -> bool:
-    """判断结构润色结果是否出现了明显压缩。
-
-    作用：
-        用最保守的长度比规则拦截“把大量片段压成很短总结”的结果，
-        在模型没有遵守“不删句”约束时自动触发回退。
-
-    关键输入输出：
-        输入为参与本次融合的原始片段和润色后的 section；
-        输出为布尔值，表示是否应该回退到机械映射。
-
-    调用场景：
-        `compose_within_period_fragments_with_llm()` 在拿到 LLM 结果后调用。
-    """
-
-    input_chars = sum(len(fragment.content or "") for fragment in source_fragments)
-    output_chars = sum(len(section.content or "") for section in composed_sections)
-    if input_chars <= 0:
-        return False
-    return (output_chars / input_chars) < _MIN_COMPOSITION_LENGTH_RATIO
-
-
 def sort_fragments_by_registry_order(
     *,
     fragments: list[StrategyFragment],
@@ -340,7 +435,7 @@ def build_mechanical_sections(
         输出为按顺序生成的最终段落列表。
 
     调用场景：
-        `before_all` / `after_all` 机械映射，以及 LLM 融合失败时的保守回退路径。
+        `before_all` / `after_all` 机械映射，以及 preserved fragments 的保留路径。
     """
 
     ordered_items = sort_fragments_by_registry_order(fragments=fragments, registry=registry)
@@ -455,37 +550,53 @@ def compose_within_period_fragments_with_llm(
                 "period_id": period.period_id,
                 "prompt": prompt,
             },
+            response_validator=_validate_non_empty_composition_response,
         )
-    except OutputParserException as error:
-        msg = (
-            "LLM-B composition returned malformed structured output for period "
-            f"'{period.period_id}', discarded this response and fell back to mechanical mapping."
-        )
-        logger.warning(
-            msg,
+    except EmptyCompositionSectionsError as error:
+        _raise_composition_failure(
             period_id=period.period_id,
+            fragment_count=len(composable_fragments),
+            stage="response_validation",
+            reason="LLM-B composition returned no usable sections.",
+            issues=issues,
             error_type=type(error).__name__,
         )
-        if issues is not None:
-            issues.append(msg)
-        response = LLMComposedSectionResponse(sections=[])
+    except OutputParserException as error:
+        _raise_composition_failure(
+            period_id=period.period_id,
+            fragment_count=len(composable_fragments),
+            stage="structured_output_parse",
+            reason="LLM-B composition returned malformed structured output.",
+            issues=issues,
+            error_type=type(error).__name__,
+        )
     llm_sections: list[ComposedSection] = []
     for order, item in enumerate(response.sections, start=1):
         content_with_cite = item.content.strip()
         if not content_with_cite:
             continue
-        llm_sections.append(
-            _build_composed_section(
-                section_id=f"section_{period.period_id}_{order + len(sections):03d}",
-                placement="within_period",
+        section_issues: list[str] = []
+        section = _build_composed_section(
+            section_id=f"section_{period.period_id}_{order + len(sections):03d}",
+            placement="within_period",
+            period_id=period.period_id,
+            order=order + len(sections),
+            content_type=item.content_type,
+            content_with_cite=content_with_cite,
+            fragment_lookup=fragment_lookup,
+            issues=section_issues,
+        )
+        if section_issues:
+            if issues is not None:
+                issues.extend(section_issues)
+            _raise_composition_failure(
                 period_id=period.period_id,
-                order=order + len(sections),
-                content_type=item.content_type,
-                content_with_cite=content_with_cite,
-                fragment_lookup=fragment_lookup,
+                fragment_count=len(composable_fragments),
+                stage="citation_validation",
+                reason="; ".join(section_issues),
                 issues=issues,
             )
-        )
+        llm_sections.append(section)
     logger.info(
         "Completed within-period composition",
         period_id=period.period_id,
@@ -493,41 +604,13 @@ def compose_within_period_fragments_with_llm(
         llm_section_count=len(response.sections),
     )
 
-    # 这里保留一个保守回退，避免结构化润色阶段把已生成的内容全部丢失。
     if not llm_sections:
-        msg = (
-            "LLM-B composition returned no sections for period "
-            f"'{period.period_id}', fell back to mechanical mapping."
-        )
-        logger.warning(msg)
-        if issues is not None:
-            issues.append(msg)
-        llm_sections = build_mechanical_sections(
-            fragments=composable_fragments,
-            placement="within_period",
-            section_id_prefix=f"section_{period.period_id}",
-            registry=registry,
+        _raise_composition_failure(
             period_id=period.period_id,
-            start_order=len(sections) + 1,
-        )
-    elif _is_composition_too_compressed(
-        source_fragments=composable_fragments,
-        composed_sections=llm_sections,
-    ):
-        msg = (
-            "LLM-B composition compressed content too aggressively for period "
-            f"'{period.period_id}', fell back to mechanical mapping."
-        )
-        logger.warning(msg)
-        if issues is not None:
-            issues.append(msg)
-        llm_sections = build_mechanical_sections(
-            fragments=composable_fragments,
-            placement="within_period",
-            section_id_prefix=f"section_{period.period_id}",
-            registry=registry,
-            period_id=period.period_id,
-            start_order=len(sections) + 1,
+            fragment_count=len(composable_fragments),
+            stage="response_validation",
+            reason="LLM-B composition returned no usable sections.",
+            issues=issues,
         )
 
     sections.extend(llm_sections)

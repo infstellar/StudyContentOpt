@@ -104,6 +104,7 @@ def build_period_segmentation_prompt(
 3. 必须按字幕原顺序完整覆盖全部字幕，不能重叠，不能跳过，如果看起来与课堂内容无关，并入最近的period，不要漏掉。
 4. 只能使用给定的 subtitle_id 作为边界。
 5. 候选切点只是提示，不是硬约束。
+6. chunks的start_subtitle_id和end_subtitle_id都必须唯一，不能重复。不允许相同编号的sub_xxxx出现两次。
 
 输出要求：
 1. 返回的 periods 必须从第一条字幕开始，到最后一条字幕结束。

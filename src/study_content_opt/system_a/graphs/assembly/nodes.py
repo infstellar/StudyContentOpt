@@ -19,6 +19,7 @@ from loguru import logger
 from study_content_opt.config import AppSettings
 from study_content_opt.providers.parallel import run_parallel
 from study_content_opt.system_a.graphs.assembly.composition import (
+    CompositionFailureError,
     build_mechanical_sections,
     compose_within_period_fragments_with_llm,
 )
@@ -76,7 +77,8 @@ class _PeriodCompositionTaskResult:
     """承载单个 period 结构润色任务的结果。
 
     作用：
-        让并行任务把段落结果与局部校验问题一起返回，避免线程间共享可变列表。
+        让并行任务把段落结果、局部校验问题和失败标记一起返回，
+        避免线程间共享可变列表。
 
     调用场景：
         `compose_fragments()` 并行执行 period 级结构润色后，用该对象统一归并结果。
@@ -84,6 +86,7 @@ class _PeriodCompositionTaskResult:
 
     sections: list[ComposedSection]
     issues: list[str]
+    failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -586,13 +589,26 @@ def _compose_single_period_sections(
     """
 
     local_issues: list[str] = []
-    sections = compose_within_period_fragments_with_llm(
-        period=period,
-        fragments=fragments,
-        registry=registry,
-        settings=settings,
-        issues=local_issues,
-    )
+    try:
+        sections = compose_within_period_fragments_with_llm(
+            period=period,
+            fragments=fragments,
+            registry=registry,
+            settings=settings,
+            issues=local_issues,
+        )
+    except CompositionFailureError as error:
+        if error.to_issue() not in local_issues:
+            local_issues.append(error.to_issue())
+        logger.warning(
+            "Period composition failed",
+            period_id=error.period_id,
+            fragment_count=error.fragment_count,
+            stage=error.stage,
+            reason=error.reason,
+            error_type=type(error).__name__,
+        )
+        return _PeriodCompositionTaskResult(sections=[], issues=local_issues, failed=True)
     return _PeriodCompositionTaskResult(sections=sections, issues=local_issues)
 
 
@@ -644,6 +660,7 @@ def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
     for result in period_results:
         sections.extend(result.sections)
         issues.extend(result.issues)
+    composition_failed = any(result.failed for result in period_results)
     sections.extend(
         build_mechanical_sections(
             fragments=after_all,
@@ -659,10 +676,12 @@ def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
         fragment_count=len(fragments),
         section_count=len(sections),
         issue_count=len(issues),
+        composition_failed=composition_failed,
     )
     return {
         "composed_sections": sections,
         "validation_issues": issues,
+        "composition_failed": composition_failed,
     }
 
 
@@ -810,6 +829,20 @@ def render_artifacts(state: GraphState, _: AppSettings) -> GraphState:
 
     output_dir = resolve_output_dir(state)
     output_dir.mkdir(parents=True, exist_ok=True)
+    if state.get("composition_failed"):
+        issues = state.get("validation_issues", [])
+        if issues:
+            issues_path = output_dir / "validation_issues.json"
+            issues_path.write_text(
+                json.dumps(issues, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        logger.error(
+            "Refusing to render learning material because composition failed",
+            issue_count=len(issues),
+            output_dir=str(output_dir),
+        )
+        raise RuntimeError("Learning material composition failed; refusing to render artifacts.")
 
     learning_material = LearningMaterial(
         material_id="learning_material_v1",

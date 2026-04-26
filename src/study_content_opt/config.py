@@ -58,6 +58,7 @@ class AppSettings(BaseSettings):
     llm_operation_model_overrides: dict[str, str] = Field(default_factory=dict)
     llm_request_timeout_seconds: int = 600
     llm_max_retries: int = 0
+    segmentation_semantic_retry_attempts: int = Field(default=5, ge=1)
     llm_max_parallel_calls: int = 4
     llm_cache_enabled: bool = True
     llm_cache_subdir: str = "llm_calls"

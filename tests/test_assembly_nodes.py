@@ -28,6 +28,8 @@ from study_content_opt.domain.models import (
     SubtitleUnit,
 )
 from study_content_opt.system_a.graphs.assembly.composition import (
+    CompositionFailureError,
+    build_mechanical_sections,
     compose_within_period_fragments_with_llm,
 )
 from study_content_opt.system_a.graphs.assembly.context_builders import build_single_period_context
@@ -74,6 +76,38 @@ from study_content_opt.system_a.graphs.assembly.strategies.faq import FAQStrateg
 from study_content_opt.system_a.graphs.assembly.strategies.raw_material_restatement import (
     RawMaterialExplanationBuilder,
 )
+
+
+class _StaticStrategy:
+    """测试用静态策略元数据。
+
+    作用：
+        为 fragment 分组和机械映射边界测试提供最小 TeachingStrategy 实现。
+
+    核心字段含义：
+        `name` 用于 registry 查找；`output_placement` 决定 fragment 归属。
+
+    调用场景：
+        仅在本测试模块中构造自定义 `StrategyRegistry` 时使用。
+    """
+
+    def __init__(self, *, name: str, output_placement: str) -> None:
+        """保存策略名和输出位置。"""
+
+        self.name = name
+        self.input_scope = "single_period"
+        self.output_placement = output_placement
+        self.source_tag = name
+        self.description = f"{name} 测试策略"
+        self.applicability_hint = "测试使用。"
+        self.integration_hint = "测试使用。"
+        self.requires_raw_transcript = False
+        self.requires_slide_images = False
+
+    def run(self, context):
+        """静态策略不会在测试中被执行。"""
+
+        raise NotImplementedError
 
 
 def _build_periods() -> list[Period]:
@@ -847,6 +881,98 @@ def test_compose_fragments_collects_period_local_issues_in_order(monkeypatch) ->
     ]
 
 
+def test_compose_fragments_marks_composition_failure_unacceptable(monkeypatch) -> None:
+    """单个 period 组合失败时应聚合 issue 并标记最终产物不可接受。"""
+
+    periods = _build_periods()
+    fragments = [
+        StrategyFragment(
+            strategy_name="statement",
+            period_id="period_001",
+            content_type="基础陈述",
+            source_tag="statement",
+            content="第一段片段。",
+        ),
+        StrategyFragment(
+            strategy_name="statement",
+            period_id="period_002",
+            content_type="基础陈述",
+            source_tag="statement",
+            content="第二段片段。",
+        ),
+    ]
+
+    def _fake_compose(*, period, fragments, registry, settings, issues):
+        if period.period_id == "period_001":
+            raise CompositionFailureError(
+                period_id=period.period_id,
+                fragment_count=len(fragments),
+                stage="response_validation",
+                reason="LLM-B composition returned no usable sections.",
+            )
+        return [
+            ComposedSection(
+                section_id=f"section_{period.period_id}_001",
+                placement="within_period",
+                period_id=period.period_id,
+                order=1,
+                content=f"{period.period_id}: {fragments[0].content}",
+                fused=False,
+                source_strategy="statement",
+                source_tag="statement",
+                content_type="基础陈述",
+            )
+        ]
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.compose_within_period_fragments_with_llm",
+        _fake_compose,
+    )
+
+    state = compose_fragments(
+        {
+            "content_core": ContentCore(periods=periods, chunks=_build_chunks()),
+            "strategy_fragments": fragments,
+            "validation_issues": [],
+        },
+        AppSettings(llm_model="test-model", llm_max_parallel_calls=2),
+    )
+
+    assert state["composition_failed"] is True
+    assert [section.period_id for section in state["composed_sections"]] == ["period_002"]
+    assert any("period_001" in item for item in state["validation_issues"])
+    assert any("response_validation" in item for item in state["validation_issues"])
+
+
+def test_render_artifacts_rejects_composition_failed_state(tmp_path: Path) -> None:
+    """composition_failed 状态不得落盘为成功学习材料。"""
+
+    with pytest.raises(RuntimeError, match="composition failed"):
+        render_artifacts(
+            {
+                "output_dir": str(tmp_path),
+                "content_core": ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+                "strategy_plan": StrategyPlan(
+                    period_strategy_map={"period_001": ["statement"]},
+                    global_strategy_names=[],
+                ),
+                "strategy_fragments": [],
+                "composed_sections": [],
+                "composition_failed": True,
+                "validation_issues": [
+                    "Composition failure for period 'period_001': response_validation.",
+                ],
+                "subtitle_units": _build_subtitles(),
+            },
+            AppSettings(llm_model="test-model"),
+        )
+
+    assert not (tmp_path / "learning_material.json").exists()
+    issues_path = tmp_path / "validation_issues.json"
+    assert issues_path.exists()
+    assert "period_001" in issues_path.read_text(encoding="utf-8")
+
+
 def test_render_artifacts_writes_period_metadata_metrics(tmp_path: Path) -> None:
     """最终学习材料应为每个 period 落盘 period metadata/metrics。"""
 
@@ -1077,12 +1203,11 @@ def test_build_raw_material_explanation_layer_does_not_enter_strategy_fragments(
     assert "strategy_fragments" not in state
 
 
-@pytest.mark.skip(reason="当前已显式关闭过度压缩回退阈值，不再验证该旧行为。")
-def test_compose_within_period_fragments_falls_back_when_llm_over_compresses(
+def test_compose_within_period_fragments_accepts_short_valid_llm_output(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
-    """结构润色结果过度压缩时应自动回退到机械映射。"""
+    """短于输入的有效 LLM-B 结果不应再被压缩阈值拒绝。"""
 
     settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
     period = _build_periods()[0]
@@ -1130,10 +1255,10 @@ def test_compose_within_period_fragments_falls_back_when_llm_over_compresses(
         issues=issues,
     )
 
-    assert len(sections) == 2
-    assert sections[0].content == fragments[0].content
-    assert sections[1].content == fragments[1].content
-    assert any("compressed content too aggressively" in item for item in issues)
+    assert len(sections) == 1
+    assert sections[0].content == "一句很短的总结。"
+    assert sections[0].source_fragment_ids == ["F0001", "F0002"]
+    assert issues == []
 
 
 def test_build_raw_material_explanation_prompt_requires_subtitle_coverage() -> None:
@@ -1313,6 +1438,7 @@ def test_compose_within_period_fragments_preserves_multi_source_provenance(monke
 
 def test_compose_within_period_fragments_normalizes_formula_code_fences(
     monkeypatch,
+    tmp_path: Path,
 ) -> None:
     """结构润色输出中的纯公式 code fence 应在入库前改写为 MathJax 展示公式。"""
 
@@ -1333,7 +1459,8 @@ def test_compose_within_period_fragments_normalizes_formula_code_fences(
                         "content": (
                             "```markdown\n"
                             "\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n"
-                            "```\n\n"
+                            "```\n"
+                            "[cite:F0001]\n\n"
                             "这是解释段落。[cite:F0001]"
                         ),
                         "content_type": "公式讲解",
@@ -1346,7 +1473,8 @@ def test_compose_within_period_fragments_normalizes_formula_code_fences(
         lambda settings: _FakeTextModel(),
     )
 
-    registry = build_default_strategy_registry(AppSettings(llm_model="test-model"))
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    registry = build_default_strategy_registry(settings)
     sections = compose_within_period_fragments_with_llm(
         period=_build_periods()[0],
         fragments=[
@@ -1360,7 +1488,7 @@ def test_compose_within_period_fragments_normalizes_formula_code_fences(
             )
         ],
         registry=registry,
-        settings=AppSettings(llm_model="test-model"),
+        settings=settings,
     )
 
     assert len(sections) == 1
@@ -1412,7 +1540,7 @@ def test_compose_within_period_fragments_discards_malformed_structured_output(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
-    """结构化输出彻底跑偏时，应直接丢弃并回退到机械映射。"""
+    """结构化输出彻底跑偏时，应显式失败且不得机械映射。"""
 
     settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
     period = _build_periods()[0]
@@ -1448,18 +1576,284 @@ def test_compose_within_period_fragments_discards_malformed_structured_output(
         _fake_invoke,
     )
 
-    sections = compose_within_period_fragments_with_llm(
-        period=period,
-        fragments=fragments,
-        registry=registry,
-        settings=settings,
-        issues=issues,
+    with pytest.raises(CompositionFailureError) as exc_info:
+        compose_within_period_fragments_with_llm(
+            period=period,
+            fragments=fragments,
+            registry=registry,
+            settings=settings,
+            issues=issues,
+        )
+
+    assert exc_info.value.period_id == period.period_id
+    assert exc_info.value.fragment_count == 2
+    assert exc_info.value.stage == "structured_output_parse"
+    assert any("malformed structured output" in item for item in issues)
+
+
+def test_compose_within_period_fragments_rejects_empty_llm_response_before_cache(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """空 section 响应应显式失败且避免写入可复用缓存。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    registry = build_default_strategy_registry(settings)
+    fragments = [
+        StrategyFragment(
+            cite_id="F0001",
+            strategy_name="statement",
+            period_id=period.period_id,
+            content_type="正文一",
+            source_tag="exposition",
+            content="第一段解释内容。",
+        )
+    ]
+    issues: list[str] = []
+    validator_called = False
+
+    def _fake_invoke(**kwargs):
+        """模拟缓存层在写入前执行业务级结构化结果校验。"""
+
+        nonlocal validator_called
+        response_validator = kwargs.get("response_validator")
+        assert response_validator is not None
+        validator_called = True
+        response_validator(LLMComposedSectionResponse(sections=[]))
+        pytest.fail("空 section 响应必须在返回前被校验器拒绝。")
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.invoke_structured_output_with_cache",
+        _fake_invoke,
     )
 
-    assert len(sections) == 2
-    assert sections[0].content == "第一段解释内容。"
-    assert sections[1].content == "第二段补充内容。"
-    assert any("discarded this response" in item for item in issues)
+    with pytest.raises(CompositionFailureError) as exc_info:
+        compose_within_period_fragments_with_llm(
+            period=period,
+            fragments=fragments,
+            registry=registry,
+            settings=settings,
+            issues=issues,
+        )
+
+    assert validator_called is True
+    assert exc_info.value.period_id == period.period_id
+    assert exc_info.value.fragment_count == 1
+    assert exc_info.value.stage == "response_validation"
+    assert any("returned no usable sections" in item for item in issues)
+
+
+def test_compose_within_period_fragments_rejects_empty_content_sections(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """仅包含空白正文的 LLM-B sections 应显式失败。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    registry = build_default_strategy_registry(settings)
+    fragments = [
+        StrategyFragment(
+            cite_id="F0001",
+            strategy_name="statement",
+            period_id=period.period_id,
+            content_type="正文一",
+            source_tag="exposition",
+            content="第一段解释内容。",
+        )
+    ]
+    issues: list[str] = []
+
+    def _fake_invoke(**kwargs):
+        return LLMComposedSectionResponse(
+            sections=[
+                {
+                    "content": "   ",
+                    "content_type": "空白正文",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    with pytest.raises(CompositionFailureError) as exc_info:
+        compose_within_period_fragments_with_llm(
+            period=period,
+            fragments=fragments,
+            registry=registry,
+            settings=settings,
+            issues=issues,
+        )
+
+    assert exc_info.value.stage == "response_validation"
+    assert any("returned no usable sections" in item for item in issues)
+
+
+def test_compose_within_period_fragments_rejects_unknown_cite_id(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """LLM-B 输出未知 cite id 时应显式失败。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    registry = build_default_strategy_registry(settings)
+    fragments = [
+        StrategyFragment(
+            cite_id="F0001",
+            strategy_name="statement",
+            period_id=period.period_id,
+            content_type="正文一",
+            source_tag="exposition",
+            content="第一段解释内容。",
+        )
+    ]
+    issues: list[str] = []
+
+    def _fake_invoke(**kwargs):
+        return LLMComposedSectionResponse(
+            sections=[
+                {
+                    "content": "这段引用了不存在的片段。[cite:F9999]",
+                    "content_type": "错误引用",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    with pytest.raises(CompositionFailureError) as exc_info:
+        compose_within_period_fragments_with_llm(
+            period=period,
+            fragments=fragments,
+            registry=registry,
+            settings=settings,
+            issues=issues,
+        )
+
+    assert exc_info.value.stage == "citation_validation"
+    assert any("unknown cite ids" in item for item in issues)
+
+
+def test_compose_within_period_fragments_does_not_return_preserved_only_on_failure(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """preserved 与 composable 混合时，组合失败不得只返回 preserved 内容。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    registry = build_default_strategy_registry(settings)
+    fragments = [
+        StrategyFragment(
+            cite_id="F0001",
+            strategy_name="raw_material_restatement",
+            period_id=period.period_id,
+            content_type="原文保留",
+            source_tag="raw_material_restatement",
+            content="必须保留的原文。",
+        ),
+        StrategyFragment(
+            cite_id="F0002",
+            strategy_name="statement",
+            period_id=period.period_id,
+            content_type="正文一",
+            source_tag="exposition",
+            content="需要 LLM-B 组合的正文。",
+        ),
+    ]
+
+    def _fake_invoke(**kwargs):
+        response_validator = kwargs["response_validator"]
+        response_validator(LLMComposedSectionResponse(sections=[]))
+        pytest.fail("空 section 响应必须在返回前被校验器拒绝。")
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    with pytest.raises(CompositionFailureError) as exc_info:
+        compose_within_period_fragments_with_llm(
+            period=period,
+            fragments=fragments,
+            registry=registry,
+            settings=settings,
+            issues=[],
+        )
+
+    assert exc_info.value.fragment_count == 1
+
+
+def test_mechanical_mapping_boundaries_remain_explicit(tmp_path: Path) -> None:
+    """before_all、after_all 和 preserved fragments 仍允许机械映射。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    registry = StrategyRegistry(
+        [
+            _StaticStrategy(name="before_strategy", output_placement="before_all"),
+            _StaticStrategy(name="after_strategy", output_placement="after_all"),
+            _StaticStrategy(name="raw_material_restatement", output_placement="within_period"),
+        ]
+    )
+
+    before_sections = build_mechanical_sections(
+        fragments=[
+            StrategyFragment(
+                cite_id="F0001",
+                strategy_name="before_strategy",
+                period_id=None,
+                content_type="课程导读",
+                source_tag="before_strategy",
+                content="课程导读内容。",
+            )
+        ],
+        placement="before_all",
+        section_id_prefix="section_before_all",
+        registry=registry,
+    )
+    after_sections = build_mechanical_sections(
+        fragments=[
+            StrategyFragment(
+                cite_id="F0002",
+                strategy_name="after_strategy",
+                period_id=None,
+                content_type="课程总结",
+                source_tag="after_strategy",
+                content="课程总结内容。",
+            )
+        ],
+        placement="after_all",
+        section_id_prefix="section_after_all",
+        registry=registry,
+    )
+    preserved_sections = compose_within_period_fragments_with_llm(
+        period=_build_periods()[0],
+        fragments=[
+            StrategyFragment(
+                cite_id="F0003",
+                strategy_name="raw_material_restatement",
+                period_id="period_001",
+                content_type="原文保留",
+                source_tag="raw_material_restatement",
+                content="需要机械保留的原文。",
+            )
+        ],
+        registry=registry,
+        settings=settings,
+    )
+
+    assert before_sections[0].placement == "before_all"
+    assert after_sections[0].placement == "after_all"
+    assert preserved_sections[0].period_id == "period_001"
+    assert preserved_sections[0].source_fragment_ids == ["F0003"]
 
 
 def test_faq_strategy_emits_structured_payload_and_synthesized_content(

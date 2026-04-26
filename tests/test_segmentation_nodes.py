@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 
+from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import Chunk, ChunkType, Period, SubtitleUnit
 from study_content_opt.system_a.graphs.segmentation.heuristics import (
     detect_chunk_type,
@@ -19,10 +20,14 @@ from study_content_opt.system_a.graphs.segmentation.heuristics import (
 from study_content_opt.system_a.graphs.segmentation.llm_segmentation import (
     resolve_chunks_from_llm,
     resolve_periods_from_llm,
+    segment_periods_with_llm,
+    segment_single_period_chunks_with_llm,
 )
 from study_content_opt.system_a.graphs.segmentation.schemas import (
     LLMChunkItem,
+    LLMChunkResponse,
     LLMPeriodItem,
+    LLMPeriodResponse,
 )
 
 
@@ -325,3 +330,175 @@ def test_resolve_chunks_from_llm_rejects_invalid_ranges(
 
     with pytest.raises(ValueError, match=error_message):
         resolve_chunks_from_llm(chunk_items, _build_period(), _build_subtitles(), chunk_offset=0)
+
+
+def test_segment_periods_with_llm_retries_semantic_validation_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """period 分段遇到业务级非法结果时应继续重试直到成功。"""
+
+    subtitles = _build_subtitles()
+    settings = AppSettings(llm_model="test-model", _env_file=None)
+    responses = [
+        LLMPeriodResponse(
+            periods=[
+                LLMPeriodItem(
+                    start_subtitle_id="sub_0001",
+                    end_subtitle_id="sub_0003",
+                    title="未完整覆盖",
+                    teaching_goal="test",
+                    boundary_reason="test",
+                    confidence=0.5,
+                )
+            ]
+        ),
+        LLMPeriodResponse(
+            periods=[
+                LLMPeriodItem(
+                    start_subtitle_id="sub_0001",
+                    end_subtitle_id="sub_0002",
+                    title="第一段",
+                    teaching_goal="介绍背景",
+                    boundary_reason="test",
+                    confidence=0.8,
+                ),
+                LLMPeriodItem(
+                    start_subtitle_id="sub_0003",
+                    end_subtitle_id="sub_0004",
+                    title="第二段",
+                    teaching_goal="完成推导",
+                    boundary_reason="test",
+                    confidence=0.9,
+                ),
+            ]
+        ),
+    ]
+    invoke_calls = 0
+
+    def _fake_invoke_structured_output_with_cache(**kwargs) -> LLMPeriodResponse:
+        """模拟 provider 层在 validator 失败后直接抛错的真实行为。"""
+
+        nonlocal invoke_calls
+        response = responses[min(invoke_calls, len(responses) - 1)]
+        invoke_calls += 1
+        response_validator = kwargs.get("response_validator")
+        if response_validator is not None:
+            response_validator(response)
+        return response
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.segmentation.llm_segmentation.invoke_structured_output_with_cache",
+        _fake_invoke_structured_output_with_cache,
+    )
+
+    periods = segment_periods_with_llm(subtitles, [], settings)
+
+    assert invoke_calls == 2
+    assert [period.period_id for period in periods] == ["period_001", "period_002"]
+
+
+def test_segment_periods_with_llm_raises_after_semantic_retry_budget_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """period 分段若持续返回业务非法结果，应在重试耗尽后抛出最后错误。"""
+
+    settings = AppSettings(llm_model="test-model", _env_file=None)
+    invoke_calls = 0
+
+    def _fake_invoke_structured_output_with_cache(**kwargs) -> LLMPeriodResponse:
+        """始终返回未覆盖全部字幕的结构化结果。"""
+
+        nonlocal invoke_calls
+        invoke_calls += 1
+        response = LLMPeriodResponse(
+            periods=[
+                LLMPeriodItem(
+                    start_subtitle_id="sub_0001",
+                    end_subtitle_id="sub_0003",
+                    title="未完整覆盖",
+                    teaching_goal="test",
+                    boundary_reason="test",
+                    confidence=0.5,
+                )
+            ]
+        )
+        response_validator = kwargs.get("response_validator")
+        if response_validator is not None:
+            response_validator(response)
+        return response
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.segmentation.llm_segmentation.invoke_structured_output_with_cache",
+        _fake_invoke_structured_output_with_cache,
+    )
+
+    with pytest.raises(ValueError, match="did not cover all subtitles"):
+        segment_periods_with_llm(_build_subtitles(), [], settings)
+
+    assert invoke_calls == 5
+
+
+def test_segment_single_period_chunks_with_llm_retries_semantic_validation_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """chunk 分段遇到业务级非法结果时应继续重试直到成功。"""
+
+    period = _build_period()
+    subtitles = _build_subtitles()
+    settings = AppSettings(llm_model="test-model", _env_file=None)
+    responses = [
+        LLMChunkResponse(
+            chunks=[
+                LLMChunkItem(
+                    start_subtitle_id="sub_0001",
+                    end_subtitle_id="sub_0003",
+                    chunk_type="overview",
+                    micro_topic="未完整覆盖",
+                    speaker_intent="test",
+                    summary="test",
+                )
+            ]
+        ),
+        LLMChunkResponse(
+            chunks=[
+                LLMChunkItem(
+                    start_subtitle_id="sub_0001",
+                    end_subtitle_id="sub_0002",
+                    chunk_type="overview",
+                    micro_topic="背景介绍",
+                    speaker_intent="introduce",
+                    summary="介绍背景。",
+                ),
+                LLMChunkItem(
+                    start_subtitle_id="sub_0003",
+                    end_subtitle_id="sub_0004",
+                    chunk_type="summary",
+                    micro_topic="总结",
+                    speaker_intent="wrap_up",
+                    summary="总结结论。",
+                ),
+            ]
+        ),
+    ]
+    invoke_calls = 0
+
+    def _fake_invoke_structured_output_with_cache(**kwargs) -> LLMChunkResponse:
+        """模拟 chunk validator 失败后重新发起调用。"""
+
+        nonlocal invoke_calls
+        response = responses[min(invoke_calls, len(responses) - 1)]
+        invoke_calls += 1
+        response_validator = kwargs.get("response_validator")
+        if response_validator is not None:
+            response_validator(response)
+        return response
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.segmentation.llm_segmentation.invoke_structured_output_with_cache",
+        _fake_invoke_structured_output_with_cache,
+    )
+
+    chunks = segment_single_period_chunks_with_llm(period, subtitles, [], settings, chunk_offset=0)
+
+    assert invoke_calls == 2
+    assert [chunk.chunk_id for chunk in chunks] == ["chunk_0001", "chunk_0002"]

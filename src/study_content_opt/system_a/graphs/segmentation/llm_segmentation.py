@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from loguru import logger
 
 from study_content_opt.config import AppSettings
@@ -26,6 +28,102 @@ from study_content_opt.system_a.graphs.segmentation.schemas import (
     LLMPeriodItem,
     LLMPeriodResponse,
 )
+
+_RETRYABLE_SEGMENTATION_VALIDATION_ERROR_MESSAGES = (
+    "LLM period response is empty.",
+    "LLM returned unknown subtitle ids for period segmentation.",
+    "LLM period segmentation produced an invalid range.",
+    "LLM period segmentation is not contiguous from the expected start.",
+    "LLM period segmentation did not cover all subtitles.",
+    "LLM chunk response is empty",
+    "LLM returned unknown subtitle ids for chunk segmentation.",
+    "LLM chunk segmentation produced an invalid range.",
+    "LLM chunk segmentation is not contiguous from the expected start.",
+    "LLM chunk segmentation did not cover all subtitles in",
+)
+
+
+def _is_retryable_segmentation_validation_error(error: Exception) -> bool:
+    """判断 segmentation 的业务级非法结果是否允许重试。
+
+    作用：
+        只把模型偶发返回的非法分段结果视为可恢复错误，
+        避免把其它实现问题误判成可重试场景。
+
+    关键输入输出：
+        输入为当前异常对象，输出为布尔值，表示是否应继续尝试。
+
+    调用场景：
+        segmentation 的 period/chunk structured output 调用失败后使用。
+    """
+
+    if not isinstance(error, ValueError):
+        return False
+    error_message = str(error)
+    return any(
+        fragment in error_message
+        for fragment in _RETRYABLE_SEGMENTATION_VALIDATION_ERROR_MESSAGES
+    )
+
+
+def _invoke_with_segmentation_semantic_retry[StructuredResponseT, ResolvedResultT](
+    *,
+    invoker: Callable[[], StructuredResponseT],
+    resolver: Callable[[StructuredResponseT], ResolvedResultT],
+    operation_name: str,
+    total_attempts: int,
+) -> tuple[StructuredResponseT, ResolvedResultT]:
+    """为 segmentation 的业务级非法结果提供有限重试。
+
+    作用：
+        当 structured output 通过 schema、但未通过字幕覆盖与连续性校验时，
+        在当前节点内有限次重试，尽量消化模型的偶发脏结果。
+
+    关键输入输出：
+        输入为真实调用函数、结果解析函数、操作名和总尝试次数；
+        输出为最终成功的结构化响应对象与解析后的内部对象。
+
+    调用场景：
+        `segment_periods_with_llm()` 和 `segment_single_period_chunks_with_llm()`
+        在调用 provider 层缓存封装时复用。
+    """
+
+    last_error: Exception | None = None
+    normalized_attempts = max(1, total_attempts)
+    for attempt in range(1, normalized_attempts + 1):
+        logger.debug(
+            "Invoking segmentation operation with semantic retry guard",
+            operation_name=operation_name,
+            attempt=attempt,
+            total_attempts=normalized_attempts,
+        )
+        try:
+            result = invoker()
+            resolved_result = resolver(result)
+            if attempt > 1:
+                logger.info(
+                    "Segmentation semantic retry eventually succeeded",
+                    operation_name=operation_name,
+                    attempt=attempt,
+                    total_attempts=normalized_attempts,
+                )
+            return result, resolved_result
+        except Exception as error:
+            if not _is_retryable_segmentation_validation_error(error):
+                raise
+            last_error = error
+            logger.warning(
+                "Segmentation semantic validation failed",
+                operation_name=operation_name,
+                attempt=attempt,
+                total_attempts=normalized_attempts,
+                error=str(error),
+            )
+            if attempt == normalized_attempts:
+                raise
+    raise RuntimeError(
+        f"{operation_name} exhausted semantic retry attempts without returning a valid result."
+    ) from last_error
 
 
 def resolve_periods_from_llm(
@@ -121,26 +219,31 @@ def segment_periods_with_llm(
         subtitle_count=len(subtitle_units),
         candidate_count=len(candidates),
     )
-    result = invoke_structured_output_with_cache(
-        settings=settings,
-        schema=LLMPeriodResponse,
-        model_factory=build_text_model,
-        invoke_input=prompt,
+    result, periods = _invoke_with_segmentation_semantic_retry(
         operation_name="period_segmentation",
-        model_role="text",
-        cache_input_payload={
-            "prompt": prompt,
-        },
-        response_validator=lambda response: resolve_periods_from_llm(
-            response.periods,
-            subtitle_units,
+        total_attempts=settings.segmentation_semantic_retry_attempts,
+        invoker=lambda: invoke_structured_output_with_cache(
+            settings=settings,
+            schema=LLMPeriodResponse,
+            model_factory=build_text_model,
+            invoke_input=prompt,
+            operation_name="period_segmentation",
+            model_role="text",
+            cache_input_payload={
+                "prompt": prompt,
+            },
+            response_validator=lambda response: resolve_periods_from_llm(
+                response.periods,
+                subtitle_units,
+            ),
         ),
+        resolver=lambda response: resolve_periods_from_llm(response.periods, subtitle_units),
     )
     logger.info(
         "Received LLM period segmentation response",
         period_item_count=len(result.periods),
     )
-    return resolve_periods_from_llm(result.periods, subtitle_units)
+    return periods
 
 
 def resolve_chunks_from_llm(
@@ -248,18 +351,28 @@ def segment_single_period_chunks_with_llm(
         candidate_count=len(period_candidates),
         chunk_offset=chunk_offset,
     )
-    result = invoke_structured_output_with_cache(
-        settings=settings,
-        schema=LLMChunkResponse,
-        model_factory=build_text_model,
-        invoke_input=prompt,
+    result, chunks = _invoke_with_segmentation_semantic_retry(
         operation_name="chunk_segmentation",
-        model_role="text",
-        cache_input_payload={
-            "period_id": period.period_id,
-            "prompt": prompt,
-        },
-        response_validator=lambda response: resolve_chunks_from_llm(
+        total_attempts=settings.segmentation_semantic_retry_attempts,
+        invoker=lambda: invoke_structured_output_with_cache(
+            settings=settings,
+            schema=LLMChunkResponse,
+            model_factory=build_text_model,
+            invoke_input=prompt,
+            operation_name="chunk_segmentation",
+            model_role="text",
+            cache_input_payload={
+                "period_id": period.period_id,
+                "prompt": prompt,
+            },
+            response_validator=lambda response: resolve_chunks_from_llm(
+                response.chunks,
+                period,
+                period_subtitles,
+                chunk_offset,
+            ),
+        ),
+        resolver=lambda response: resolve_chunks_from_llm(
             response.chunks,
             period,
             period_subtitles,
@@ -271,7 +384,7 @@ def segment_single_period_chunks_with_llm(
         period_id=period.period_id,
         chunk_item_count=len(result.chunks),
     )
-    return resolve_chunks_from_llm(result.chunks, period, period_subtitles, chunk_offset)
+    return chunks
 
 
 def segment_chunks_with_llm(

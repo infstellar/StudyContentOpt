@@ -54,6 +54,7 @@ class GraphState(TypedDict, total=False):
     strategy_plan: StrategyPlan
     strategy_fragments: list[StrategyFragment]
     composed_sections: list[ComposedSection]
+    composition_failed: bool
     learning_material: LearningMaterial
     validation_issues: list[str]
     artifact_paths: list[str]

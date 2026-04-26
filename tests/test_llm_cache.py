@@ -680,6 +680,79 @@ def test_text_llm_cache_hits_without_rebuilding_model(monkeypatch, tmp_path: Pat
     assert second_sections[0].content == first_sections[0].content
 
 
+def test_text_llm_cache_ignores_semantically_invalid_composition_cache(
+    tmp_path: Path,
+) -> None:
+    """已有空 composition 缓存应被业务校验忽略并删除。"""
+
+    class _EmptyThenValidTextModel:
+        """先产出空响应，再产出有效 section 的文本模型桩。"""
+
+        def __init__(self) -> None:
+            """初始化调用计数。"""
+
+            self.invoke_calls = 0
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt: str) -> LLMComposedSectionResponse:
+            """第一次返回空 sections，第二次返回可用 section。"""
+
+            self.invoke_calls += 1
+            if self.invoke_calls == 1:
+                return LLMComposedSectionResponse(sections=[])
+            return LLMComposedSectionResponse(
+                sections=[
+                    {
+                        "content": "重新生成后的有效正文。[cite:F0001]",
+                        "content_type": "正文",
+                    }
+                ]
+            )
+
+    model = _EmptyThenValidTextModel()
+    settings = AppSettings(
+        llm_model="test-model",
+        cache_dir=tmp_path / ".cache",
+        _env_file=None,
+    )
+    payload = {
+        "period_id": "period_001",
+        "prompt": "请输出结构化 section",
+    }
+
+    first_result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload=payload,
+    )
+    second_result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload=payload,
+        response_validator=lambda result: (
+            None
+            if any(item.content.strip() for item in result.sections)
+            else (_ for _ in ()).throw(ValueError("空 composition 响应"))
+        ),
+    )
+
+    assert first_result.sections == []
+    assert second_result.sections[0].content == "重新生成后的有效正文。[cite:F0001]"
+    assert model.invoke_calls == 2
+
+
 def test_resolve_model_route_prefers_explicit_operation_override() -> None:
     """显式 operation override 应优先决定 provider、model 和 base_url。"""
 
