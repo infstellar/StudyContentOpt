@@ -15,6 +15,7 @@ from study_content_opt.system_a.graphs.assembly.strategies.faq import FAQStrateg
 from study_content_opt.system_a.graphs.assembly.strategies.multi_perspective import (
     MultiPerspectiveStrategy,
 )
+from study_content_opt.system_a.graphs.assembly.strategies.quiz import QuizStrategy
 from study_content_opt.system_a.graphs.assembly.strategies.rhetorical_question import (
     RhetoricalQuestionStrategy,
 )
@@ -90,6 +91,7 @@ def build_default_strategy_registry(settings: AppSettings) -> StrategyRegistry:
             RhetoricalQuestionStrategy(settings),
             MultiPerspectiveStrategy(settings),
             FAQStrategy(settings),
+            QuizStrategy(settings),
             # 暂时跳过 overview 策略，避免其进入后续编排与执行链路。
             # OverviewStrategy(settings),
         ]

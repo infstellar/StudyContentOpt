@@ -11,6 +11,7 @@ import { computed, onMounted, ref } from "vue";
 
 import { fetchMaterialSummaries, fetchViewerMaterial } from "./api";
 import MarkdownContent from "./components/MarkdownContent.vue";
+import QuizInteractiveBlock from "./components/QuizInteractiveBlock.vue";
 import SlideTextContent from "./components/SlideTextContent.vue";
 import type {
   ViewerCitationSlideSource,
@@ -500,6 +501,11 @@ onMounted(() => {
               />
             </details>
           </div>
+          <QuizInteractiveBlock
+            v-for="block in activePeriod.interactive_blocks ?? []"
+            :key="block.block_id"
+            :block="block"
+          />
         </section>
 
         <section v-if="currentMaterial.after_all_sections.length > 0" class="section-group">

@@ -584,6 +584,132 @@ button {
   outline: none;
 }
 
+.quiz-card {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 22px;
+  border: 1px solid rgba(30, 91, 70, 0.16);
+  border-radius: 12px;
+  background: #f6fbf8;
+}
+
+.quiz-card-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.quiz-card-kicker {
+  color: #2f6f55;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.quiz-card-header h3,
+.quiz-question h4 {
+  margin: 0;
+  color: #173d31;
+  letter-spacing: 0;
+}
+
+.quiz-card-header p,
+.quiz-hint,
+.quiz-feedback p {
+  margin: 0;
+  line-height: 1.65;
+}
+
+.quiz-question-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.quiz-question {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid rgba(35, 82, 160, 0.1);
+  border-radius: 10px;
+  background: #fff;
+}
+
+.quiz-question-head {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+}
+
+.quiz-question-index,
+.quiz-option-id {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: #e3f2eb;
+  color: #246144;
+  font-weight: 700;
+}
+
+.quiz-options {
+  display: grid;
+  gap: 8px;
+}
+
+.quiz-option {
+  display: grid;
+  grid-template-columns: auto 24px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  padding: 10px 12px;
+  border: 1px solid rgba(27, 66, 52, 0.12);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.quiz-option.selected {
+  border-color: rgba(36, 97, 68, 0.42);
+  background: #eef8f2;
+}
+
+.quiz-hint-toggle {
+  align-self: flex-start;
+  padding: 8px 12px;
+  border: 1px solid rgba(36, 97, 68, 0.18);
+  border-radius: 8px;
+  background: #eef8f2;
+  color: #246144;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.quiz-hint {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f4f8ff;
+  color: #345171;
+}
+
+.quiz-feedback {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border-radius: 8px;
+  background: #fff4f2;
+  color: #6a3028;
+}
+
+.quiz-feedback.correct {
+  background: #edf8f1;
+  color: #27573d;
+}
+
 .markdown-content .inline-cite-popover-title {
   display: block;
   margin-bottom: 8px;

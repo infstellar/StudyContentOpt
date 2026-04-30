@@ -313,6 +313,72 @@ def build_faq_strategy_execution_prompt(
 """.strip()
 
 
+def build_quiz_strategy_execution_prompt(
+    *,
+    strategy_name: str,
+    description: str,
+    applicability_hint: str,
+    source_tag: str,
+    task_instruction: str,
+    context: SinglePeriodStrategyContext,
+    style_instruction: str = "",
+) -> str:
+    """构造 Quiz 策略的结构化练习卡 prompt。
+
+    作用：
+        指导模型生成一个快速理解检查练习卡，并把答案、提示和解析放入结构化字段。
+
+    关键输入输出：
+        输入为策略元数据、单 period 上下文与文风要求；
+        输出为可直接送入结构化模型的完整 prompt。
+
+    调用场景：
+        `QuizStrategy.build_prompt()` 在执行模型调用前使用。
+    """
+
+    available_parts = ["period 摘要", "chunk 摘要"]
+    if context.period.slide_units:
+        available_parts.append("课件参考")
+    if context.raw_transcript:
+        available_parts.append("原始字幕")
+    available_inputs = "、".join(available_parts)
+    writing_style_block = render_writing_style_requirements(style_instruction)
+    context_block = render_single_period_context(context)
+    provenance_reference_block = render_fragment_provenance_reference_block(context)
+    return f"""
+你是一名大学课程学习检查设计助手。你需要为当前 period 生成一个短小、清晰、可以快速完成的 Quiz 练习卡。
+
+## 当前策略
+- name: {strategy_name}
+- source_tag: {source_tag}
+- description: {description}
+- applicability_hint: {applicability_hint}
+
+## 任务要求
+{task_instruction}
+
+## 输出要求
+1. 以{available_inputs}为核心素材生成 0 到 1 个 Quiz fragment；如果当前 period 不适合快速检查，可以返回空列表。
+2. 每个 Quiz fragment 是一个练习卡，包含 1 到 4 个可独立作答的小问。
+3. 第一版每个小问只能是 single_choice 单选题，每题至少 2 个选项，且只能有 1 个正确选项。
+4. 小问应能快速理解、快速解决，避免长推导、综合大题或需要额外资料的题目。
+5. 小问之间可以递进，也可以围绕不同理解点展开；不要套用固定模板。
+6. `hint` 写成作答前可看的轻提示，不要直接暴露正确答案。
+7. `explanation` 写清为什么正确选项成立，以及常见误解在哪里。
+8. 对于每个 Quiz fragment，额外返回 `source_subtitle_ids` 与 `source_slide_ids`，表示练习卡实际参考了哪些原字幕和 PPT 页。
+9. `source_subtitle_ids` 与 `source_slide_ids` 只能从下方“可引用字幕列表”和“可引用 PPT 列表”中选择，禁止编造新的 id。
+10. provenance 应尽量克制，只保留支撑当前练习卡的最小必要来源；如果没有使用某类来源，可以返回空列表。
+11. 不要在题干、选项、提示或解析中解释“这是 Quiz 策略产出”。
+
+{writing_style_block}
+
+## 上下文
+{context_block}
+
+{provenance_reference_block}
+""".strip()
+
+
 def build_raw_material_restatement_prompt(
     *,
     context: SinglePeriodStrategyContext,

@@ -35,6 +35,38 @@ from study_content_opt.system_a.graphs.assembly.schemas import LLMComposedSectio
 from study_content_opt.system_a.graphs.assembly.strategies.registry import StrategyRegistry
 
 _CITE_PATTERN = re.compile(r"\[cite:([A-Z]\d+(?:,[A-Z]\d+)*)\]")
+_TRAILING_CITE_PUNCTUATION_PATTERN = re.compile(
+    r"^[\s.,;:!?，。；：！？、…）\]\}》」』”’\"')]*$"
+)
+
+
+def _is_only_trailing_cite_punctuation(text: str) -> bool:
+    """判断 cite 后剩余内容是否只是标点或空白。
+
+    作用：
+        允许中文写作中常见的 `[cite:F0001]。` 形式，
+        避免把可恢复的标点尾巴误判为无来源正文。
+
+    关键输入输出：
+        输入为最后一个 cite marker 后的尾部文本；输出为布尔值，
+        `True` 表示该尾部不携带新的正文语义。
+
+    调用场景：
+        `_validate_cite_blocks()` 和 `_parse_citation_spans()` 在判断
+        段尾 cite 合法性与尾部裸文本时调用。
+    """
+
+    return bool(text) and _TRAILING_CITE_PUNCTUATION_PATTERN.fullmatch(text)
+
+
+def _ends_with_cite_or_trailing_punctuation(text: str) -> bool:
+    """判断 Markdown block 是否以 cite 或 cite 后标点结束。"""
+
+    matches = list(_CITE_PATTERN.finditer(text))
+    if not matches:
+        return False
+    trailing_text = text[matches[-1].end() :]
+    return not trailing_text.strip() or _is_only_trailing_cite_punctuation(trailing_text)
 
 
 class CompositionFailureError(RuntimeError):
@@ -224,7 +256,7 @@ def _validate_cite_blocks(
         # 允许独立标题块不带 cite，其余自然段应至少出现一个 cite 标记。
         if stripped.startswith("#") and "\n" not in stripped and "[cite:" not in stripped:
             continue
-        if not re.search(r"\[cite:[^\]]+\]\s*$", stripped):
+        if not _ends_with_cite_or_trailing_punctuation(stripped):
             warnings.append(
                 f"Section '{section_label}' block {block_index} does not end with a cite marker."
             )
@@ -289,7 +321,11 @@ def _parse_citation_spans(
     if trailing_text:
         clean_parts.append(trailing_text)
         clean_length += len(trailing_text)
-        if trailing_text.strip() and issues is not None:
+        if (
+            trailing_text.strip()
+            and not _is_only_trailing_cite_punctuation(trailing_text)
+            and issues is not None
+        ):
             issues.append(
                 f"Section '{section_label}' contains trailing text without a closing cite marker."
             )
@@ -386,11 +422,13 @@ def _split_fragments_for_composition(
     """拆分“机械保留片段”和“允许融合片段”。
 
     作用：
-        把覆盖型原始资料与其余解释型片段分开处理，减少润色阶段误删原文的风险。
+        把覆盖型原始资料、交互块片段与其余解释型片段分开处理，
+        减少润色阶段误删原文或泄露交互反馈内容的风险。
 
     关键输入输出：
         输入为单个 period 的全部片段；
-        输出为 `(preserved_fragments, composable_fragments)` 二元组。
+        输出为 `(preserved_fragments, composable_fragments)` 二元组；
+        交互块片段会留在 fragment 产物中，但不进入正文 section 构造。
 
     调用场景：
         `compose_within_period_fragments_with_llm()` 在真正调用模型前调用。
@@ -399,6 +437,8 @@ def _split_fragments_for_composition(
     preserved_fragments: list[StrategyFragment] = []
     composable_fragments: list[StrategyFragment] = []
     for fragment in fragments:
+        if fragment.composition_mode == "preserve_as_interactive_block":
+            continue
         if _is_raw_material_fragment(fragment):
             preserved_fragments.append(fragment)
             continue

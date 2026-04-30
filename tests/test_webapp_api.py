@@ -23,6 +23,7 @@ def _write_sample_material(
     include_dirty_math: bool = False,
     include_period_metadata: bool = False,
     include_faq_structured_payload: bool = False,
+    include_quiz_interactive_block: bool = False,
     use_unknown_fragment_category: bool = False,
     include_fragment_provenance: bool = True,
     include_explanation_layer: bool = True,
@@ -99,7 +100,10 @@ def _write_sample_material(
         fragment_strategy_name = "faq"
         fragment_source_tag = "faq"
         fragment_content_type = "概念辨析问答"
-        fragment_content = "### 问题\n\n什么是自由度？\n\n### 回答\n\n自由度表示描述系统状态所需的独立变量个数。"
+        fragment_content = (
+            "### 问题\n\n什么是自由度？\n\n"
+            "### 回答\n\n自由度表示描述系统状态所需的独立变量个数。"
+        )
         fragment_payload = {
             "kind": "faq",
             "question": "什么是自由度？",
@@ -159,6 +163,61 @@ def _write_sample_material(
                 ),
             }
         ]
+    fragments = [
+        {
+            "cite_id": "F0001",
+            "strategy_name": fragment_strategy_name,
+            "period_id": "period_001",
+            "content_type": fragment_content_type,
+            "source_tag": fragment_source_tag,
+            "content": fragment_content,
+            "structured_payload": fragment_payload,
+            "source_subtitle_ids": fragment_source_subtitle_ids,
+            "source_slide_ids": fragment_source_slide_ids,
+            "source_subtitles": fragment_source_subtitles,
+            "source_slides": fragment_source_slides,
+        }
+    ]
+    if include_quiz_interactive_block:
+        fragments.append(
+            {
+                "cite_id": "F0002",
+                "strategy_name": "quiz",
+                "period_id": "period_001",
+                "content_type": "快速理解检查",
+                "source_tag": "quiz",
+                "content": (
+                    "### 检查自由度理解\n\n"
+                    "1. 自由度主要描述什么？\n"
+                    "   - A. 独立变量个数\n"
+                    "   - B. 样本总数"
+                ),
+                "structured_payload": {
+                    "kind": "quiz",
+                    "title": "检查自由度理解",
+                    "purpose": "确认学生能区分自由度和样本数量。",
+                    "questions": [
+                        {
+                            "question_id": "q1",
+                            "question_type": "single_choice",
+                            "prompt": "自由度主要描述什么？",
+                            "options": [
+                                {"option_id": "A", "text": "独立变量个数"},
+                                {"option_id": "B", "text": "样本总数"},
+                            ],
+                            "correct_option_id": "A",
+                            "hint": "关注“独立”这个关键词。",
+                            "explanation": "自由度描述系统状态所需的独立变量个数。",
+                        }
+                    ],
+                },
+                "composition_mode": "preserve_as_interactive_block",
+                "source_subtitle_ids": ["sub_0001"],
+                "source_slide_ids": ["slide_0001"],
+                "source_subtitles": fragment_source_subtitles,
+                "source_slides": fragment_source_slides,
+            }
+        )
     material_payload = {
         "material_id": "material_test",
         "title": "Viewer Sample Material",
@@ -205,21 +264,7 @@ def _write_sample_material(
             },
             "global_strategy_names": [],
         },
-        "fragments": [
-            {
-                "cite_id": "F0001",
-                "strategy_name": fragment_strategy_name,
-                "period_id": "period_001",
-                "content_type": fragment_content_type,
-                "source_tag": fragment_source_tag,
-                "content": fragment_content,
-                "structured_payload": fragment_payload,
-                "source_subtitle_ids": fragment_source_subtitle_ids,
-                "source_slide_ids": fragment_source_slide_ids,
-                "source_subtitles": fragment_source_subtitles,
-                "source_slides": fragment_source_slides,
-            }
-        ],
+        "fragments": fragments,
         "sections": [
             {
                 "section_id": "section_period_001_001",
@@ -334,7 +379,10 @@ def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
     assert payload["periods"][0]["sections"][0]["content_with_cite"].endswith("[cite:F0001]")
     assert payload["periods"][0]["sections"][0]["source_fragment_ids"] == ["F0001"]
     assert payload["periods"][0]["sections"][0]["source_tags"] == ["statement"]
-    assert payload["periods"][0]["companion_block"]["content"] == "### 原始资料解释\n\n这是独立 companion 视图。"
+    assert (
+        payload["periods"][0]["companion_block"]["content"]
+        == "### 原始资料解释\n\n这是独立 companion 视图。"
+    )
     assert payload["periods"][0]["sections"][0]["citation_sources"][0]["cite_id"] == "F0001"
     assert (
         payload["periods"][0]["sections"][0]["citation_sources"][0]["strategy_name"] == "statement"
@@ -344,6 +392,7 @@ def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
     assert payload["periods"][0]["sections"][0]["citation_sources"][0]["source_subtitles"][0][
         "explanation"
     ] == "这里是在给“自由度”一个学生可理解的入口解释。"
+    assert payload["periods"][0]["interactive_blocks"] == []
 
 
 def test_get_viewer_material_includes_period_metadata_metrics(tmp_path: Path) -> None:
@@ -384,6 +433,28 @@ def test_get_viewer_material_includes_structured_faq_citation_source(tmp_path: P
         "question": "什么是自由度？",
         "answer": "自由度表示描述系统状态所需的独立变量个数。",
     }
+
+
+def test_get_viewer_material_includes_quiz_interactive_block(tmp_path: Path) -> None:
+    """材料详情接口应把 quiz fragment 映射为 period 内交互块。"""
+
+    _write_sample_material(tmp_path, include_quiz_interactive_block=True)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    period = response.json()["periods"][0]
+    assert len(period["sections"]) == 1
+    assert len(period["interactive_blocks"]) == 1
+    block = period["interactive_blocks"][0]
+    assert block["kind"] == "quiz"
+    assert block["cite_id"] == "F0002"
+    assert block["title"] == "检查自由度理解"
+    assert block["structured_payload"]["questions"][0]["correct_option_id"] == "A"
+    assert block["citation_source"]["cite_id"] == "F0002"
+    assert block["citation_source"]["category_label"] == "练习"
+    assert block["citation_source"]["source_subtitle_ids"] == ["sub_0001"]
 
 
 def test_get_viewer_material_omits_category_label_for_unknown_strategy(
@@ -494,7 +565,9 @@ def test_get_viewer_material_sanitizes_slide_text_for_formula_rendering(tmp_path
     ]
 
 
-def test_get_viewer_material_keeps_text_only_cite_slide_when_image_is_missing(tmp_path: Path) -> None:
+def test_get_viewer_material_keeps_text_only_cite_slide_when_image_is_missing(
+    tmp_path: Path,
+) -> None:
     """材料详情接口应在 cite slide 缺图时保留 text-only 回退，而不是隐藏整条来源。"""
 
     _write_sample_material(tmp_path, include_slide_image_asset=False)

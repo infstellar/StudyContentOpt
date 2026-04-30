@@ -100,6 +100,47 @@ function buildViewerMaterial(): ViewerMaterial {
             },
           },
         ],
+        interactive_blocks: [
+          {
+            kind: "quiz",
+            block_id: "interactive_period_001_001",
+            period_id: "period_001",
+            cite_id: "F0002",
+            title: "检查自由度理解",
+            structured_payload: {
+              kind: "quiz",
+              title: "检查自由度理解",
+              purpose: "确认学生能区分自由度和样本数量。",
+              questions: [
+                {
+                  question_id: "q1",
+                  question_type: "single_choice",
+                  prompt: "自由度主要描述什么？",
+                  options: [
+                    { option_id: "A", text: "独立变量个数" },
+                    { option_id: "B", text: "样本总数" },
+                  ],
+                  correct_option_id: "A",
+                  hint: "关注独立变量。",
+                  explanation: "自由度描述系统状态所需的独立变量个数。",
+                },
+              ],
+            },
+            citation_source: {
+              cite_id: "F0002",
+              strategy_name: "quiz",
+              source_tag: "quiz",
+              content_type: "快速理解检查",
+              category_label: "练习",
+              preview_text: "检查自由度理解",
+              full_text: "兼容文本",
+              source_subtitle_ids: [],
+              source_slide_ids: [],
+              source_subtitles: [],
+              source_slides: [],
+            },
+          },
+        ],
         slides: [
           {
             slide_instance_id: "period_001:slide_001:0",
@@ -187,6 +228,18 @@ describe("App slide rendering", () => {
     expect(previewImage.exists()).toBe(true);
     expect(previewImage.attributes("src")).toBe("/api/assets?path=.cache/slide_0001.png");
     expect(previewText.html()).toContain("x^2 + y^2");
+  });
+
+  it("会在 period 阅读流中渲染 quiz 练习卡", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    const quizCard = wrapper.find(".quiz-card");
+    expect(quizCard.exists()).toBe(true);
+    expect(quizCard.text()).toContain("检查自由度理解");
+    expect(quizCard.text()).toContain("自由度主要描述什么？");
+    expect(quizCard.text()).not.toContain("自由度描述系统状态所需的独立变量个数。");
   });
 
   it("会让 slide 预览遮罩层级高于 cite 弹层", () => {

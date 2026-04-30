@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import HumanMessage
+from pydantic import ValidationError
 
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import (
@@ -47,8 +48,8 @@ from study_content_opt.system_a.graphs.assembly.models import (
     StrategyPlan,
 )
 from study_content_opt.system_a.graphs.assembly.nodes import (
-    build_raw_material_explanation_layer,
     build_content_core,
+    build_raw_material_explanation_layer,
     compose_fragments,
     execute_strategies,
     render_artifacts,
@@ -68,13 +69,13 @@ from study_content_opt.system_a.graphs.assembly.schemas import (
     LLMStrategyPlanResponse,
 )
 from study_content_opt.system_a.graphs.assembly.strategies.base import BaseLLMTeachingStrategy
-from study_content_opt.system_a.graphs.assembly.strategies.registry import (
-    StrategyRegistry,
-    build_default_strategy_registry,
-)
 from study_content_opt.system_a.graphs.assembly.strategies.faq import FAQStrategy
 from study_content_opt.system_a.graphs.assembly.strategies.raw_material_restatement import (
     RawMaterialExplanationBuilder,
+)
+from study_content_opt.system_a.graphs.assembly.strategies.registry import (
+    StrategyRegistry,
+    build_default_strategy_registry,
 )
 
 
@@ -488,7 +489,10 @@ def test_build_raw_material_explanation_layer_builds_subtitle_units_and_companio
     )
     assert explanation.companion_content is not None
     assert "### 原始资料解释" in explanation.companion_content
-    assert "> [字幕 sub_0001 | 00:00-00:10] First part introduction." in explanation.companion_content
+    assert (
+        "> [字幕 sub_0001 | 00:00-00:10] First part introduction."
+        in explanation.companion_content
+    )
     assert "> [PPT 第 1 页 | slide_001]" in explanation.companion_content
     assert "第一页在介绍核心概念。" in explanation.companion_content
 
@@ -739,7 +743,7 @@ def test_base_strategy_only_attaches_graphic_rich_slide_images(monkeypatch) -> N
     )
     monkeypatch.setattr(
         "study_content_opt.system_a.graphs.assembly.strategies.base.load_slide_image",
-        lambda unit: f"bytes-for-{unit.slide_id}".encode("utf-8"),
+        lambda unit: f"bytes-for-{unit.slide_id}".encode(),
     )
 
     fragments = strategy.run(context)
@@ -1620,6 +1624,57 @@ def test_compose_fragments_keeps_non_terminal_block_cite_issues_non_fatal(
     assert any("does not end with a cite marker" in item for item in state["validation_issues"])
 
 
+def test_compose_within_period_fragments_allows_punctuation_after_final_cite(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """LLM-B 在 cite 后追加中文标点时不应触发来源合法性失败。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    registry = build_default_strategy_registry(settings)
+    fragments = [
+        StrategyFragment(
+            cite_id="F0001",
+            strategy_name="statement",
+            period_id=period.period_id,
+            content_type="正文一",
+            source_tag="exposition",
+            content="第一段解释内容。",
+        )
+    ]
+    issues: list[str] = []
+
+    def _fake_invoke(**kwargs):
+        """返回 cite 后仅带中文句号的组合结果。"""
+
+        return LLMComposedSectionResponse(
+            sections=[
+                {
+                    "content": "### 标点容忍\n\n这段正文已经有合法来源。[cite:F0001]。",
+                    "content_type": "正文讲解",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    sections = compose_within_period_fragments_with_llm(
+        period=period,
+        fragments=fragments,
+        registry=registry,
+        settings=settings,
+        issues=issues,
+    )
+
+    assert len(sections) == 1
+    assert sections[0].source_fragment_ids == ["F0001"]
+    assert sections[0].citation_spans[0].cite_ids == ["F0001"]
+
+
 def test_composed_section_response_accepts_top_level_list() -> None:
     """融合响应 schema 应兼容 Gemini 返回的顶层数组。"""
 
@@ -2078,6 +2133,65 @@ def test_mechanical_mapping_boundaries_remain_explicit(tmp_path: Path) -> None:
     assert preserved_sections[0].source_fragment_ids == ["F0003"]
 
 
+def test_compose_within_period_skips_interactive_quiz_fragments(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """正文融合输入应跳过 interactive block，避免 quiz 答案解析泄露给 LLM-B。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    registry = build_default_strategy_registry(settings)
+    fragments = [
+        StrategyFragment(
+            cite_id="F0001",
+            strategy_name="statement",
+            period_id=period.period_id,
+            content_type="正文一",
+            source_tag="exposition",
+            content="需要 LLM-B 组合的正文。",
+        ),
+        StrategyFragment(
+            cite_id="F0002",
+            strategy_name="quiz",
+            period_id=period.period_id,
+            content_type="快速理解检查",
+            source_tag="quiz",
+            content="QUIZ_ANSWER_LEAK 不应进入正文融合。",
+            composition_mode="preserve_as_interactive_block",
+        ),
+    ]
+
+    def _fake_invoke(**kwargs):
+        prompt = kwargs["cache_input_payload"]["prompt"]
+        assert "需要 LLM-B 组合的正文" in prompt
+        assert "QUIZ_ANSWER_LEAK" not in prompt
+        return LLMComposedSectionResponse(
+            sections=[
+                {
+                    "content": "### 正文\n\n组合后的正文。[cite:F0001]",
+                    "content_type": "正文讲解",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    sections = compose_within_period_fragments_with_llm(
+        period=period,
+        fragments=fragments,
+        registry=registry,
+        settings=settings,
+        issues=[],
+    )
+
+    assert len(sections) == 1
+    assert sections[0].source_fragment_ids == ["F0001"]
+
+
 def test_faq_strategy_emits_structured_payload_and_synthesized_content(
     monkeypatch,
     tmp_path: Path,
@@ -2124,3 +2238,223 @@ def test_faq_strategy_emits_structured_payload_and_synthesized_content(
     }
     assert "什么是自由度？" in fragments[0].content
     assert "自由度表示描述系统状态所需的独立变量个数。" in fragments[0].content
+
+
+def test_strategy_fragment_defaults_to_article_composition() -> None:
+    """普通策略片段默认应继续进入正文融合，保持历史策略兼容。"""
+
+    fragment = StrategyFragment(
+        strategy_name="statement",
+        period_id="period_001",
+        content_type="基础陈述",
+        source_tag="exposition",
+        content="测试内容。",
+    )
+
+    assert fragment.composition_mode == "compose_into_article"
+
+
+def test_quiz_payload_validates_single_choice_question_boundaries() -> None:
+    """Quiz 结构化载荷应约束 1 到 4 个单选小问。"""
+
+    from study_content_opt.system_a.graphs.assembly.models import (
+        QuizOptionPayload,
+        QuizQuestionPayload,
+        QuizStructuredPayload,
+    )
+
+    valid_question = QuizQuestionPayload(
+        question_id="q1",
+        prompt="自由度主要描述什么？",
+        options=[
+            QuizOptionPayload(option_id="A", text="独立变量个数"),
+            QuizOptionPayload(option_id="B", text="样本总数"),
+        ],
+        correct_option_id="A",
+        hint="关注“独立”这个关键词。",
+        explanation="自由度描述系统状态所需的独立变量个数。",
+    )
+
+    payload = QuizStructuredPayload(
+        title="检查自由度理解",
+        purpose="确认学生能区分自由度和样本数量。",
+        questions=[valid_question],
+    )
+
+    assert payload.kind == "quiz"
+    assert payload.questions[0].question_type == "single_choice"
+
+    with pytest.raises(ValidationError):
+        QuizStructuredPayload(
+            title="空练习",
+            purpose=None,
+            questions=[],
+        )
+
+    with pytest.raises(ValidationError):
+        QuizStructuredPayload(
+            title="过长练习",
+            purpose=None,
+            questions=[valid_question] * 5,
+        )
+
+    with pytest.raises(ValidationError):
+        QuizQuestionPayload(
+            question_id="q2",
+            prompt="自由度主要描述什么？",
+            options=[
+                QuizOptionPayload(option_id="A", text="独立变量个数"),
+                QuizOptionPayload(option_id="B", text="样本总数"),
+            ],
+            correct_option_id="C",
+            hint=None,
+            explanation="正确选项必须来自选项列表。",
+        )
+
+
+def test_llm_quiz_schema_validates_one_card_with_single_choice_questions() -> None:
+    """Quiz LLM schema 应限制一个练习卡和单选题答案合法性。"""
+
+    from study_content_opt.system_a.graphs.assembly.schemas import (
+        LLMQuizQuestionItem,
+        LLMQuizStrategyFragmentItem,
+        LLMQuizStrategyFragmentResponse,
+    )
+
+    question = LLMQuizQuestionItem(
+        question_id="q1",
+        prompt="自由度主要描述什么？",
+        options=[
+            {"option_id": "A", "text": "独立变量个数"},
+            {"option_id": "B", "text": "样本总数"},
+        ],
+        correct_option_id="A",
+        hint="关注独立变量。",
+        explanation="自由度描述独立变量个数。",
+    )
+    fragment = LLMQuizStrategyFragmentItem(
+        content_type="快速理解检查",
+        title="检查自由度理解",
+        purpose="确认学生能区分自由度和样本数量。",
+        questions=[question],
+    )
+
+    response = LLMQuizStrategyFragmentResponse(fragments=[fragment])
+
+    assert response.fragments[0].questions[0].correct_option_id == "A"
+
+    with pytest.raises(ValidationError):
+        LLMQuizStrategyFragmentResponse(fragments=[fragment, fragment])
+
+    with pytest.raises(ValidationError):
+        LLMQuizQuestionItem(
+            question_id="q2",
+            prompt="自由度主要描述什么？",
+            options=[
+                {"option_id": "A", "text": "独立变量个数"},
+                {"option_id": "B", "text": "样本总数"},
+            ],
+            correct_option_id="C",
+            hint=None,
+            explanation="正确选项必须来自选项列表。",
+        )
+
+
+def test_quiz_strategy_emits_interactive_payload_without_answer_leakage(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """Quiz 策略应输出交互块片段，兼容文本不提前泄露答案解析。"""
+
+    from study_content_opt.system_a.graphs.assembly.schemas import (
+        LLMQuizStrategyFragmentResponse,
+    )
+    from study_content_opt.system_a.graphs.assembly.strategies.quiz import QuizStrategy
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    chunks = [item for item in _build_chunks() if item.period_id == period.period_id]
+    subtitles = _build_subtitles()
+    subtitle_lookup = {item.subtitle_id: item for item in subtitles}
+    context = build_single_period_context(
+        period=period,
+        chunks=chunks,
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+
+    def _fake_invoke(**kwargs):
+        return LLMQuizStrategyFragmentResponse(
+            fragments=[
+                {
+                    "content_type": "快速理解检查",
+                    "title": "检查自由度理解",
+                    "purpose": "确认学生能区分自由度和样本数量。",
+                    "questions": [
+                        {
+                            "question_id": "q1",
+                            "prompt": "自由度主要描述什么？",
+                            "options": [
+                                {"option_id": "A", "text": "独立变量个数"},
+                                {"option_id": "B", "text": "样本总数"},
+                            ],
+                            "correct_option_id": "A",
+                            "hint": "关注“独立”这个关键词。",
+                            "explanation": "自由度描述系统状态所需的独立变量个数。",
+                        }
+                    ],
+                    "source_subtitle_ids": ["sub_0001"],
+                    "source_slide_ids": [],
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.strategies.base.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    fragments = QuizStrategy(settings).run(context)
+
+    assert len(fragments) == 1
+    fragment = fragments[0]
+    assert fragment.strategy_name == "quiz"
+    assert fragment.composition_mode == "preserve_as_interactive_block"
+    assert fragment.structured_payload is not None
+    assert fragment.structured_payload.model_dump(mode="json") == {
+        "kind": "quiz",
+        "title": "检查自由度理解",
+        "purpose": "确认学生能区分自由度和样本数量。",
+        "questions": [
+            {
+                "question_id": "q1",
+                "question_type": "single_choice",
+                "prompt": "自由度主要描述什么？",
+                "options": [
+                    {"option_id": "A", "text": "独立变量个数"},
+                    {"option_id": "B", "text": "样本总数"},
+                ],
+                "correct_option_id": "A",
+                "hint": "关注“独立”这个关键词。",
+                "explanation": "自由度描述系统状态所需的独立变量个数。",
+            }
+        ],
+    }
+    assert "自由度主要描述什么？" in fragment.content
+    assert "独立变量个数" in fragment.content
+    assert "自由度描述系统状态所需的独立变量个数" not in fragment.content
+    assert "正确答案" not in fragment.content
+
+
+def test_default_strategy_registry_includes_quiz_strategy(tmp_path: Path) -> None:
+    """默认策略注册表应包含 quiz，并让编排器能够选择该策略。"""
+
+    registry = build_default_strategy_registry(
+        AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    )
+    quiz = registry.get("quiz")
+
+    assert "quiz" in registry.names()
+    assert quiz.output_placement == "within_period"
+    assert quiz.input_scope == "single_period"

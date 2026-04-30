@@ -11,8 +11,7 @@ from __future__ import annotations
 
 import base64
 from abc import ABC, abstractmethod
-from typing import Any
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from langchain_core.messages import HumanMessage
 from loguru import logger
@@ -25,6 +24,7 @@ from study_content_opt.providers.llm import build_text_model, build_vision_model
 from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
 from study_content_opt.system_a.graphs.assembly.models import (
     AllPeriodsStrategyContext,
+    CompositionMode,
     InputScope,
     Placement,
     SinglePeriodStrategyContext,
@@ -53,6 +53,7 @@ class TeachingStrategy(Protocol):
     description: str
     applicability_hint: str
     integration_hint: str
+    composition_mode: CompositionMode
     requires_raw_transcript: bool
     requires_slide_images: bool
 
@@ -77,6 +78,7 @@ class BaseLLMTeachingStrategy(ABC):
     description: str
     applicability_hint: str
     integration_hint: str
+    composition_mode: CompositionMode = "compose_into_article"
     requires_raw_transcript: bool = False
     requires_slide_images: bool = False
 

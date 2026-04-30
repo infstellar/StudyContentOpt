@@ -12,12 +12,13 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from study_content_opt.domain.models import Chunk, ChunkType, Period, SubtitleUnit
 
 Placement = Literal["before_all", "within_period", "after_all"]
 InputScope = Literal["single_period", "all_periods"]
+CompositionMode = Literal["compose_into_article", "preserve_as_interactive_block"]
 
 
 class ContentCore(BaseModel):
@@ -148,7 +149,67 @@ class FAQStructuredPayload(BaseModel):
     answer: str
 
 
-StructuredPayload = FAQStructuredPayload
+class QuizOptionPayload(BaseModel):
+    """Quiz 选项结构化载荷对象。
+
+    作用：
+        表达单选小问中的一个可选答案，供前端稳定渲染和判题。
+
+    调用场景：
+        `QuizQuestionPayload.options` 持有该对象列表，viewer 直接透传给练习卡组件。
+    """
+
+    option_id: str
+    text: str
+
+
+class QuizQuestionPayload(BaseModel):
+    """Quiz 小问结构化载荷对象。
+
+    作用：
+        表达练习卡中一个可独立作答、独立反馈的单选小问。
+
+    调用场景：
+        Quiz 策略执行完成后写入 `QuizStructuredPayload.questions`，
+        前端练习卡按小问粒度维护作答状态。
+    """
+
+    question_id: str
+    question_type: Literal["single_choice"] = "single_choice"
+    prompt: str
+    options: list[QuizOptionPayload] = Field(min_length=2)
+    correct_option_id: str
+    hint: str | None = None
+    explanation: str
+
+    @model_validator(mode="after")
+    def validate_correct_option(self) -> QuizQuestionPayload:
+        """校验正确答案必须来自当前小问的选项列表。"""
+
+        option_ids = {item.option_id for item in self.options}
+        if self.correct_option_id not in option_ids:
+            raise ValueError("correct_option_id must match one of the option ids.")
+        return self
+
+
+class QuizStructuredPayload(BaseModel):
+    """Quiz 结构化载荷对象。
+
+    作用：
+        为 period 内练习卡提供稳定的机器可读题目、答案、提示和解析。
+
+    调用场景：
+        Quiz 策略执行完成后写入 `StrategyFragment.structured_payload`，
+        viewer 再把该结构透传给 period interactive block。
+    """
+
+    kind: Literal["quiz"] = "quiz"
+    title: str
+    purpose: str | None = None
+    questions: list[QuizQuestionPayload] = Field(min_length=1, max_length=4)
+
+
+StructuredPayload = FAQStructuredPayload | QuizStructuredPayload
 
 
 class StrategySubtitleProvenance(BaseModel):
@@ -261,6 +322,7 @@ class StrategyFragment(BaseModel):
     source_subtitles: list[StrategySubtitleProvenance] = Field(default_factory=list)
     source_slides: list[StrategySlideProvenance] = Field(default_factory=list)
     structured_payload: StructuredPayload | None = None
+    composition_mode: CompositionMode = "compose_into_article"
 
 
 class CitationSpan(BaseModel):

@@ -61,6 +61,53 @@ class LLMFAQStrategyFragmentResponse(BaseModel):
     fragments: list[LLMFAQStrategyFragmentItem] = Field(default_factory=list)
 
 
+class LLMQuizOptionItem(BaseModel):
+    """Quiz 单选题选项项。"""
+
+    option_id: str
+    text: str
+
+
+class LLMQuizQuestionItem(BaseModel):
+    """Quiz 单个小问题项。"""
+
+    question_id: str
+    question_type: str = "single_choice"
+    prompt: str
+    options: list[LLMQuizOptionItem] = Field(min_length=2)
+    correct_option_id: str
+    hint: str | None = None
+    explanation: str
+
+    @model_validator(mode="after")
+    def validate_single_choice_contract(self) -> LLMQuizQuestionItem:
+        """校验小问必须是单选题，且正确答案来自选项列表。"""
+
+        if self.question_type != "single_choice":
+            raise ValueError("question_type must be single_choice.")
+        option_ids = {item.option_id for item in self.options}
+        if self.correct_option_id not in option_ids:
+            raise ValueError("correct_option_id must match one of the option ids.")
+        return self
+
+
+class LLMQuizStrategyFragmentItem(BaseModel):
+    """Quiz 单个练习卡片段项。"""
+
+    content_type: str
+    title: str
+    purpose: str | None = None
+    questions: list[LLMQuizQuestionItem] = Field(min_length=1, max_length=4)
+    source_subtitle_ids: list[str] = Field(default_factory=list)
+    source_slide_ids: list[str] = Field(default_factory=list)
+
+
+class LLMQuizStrategyFragmentResponse(BaseModel):
+    """Quiz 策略执行结果。"""
+
+    fragments: list[LLMQuizStrategyFragmentItem] = Field(default_factory=list, max_length=1)
+
+
 class LLMComposedSectionItem(BaseModel):
     """单个融合段落项。"""
 

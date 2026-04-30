@@ -82,7 +82,56 @@ class ViewerFAQStructuredPayload(BaseModel):
     answer: str
 
 
-ViewerStructuredPayload = ViewerFAQStructuredPayload
+class ViewerQuizOptionPayload(BaseModel):
+    """viewer Quiz 选项载荷对象。
+
+    作用：
+        为前端练习卡提供单选题选项的稳定字段。
+
+    调用场景：
+        `ViewerQuizQuestionPayload.options` 持有该对象列表。
+    """
+
+    option_id: str
+    text: str
+
+
+class ViewerQuizQuestionPayload(BaseModel):
+    """viewer Quiz 小问载荷对象。
+
+    作用：
+        为前端练习卡提供可独立作答和反馈的单选小问结构。
+
+    调用场景：
+        `ViewerQuizStructuredPayload.questions` 持有该对象列表。
+    """
+
+    question_id: str
+    question_type: Literal["single_choice"]
+    prompt: str
+    options: list[ViewerQuizOptionPayload] = Field(default_factory=list)
+    correct_option_id: str
+    hint: str | None = None
+    explanation: str
+
+
+class ViewerQuizStructuredPayload(BaseModel):
+    """viewer Quiz 结构化载荷对象。
+
+    作用：
+        为 period 内 Quiz 练习卡提供稳定的题目、答案、提示和解析字段。
+
+    调用场景：
+        Quiz 类型的 citation source 和 interactive block 会复用该对象。
+    """
+
+    kind: Literal["quiz"]
+    title: str
+    purpose: str | None = None
+    questions: list[ViewerQuizQuestionPayload] = Field(default_factory=list)
+
+
+ViewerStructuredPayload = ViewerFAQStructuredPayload | ViewerQuizStructuredPayload
 
 
 class ViewerCitationSubtitleSource(BaseModel):
@@ -166,6 +215,28 @@ class ViewerCitationSource(BaseModel):
     source_slide_ids: list[str] = Field(default_factory=list)
     source_subtitles: list[ViewerCitationSubtitleSource] = Field(default_factory=list)
     source_slides: list[ViewerCitationSlideSource] = Field(default_factory=list)
+
+
+class ViewerQuizInteractiveBlock(BaseModel):
+    """viewer Quiz 交互块对象。
+
+    作用：
+        表示 period 阅读流中的一个 Quiz 练习卡，并保留对应 citation source。
+
+    调用场景：
+        `ViewerPeriod.interactive_blocks` 中承载该对象，前端据此渲染练习卡。
+    """
+
+    kind: Literal["quiz"] = "quiz"
+    block_id: str
+    period_id: str
+    cite_id: str
+    title: str
+    structured_payload: ViewerQuizStructuredPayload
+    citation_source: ViewerCitationSource
+
+
+ViewerInteractiveBlock = ViewerQuizInteractiveBlock
 
 
 class ViewerSection(BaseModel):
@@ -261,6 +332,7 @@ class ViewerPeriod(BaseModel):
     metadata: ViewerPeriodMetadata | None = None
     companion_block: ViewerCompanionBlock | None = None
     sections: list[ViewerSection] = Field(default_factory=list)
+    interactive_blocks: list[ViewerInteractiveBlock] = Field(default_factory=list)
     slides: list[ViewerSlide] = Field(default_factory=list)
 
 

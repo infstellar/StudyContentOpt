@@ -36,6 +36,30 @@ export interface ViewerFaqStructuredPayload {
   answer: string;
 }
 
+export interface ViewerQuizOptionPayload {
+  option_id: string;
+  text: string;
+}
+
+export interface ViewerQuizQuestionPayload {
+  question_id: string;
+  question_type: "single_choice";
+  prompt: string;
+  options: ViewerQuizOptionPayload[];
+  correct_option_id: string;
+  hint?: string | null;
+  explanation: string;
+}
+
+export interface ViewerQuizStructuredPayload {
+  kind: "quiz";
+  title: string;
+  purpose?: string | null;
+  questions: ViewerQuizQuestionPayload[];
+}
+
+export type ViewerStructuredPayload = ViewerFaqStructuredPayload | ViewerQuizStructuredPayload;
+
 export interface ViewerCitationSubtitleSource {
   subtitle_id: string;
   start_ts: number;
@@ -71,7 +95,7 @@ export interface ViewerCitationSource {
   category_label?: string | null;
   preview_text: string;
   full_text: string;
-  structured_payload?: ViewerFaqStructuredPayload | null;
+  structured_payload?: ViewerStructuredPayload | null;
   source_subtitle_ids?: string[];
   source_slide_ids?: string[];
   source_subtitles?: ViewerCitationSubtitleSource[];
@@ -96,6 +120,18 @@ export interface ViewerSection {
   source_tags: string[];
   interaction_context: InteractionContext;
 }
+
+export interface ViewerQuizInteractiveBlock {
+  kind: "quiz";
+  block_id: string;
+  period_id: string;
+  cite_id: string;
+  title: string;
+  structured_payload: ViewerQuizStructuredPayload;
+  citation_source: ViewerCitationSource;
+}
+
+export type ViewerInteractiveBlock = ViewerQuizInteractiveBlock;
 
 export interface ViewerSlide {
   slide_instance_id: string;
@@ -131,6 +167,7 @@ export interface ViewerPeriod {
   metadata?: ViewerPeriodMetadata | null;
   companion_block?: ViewerCompanionBlock | null;
   sections: ViewerSection[];
+  interactive_blocks?: ViewerInteractiveBlock[];
   slides: ViewerSlide[];
 }
 

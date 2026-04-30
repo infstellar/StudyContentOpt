@@ -27,18 +27,21 @@ from study_content_opt.system_a.graphs.assembly.models import (
 )
 from study_content_opt.webapp.models import (
     InteractionContext,
-    ViewerCompanionBlock,
-    ViewerCitationSpan,
-    ViewerCitationSource,
     ViewerCitationSlideSource,
+    ViewerCitationSource,
+    ViewerCitationSpan,
     ViewerCitationSubtitleSource,
+    ViewerCompanionBlock,
     ViewerFAQStructuredPayload,
+    ViewerInteractiveBlock,
     ViewerMaterial,
     ViewerMaterialSummary,
-    ViewerPeriodMetadata,
     ViewerPeriod,
+    ViewerPeriodMetadata,
+    ViewerQuizStructuredPayload,
     ViewerSection,
     ViewerSlide,
+    ViewerStructuredPayload,
 )
 
 _CITATION_CATEGORY_LABELS = {
@@ -48,6 +51,7 @@ _CITATION_CATEGORY_LABELS = {
     "rhetorical_question": "设问",
     "overview": "概览",
     "raw_material_restatement": "原文",
+    "quiz": "练习",
 }
 
 
@@ -207,6 +211,12 @@ class ArtifactMaterialService:
                     )
                     for section in sections_by_period_id.get(period.period_id, [])
                 ],
+                interactive_blocks=self._build_viewer_interactive_blocks(
+                    period_id=period.period_id,
+                    fragments=learning_material.fragments,
+                    explanation_lookup=explanation_lookup,
+                    slide_image_lookup=slide_image_lookup,
+                ),
                 slides=[
                     self._build_viewer_slide(
                         period_id=period.period_id,
@@ -450,6 +460,128 @@ class ArtifactMaterialService:
             ),
         )
 
+    def _build_viewer_citation_source(
+        self,
+        *,
+        fragment_id: str,
+        fragment: StrategyFragment,
+        fallback_period_id: str | None,
+        explanation_lookup: dict[str, RawMaterialPeriodExplanation],
+        slide_image_lookup: dict[tuple[str, str], str | None],
+    ) -> ViewerCitationSource:
+        """把单个 fragment 映射为 viewer citation source。
+
+        作用：
+            统一 section cite 和 interactive block 的来源详情构造逻辑，
+            避免 quiz 等交互块产生第二套 provenance 旁路。
+
+        关键输入输出：
+            输入为 fragment、兜底 period id 与来源查找表；
+            输出为前端可直接展示的 `ViewerCitationSource`。
+
+        调用场景：
+            `_build_viewer_section()` 和 `_build_viewer_interactive_blocks()` 共用。
+        """
+
+        resolved_period_id = fragment.period_id or fallback_period_id
+        explanation_period = explanation_lookup.get(resolved_period_id)
+        subtitle_explanation_lookup = (
+            {item.subtitle_id: item for item in explanation_period.subtitle_explanations}
+            if explanation_period is not None
+            else {}
+        )
+        sanitized_full_text = sanitize_markdown_text(fragment.content)
+        return ViewerCitationSource(
+            cite_id=fragment_id,
+            strategy_name=fragment.strategy_name,
+            source_tag=fragment.source_tag,
+            content_type=fragment.content_type,
+            category_label=_resolve_citation_category_label(fragment),
+            preview_text=self._build_preview_text(sanitized_full_text),
+            full_text=sanitized_full_text,
+            structured_payload=self._build_viewer_structured_payload(fragment),
+            source_subtitle_ids=list(fragment.source_subtitle_ids),
+            source_slide_ids=list(fragment.source_slide_ids),
+            source_subtitles=[
+                ViewerCitationSubtitleSource(
+                    subtitle_id=item.subtitle_id,
+                    start_ts=item.start_ts,
+                    end_ts=item.end_ts,
+                    text=sanitize_markdown_text(item.text),
+                    explanation=(
+                        sanitize_markdown_text(
+                            subtitle_explanation_lookup[item.subtitle_id].explanation or ""
+                        )
+                        if item.subtitle_id in subtitle_explanation_lookup
+                        and subtitle_explanation_lookup[item.subtitle_id].explanation
+                        else None
+                    ),
+                    omission_reason=(
+                        subtitle_explanation_lookup[item.subtitle_id].omission_reason
+                        if item.subtitle_id in subtitle_explanation_lookup
+                        else None
+                    ),
+                )
+                for item in fragment.source_subtitles
+            ],
+            source_slides=[
+                ViewerCitationSlideSource(
+                    slide_id=item.slide_id,
+                    page_index=item.page_index,
+                    image_url=(
+                        slide_image_lookup.get((resolved_period_id, item.slide_id))
+                        if resolved_period_id is not None
+                        else None
+                    ),
+                    vlm_summary=sanitize_markdown_text(item.vlm_summary),
+                    extracted_text=sanitize_markdown_text(item.extracted_text),
+                    visual_entities=list(item.visual_entities),
+                    formula_notes=[sanitize_markdown_text(note) for note in item.formula_notes],
+                )
+                for item in fragment.source_slides
+            ],
+        )
+
+    def _build_viewer_interactive_blocks(
+        self,
+        *,
+        period_id: str,
+        fragments: list[StrategyFragment],
+        explanation_lookup: dict[str, RawMaterialPeriodExplanation],
+        slide_image_lookup: dict[tuple[str, str], str | None],
+    ) -> list[ViewerInteractiveBlock]:
+        """把当前 period 的交互型 fragment 映射为 viewer interactive blocks。"""
+
+        blocks: list[ViewerInteractiveBlock] = []
+        for index, fragment in enumerate(fragments, start=1):
+            if fragment.period_id != period_id:
+                continue
+            if fragment.composition_mode != "preserve_as_interactive_block":
+                continue
+            if fragment.cite_id is None:
+                continue
+            structured_payload = self._build_viewer_structured_payload(fragment)
+            if structured_payload is None or structured_payload.kind != "quiz":
+                continue
+            citation_source = self._build_viewer_citation_source(
+                fragment_id=fragment.cite_id,
+                fragment=fragment,
+                fallback_period_id=period_id,
+                explanation_lookup=explanation_lookup,
+                slide_image_lookup=slide_image_lookup,
+            )
+            blocks.append(
+                ViewerInteractiveBlock(
+                    block_id=f"interactive_{period_id}_{index:03d}",
+                    period_id=period_id,
+                    cite_id=fragment.cite_id,
+                    title=structured_payload.title,
+                    structured_payload=structured_payload,
+                    citation_source=citation_source,
+                )
+            )
+        return blocks
+
     def _build_viewer_companion_block(
         self,
         explanation: RawMaterialPeriodExplanation | None,
@@ -511,7 +643,7 @@ class ArtifactMaterialService:
     def _build_viewer_structured_payload(
         self,
         fragment: StrategyFragment,
-    ) -> ViewerFAQStructuredPayload | None:
+    ) -> ViewerStructuredPayload | None:
         """把通用策略片段中的结构化载荷映射为 viewer DTO。"""
 
         payload = fragment.structured_payload
@@ -519,6 +651,10 @@ class ArtifactMaterialService:
             return None
         if payload.kind == "faq":
             return ViewerFAQStructuredPayload.model_validate(
+                payload.model_dump(mode="json"),
+            )
+        if payload.kind == "quiz":
+            return ViewerQuizStructuredPayload.model_validate(
                 payload.model_dump(mode="json"),
             )
         return None
