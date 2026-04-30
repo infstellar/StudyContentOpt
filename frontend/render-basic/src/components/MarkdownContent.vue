@@ -215,6 +215,21 @@ function renderMarkdownWithProtectedMath(source: string): string {
 
 /**
  * 作用：
+ *   为正文 inline cite 生成展示文本，优先组合后端提供的短类别和原始 cite id。
+ *
+ * 关键输入输出：
+ *   输入为原始 cite id；输出为正文按钮内展示的短标签文本。
+ *
+ * 调用场景：
+ *   `renderInlineCiteHtml()` 渲染每个 cite token 时调用。
+ */
+function buildInlineCiteDisplayLabel(citeId: string): string {
+  const categoryLabel = citationSourceLookup.value[citeId]?.category_label?.trim();
+  return categoryLabel ? `${categoryLabel} ${citeId}` : citeId;
+}
+
+/**
+ * 作用：
  *   把 cite id 列表渲染成正文里的独立 token 组 HTML。
  *
  * 关键输入输出：
@@ -225,16 +240,19 @@ function renderMarkdownWithProtectedMath(source: string): string {
  */
 function renderInlineCiteHtml(citeIds: string[]): string {
   const citeTokens = citeIds
-    .map(
-      (citeId) =>
+    .map((citeId) => {
+      const displayLabel = buildInlineCiteDisplayLabel(citeId);
+      return (
         `<button type="button" class="inline-cite-token" data-cite-token="true" data-cite-id="${escapeHtml(citeId)}">` +
-        `${escapeHtml(citeId)}` +
+        `${escapeHtml(displayLabel)}` +
         `</button>`
-    )
+      );
+    })
     .join(`<span class="inline-cite-separator">, </span>`);
+  const ariaLabels = citeIds.map((citeId) => buildInlineCiteDisplayLabel(citeId));
 
   return (
-    `<sup class="inline-cite" aria-label="引用来源 ${escapeHtml(citeIds.join(", "))}">` +
+    `<sup class="inline-cite" aria-label="引用来源 ${escapeHtml(ariaLabels.join(", "))}">` +
     `<span class="inline-cite-bracket">[</span>` +
     citeTokens +
     `<span class="inline-cite-bracket">]</span>` +

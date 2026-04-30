@@ -147,6 +147,8 @@ class ViewerCitationSource(BaseModel):
     作用：
         为正文中的 cite hover 卡片提供可直接展示的来源元信息，
         避免前端再去原始 fragment 列表中做推断和查找。
+        `category_label` 是正文 inline cite 使用的短类别标签；
+        若后端无法安全识别类别则保持为空，由前端回退显示原始 cite id。
 
     调用场景：
         材料详情接口中的 section 会附带该对象列表，供前端建立 cite id 到来源详情的映射。
@@ -156,6 +158,7 @@ class ViewerCitationSource(BaseModel):
     strategy_name: str
     source_tag: str | None = None
     content_type: str | None = None
+    category_label: str | None = None
     preview_text: str
     full_text: str
     structured_payload: ViewerStructuredPayload | None = None

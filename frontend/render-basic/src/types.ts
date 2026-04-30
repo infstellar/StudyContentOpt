@@ -68,13 +68,14 @@ export interface ViewerCitationSource {
   strategy_name: string;
   source_tag?: string | null;
   content_type?: string | null;
+  category_label?: string | null;
   preview_text: string;
   full_text: string;
   structured_payload?: ViewerFaqStructuredPayload | null;
-  source_subtitle_ids: string[];
-  source_slide_ids: string[];
-  source_subtitles: ViewerCitationSubtitleSource[];
-  source_slides: ViewerCitationSlideSource[];
+  source_subtitle_ids?: string[];
+  source_slide_ids?: string[];
+  source_subtitles?: ViewerCitationSubtitleSource[];
+  source_slides?: ViewerCitationSlideSource[];
 }
 
 export interface ViewerSection {

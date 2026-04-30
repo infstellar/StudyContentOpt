@@ -41,6 +41,36 @@ from study_content_opt.webapp.models import (
     ViewerSlide,
 )
 
+_CITATION_CATEGORY_LABELS = {
+    "faq": "问答",
+    "statement": "陈述",
+    "multi_perspective": "多角度",
+    "rhetorical_question": "设问",
+    "overview": "概览",
+    "raw_material_restatement": "原文",
+}
+
+
+def _resolve_citation_category_label(fragment: StrategyFragment) -> str | None:
+    """解析 fragment 的正文 cite 短类别标签。
+
+    作用：
+        把内部策略或来源标签转换为面向用户的短中文类别，
+        供 viewer inline cite 在不改变 cite id 的前提下增强可读性。
+
+    关键输入输出：
+        输入为单个策略 fragment；输出为短类别标签，无法识别时返回 `None`。
+
+    调用场景：
+        `_build_viewer_section()` 构造 `ViewerCitationSource` 时调用。
+    """
+
+    candidate_keys = [fragment.source_tag, fragment.strategy_name]
+    for key in candidate_keys:
+        if key and key in _CITATION_CATEGORY_LABELS:
+            return _CITATION_CATEGORY_LABELS[key]
+    return None
+
 
 class ArtifactMaterialService:
     """离线产物读取服务。
@@ -341,6 +371,7 @@ class ArtifactMaterialService:
                     strategy_name=fragment.strategy_name,
                     source_tag=fragment.source_tag,
                     content_type=fragment.content_type,
+                    category_label=_resolve_citation_category_label(fragment),
                     preview_text=self._build_preview_text(sanitized_full_text),
                     full_text=sanitized_full_text,
                     structured_payload=self._build_viewer_structured_payload(fragment),

@@ -67,6 +67,8 @@ class AppSettings(BaseSettings):
     llm_cache_version: str = "v1"
     llm_cache_minify_prompt_whitespace: bool = False
     llm_cache_ignore_temperature_in_key: bool = False
+    llm_cache_model_equivalence_groups: dict[str, list[str]] = Field(default_factory=dict)
+    llm_cache_compatible_match_operations: dict[str, list[str]] = Field(default_factory=dict)
     llm_writing_style_prompt: str = ""
     llm_openai_use_responses_api: bool = True
     llm_openai_output_version: str | None = "responses/v1"

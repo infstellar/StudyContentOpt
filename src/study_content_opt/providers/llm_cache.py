@@ -33,7 +33,6 @@ from study_content_opt.config import AppSettings
 from study_content_opt.providers.llm import (
     ResolvedModelRoute,
     build_openai_client,
-    resolve_model_route,
     resolve_model_routes,
 )
 
@@ -94,11 +93,14 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
         cache_path = _build_cache_path(settings, operation_name, cache_key)
 
         if settings.llm_cache_enabled:
-            cached_result = _load_cached_response(
+            cached_result, cache_match = _load_cached_response(
                 cache_path=cache_path,
                 schema=schema,
                 expected_cache_key=cache_key,
                 operation_name=operation_name,
+                model_role=model_role,
+                route=route,
+                settings=settings,
                 response_validator=response_validator,
             )
             if cached_result is not None:
@@ -113,7 +115,13 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                     route_count=len(routes),
                     is_fallback_route=route_index > 1,
                     cache_key=cache_key,
+                    bucket_key=cache_key,
                     cache_path=str(cache_path),
+                    cache_match_strategy=cache_match.get("strategy"),
+                    cache_source_provider=cache_match.get("provider"),
+                    cache_source_model=cache_match.get("model"),
+                    cache_source_credential_source=cache_match.get("credential_source"),
+                    cache_source_base_url=cache_match.get("base_url"),
                 )
                 if image_count > 0 and route.credential_source == "fallback":
                     logger.info(
@@ -606,18 +614,20 @@ def _persist_successful_result[StructuredResponseT: BaseModel](
             )
             _write_cached_response(
                 cache_path=cache_path,
-                payload={
-                    "cache_key": cache_key,
-                    "cache_version": settings.llm_cache_version,
-                    "operation_name": operation_name,
-                    "model_role": model_role,
-                    "provider": route.provider,
-                    "model": cache_identity["model"],
-                    "schema_name": schema.__name__,
-                    "schema_hash": cache_identity["schema_hash"],
-                    "request": normalized_request,
-                    "response": result.model_dump(mode="json"),
-                },
+                bucket_payload=_build_cache_bucket_payload(
+                    settings=settings,
+                    cache_key=cache_key,
+                    operation_name=operation_name,
+                    schema=schema,
+                    cache_identity=cache_identity,
+                    normalized_request=normalized_request,
+                ),
+                entry_payload=_build_cache_entry_payload(
+                    schema=schema,
+                    model_role=model_role,
+                    route=route,
+                    result=result,
+                ),
             )
     except Exception as error:
         _finalize_debug_trace(
@@ -752,30 +762,88 @@ def _build_cache_identity[StructuredResponseT: BaseModel](
     normalized_request: Any,
     route: ResolvedModelRoute | None = None,
 ) -> dict[str, Any]:
-    """构造用于生成缓存键的稳定身份信息。"""
+    """构造 request bucket 定位身份信息。
 
-    resolved_route = route or resolve_model_route(
-        settings,
-        model_role=model_role,
-        operation_name=operation_name,
-    )
-    identity: dict[str, Any] = {
+    作用：
+        只把请求 bucket 的最小安全边界纳入缓存键，路由事实下沉到候选条目。
+
+    调用场景：
+        结构化 LLM 调用在读取或写入 bucket 文件前调用。
+    """
+
+    return {
         "cache_version": settings.llm_cache_version,
         "operation_name": operation_name,
-        "provider": resolved_route.provider,
-        "credential_source": resolved_route.credential_source,
-        "model_role": model_role,
-        "model": resolved_route.model,
-        "schema_name": schema.__name__,
         "schema_hash": _build_schema_hash(schema),
         "request": normalized_request,
     }
-    if resolved_route.base_url:
-        # 这里把实际生效的 base_url 纳入签名，避免不同上游网关共享同一份缓存。
-        identity["base_url"] = resolved_route.base_url
-    if not settings.llm_cache_ignore_temperature_in_key:
-        identity["temperature"] = 0
-    return identity
+
+
+def _build_cache_bucket_payload[StructuredResponseT: BaseModel](
+    *,
+    settings: AppSettings,
+    cache_key: str,
+    operation_name: str,
+    schema: type[StructuredResponseT],
+    cache_identity: dict[str, Any],
+    normalized_request: Any,
+) -> dict[str, Any]:
+    """构造 request bucket 文件的稳定外层负载。
+
+    作用：
+        保存 bucket 级定位事实，并为候选条目数组提供统一容器。
+
+    调用场景：
+        成功模型调用写入缓存前调用。
+    """
+
+    return {
+        "cache_key": cache_key,
+        "cache_version": settings.llm_cache_version,
+        "operation_name": operation_name,
+        "schema_name": schema.__name__,
+        "schema_hash": cache_identity["schema_hash"],
+        "request": normalized_request,
+        "entries": [],
+    }
+
+
+def _build_cache_entry_payload[StructuredResponseT: BaseModel](
+    *,
+    schema: type[StructuredResponseT],
+    model_role: str,
+    route: ResolvedModelRoute,
+    result: StructuredResponseT,
+) -> dict[str, Any]:
+    """构造单条候选缓存条目。
+
+    作用：
+        记录真实调用来源事实和响应内容，不写入任何运行时兼容策略。
+
+    调用场景：
+        成功模型调用写入 request bucket 时调用。
+    """
+
+    entry_identity = {
+        "provider": route.provider,
+        "model": route.model,
+        "model_role": model_role,
+        "credential_source": route.credential_source,
+        "base_url": route.base_url,
+        "schema_hash": _build_schema_hash(schema),
+    }
+    return {
+        "entry_key": _build_cache_key(entry_identity),
+        "created_at_ns": time_ns(),
+        "provider": route.provider,
+        "model": route.model,
+        "model_role": model_role,
+        "credential_source": route.credential_source,
+        "base_url": route.base_url,
+        "schema_name": schema.__name__,
+        "schema_hash": entry_identity["schema_hash"],
+        "response": result.model_dump(mode="json"),
+    }
 
 
 def _build_model_for_operation(
@@ -1914,12 +1982,22 @@ def _load_cached_response[StructuredResponseT: BaseModel](
     schema: type[StructuredResponseT],
     expected_cache_key: str,
     operation_name: str,
+    model_role: str,
+    route: ResolvedModelRoute,
+    settings: AppSettings,
     response_validator: Callable[[StructuredResponseT], None] | None = None,
-) -> StructuredResponseT | None:
-    """读取并校验结构化缓存响应。"""
+) -> tuple[StructuredResponseT | None, dict[str, Any]]:
+    """读取 request bucket 并按策略选择可复用候选。
+
+    作用：
+        先做精确路由匹配，再按显式 env 策略尝试兼容模型匹配。
+
+    调用场景：
+        每条模型路由真实调用前用于判断是否可以直接返回缓存。
+    """
 
     if not cache_path.exists():
-        return None
+        return None, {}
 
     try:
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -1930,7 +2008,7 @@ def _load_cached_response[StructuredResponseT: BaseModel](
             cache_path=str(cache_path),
             error=str(error),
         )
-        return None
+        return None, {}
 
     if payload.get("cache_key") != expected_cache_key:
         logger.warning(
@@ -1938,10 +2016,66 @@ def _load_cached_response[StructuredResponseT: BaseModel](
             operation_name=operation_name,
             cache_path=str(cache_path),
         )
-        return None
+        return None, {}
+
+    entries = payload.get("entries")
+    if not isinstance(entries, list):
+        # 旧版完整身份缓存没有 entries 字段；新语义下自然失效，不再兼容读取。
+        return None, {}
+
+    exact_entries = [
+        entry
+        for entry in entries
+        if _is_exact_cache_entry_match(entry, route=route, model_role=model_role)
+    ]
+    compatible_entries = [
+        entry
+        for entry in entries
+        if not _is_exact_cache_entry_match(entry, route=route, model_role=model_role)
+        and _is_compatible_cache_entry_match(
+            entry,
+            settings=settings,
+            operation_name=operation_name,
+            route=route,
+            model_role=model_role,
+        )
+    ]
+    for strategy, candidates in (
+        ("exact", exact_entries),
+        ("compatible_model", compatible_entries),
+    ):
+        for entry in candidates:
+            result = _validate_cached_entry_response(
+                entry=entry,
+                cache_path=cache_path,
+                schema=schema,
+                operation_name=operation_name,
+                response_validator=response_validator,
+            )
+            if result is not None:
+                return result, {
+                    "strategy": strategy,
+                    "provider": entry.get("provider"),
+                    "model": entry.get("model"),
+                    "credential_source": entry.get("credential_source"),
+                    "base_url": entry.get("base_url"),
+                }
+            _remove_cache_entry(cache_path=cache_path, entry_key=entry.get("entry_key"))
+    return None, {}
+
+
+def _validate_cached_entry_response[StructuredResponseT: BaseModel](
+    *,
+    entry: dict[str, Any],
+    cache_path: Path,
+    schema: type[StructuredResponseT],
+    operation_name: str,
+    response_validator: Callable[[StructuredResponseT], None] | None,
+) -> StructuredResponseT | None:
+    """校验单条候选缓存响应。"""
 
     try:
-        result = schema.model_validate(payload["response"])
+        result = schema.model_validate(entry["response"])
     except (KeyError, TypeError, ValidationError) as error:
         logger.warning(
             "Ignoring invalid LLM cache payload",
@@ -1964,13 +2098,85 @@ def _load_cached_response[StructuredResponseT: BaseModel](
             bad_cache_hit=True,
             error=str(error),
         )
-        _safe_delete_cache_file(cache_path)
         return None
     return result
 
 
-def _write_cached_response(*, cache_path: Path, payload: dict[str, Any]) -> None:
-    """以原子替换方式写入结构化缓存响应。"""
+def _is_exact_cache_entry_match(
+    entry: dict[str, Any],
+    *,
+    route: ResolvedModelRoute,
+    model_role: str,
+) -> bool:
+    """判断候选是否与当前路由精确匹配。"""
+
+    return (
+        entry.get("provider") == route.provider
+        and entry.get("model") == route.model
+        and entry.get("model_role") == model_role
+        and entry.get("credential_source") == route.credential_source
+        and entry.get("base_url") == route.base_url
+    )
+
+
+def _is_compatible_cache_entry_match(
+    entry: dict[str, Any],
+    *,
+    settings: AppSettings,
+    operation_name: str,
+    route: ResolvedModelRoute,
+    model_role: str,
+) -> bool:
+    """判断候选是否满足显式模型等价策略。"""
+
+    if (
+        entry.get("provider") != route.provider
+        or entry.get("model_role") != model_role
+        or entry.get("credential_source") != route.credential_source
+        or entry.get("base_url") != route.base_url
+    ):
+        return False
+
+    allowed_groups = settings.llm_cache_compatible_match_operations.get(operation_name, [])
+    if not allowed_groups:
+        return False
+    candidate_model = entry.get("model")
+    current_model = route.model
+    for group_name in allowed_groups:
+        group_models = settings.llm_cache_model_equivalence_groups.get(group_name, [])
+        if current_model in group_models and candidate_model in group_models:
+            return True
+    return False
+
+
+def _write_cached_response(
+    *,
+    cache_path: Path,
+    bucket_payload: dict[str, Any],
+    entry_payload: dict[str, Any],
+) -> None:
+    """以原子替换方式写入或更新 request bucket 候选。"""
+
+    payload = bucket_payload
+    if cache_path.exists():
+        try:
+            existing_payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            existing_payload = None
+        if (
+            isinstance(existing_payload, dict)
+            and existing_payload.get("cache_key") == bucket_payload["cache_key"]
+            and isinstance(existing_payload.get("entries"), list)
+        ):
+            payload = existing_payload
+        # 旧格式或坏格式文件会被新 bucket 内容替换，避免沿用不完整 metadata。
+    entries = [
+        entry
+        for entry in payload.get("entries", [])
+        if entry.get("entry_key") != entry_payload["entry_key"]
+    ]
+    entries.append(entry_payload)
+    payload = {**bucket_payload, "entries": entries}
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = cache_path.with_suffix(f".{os.getpid()}.{time_ns()}.tmp")
@@ -1979,6 +2185,22 @@ def _write_cached_response(*, cache_path: Path, payload: dict[str, Any]) -> None
         encoding="utf-8",
     )
     temp_path.replace(cache_path)
+
+
+def _remove_cache_entry(*, cache_path: Path, entry_key: Any) -> None:
+    """从 bucket 中移除已确认不可用的候选条目。"""
+
+    if not entry_key or not cache_path.exists():
+        return
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return
+    entries = payload.get("entries")
+    if not isinstance(entries, list):
+        return
+    payload["entries"] = [entry for entry in entries if entry.get("entry_key") != entry_key]
+    _write_json_payload(path=cache_path, payload=payload)
 
 
 def _validate_structured_response[StructuredResponseT: BaseModel](

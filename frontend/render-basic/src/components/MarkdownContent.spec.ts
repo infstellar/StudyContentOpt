@@ -26,6 +26,102 @@ describe("MarkdownContent cite companion", () => {
     typesetElementMock.mockClear();
   });
 
+  it("会在单个 cite token 中同时展示短类别和 cite id", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content: "正文",
+        contentWithCite: "正文[cite:F0001]",
+        citationSources: [
+          {
+            cite_id: "F0001",
+            category_label: "问答",
+            strategy_name: "faq",
+            source_tag: "faq",
+            content_type: "概念辨析问答",
+            preview_text: "什么是自由度？",
+            full_text: "### 问题\n\n什么是自由度？",
+          },
+        ],
+      },
+    });
+
+    await flushPromises();
+
+    expect(wrapper.get("[data-cite-token='true']").text()).toBe("问答 F0001");
+    expect(wrapper.get("[data-cite-token='true']").attributes("data-cite-id")).toBe("F0001");
+  });
+
+  it("会在多 cite 组内分别展示类别并保持独立点击", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content: "正文",
+        contentWithCite: "正文[cite:F0001,F0002]",
+        citationSources: [
+          {
+            cite_id: "F0001",
+            category_label: "陈述",
+            strategy_name: "statement",
+            source_tag: "statement",
+            content_type: "基础陈述",
+            preview_text: "第一个来源预览",
+            full_text: "第一个来源正文。",
+          },
+          {
+            cite_id: "F0002",
+            category_label: "问答",
+            strategy_name: "faq",
+            source_tag: "faq",
+            content_type: "概念辨析问答",
+            preview_text: "第二个来源预览",
+            full_text: "第二个来源正文。",
+          },
+        ],
+      },
+    });
+
+    await flushPromises();
+    const citeTokens = wrapper.findAll("[data-cite-token='true']");
+
+    expect(citeTokens[0].text()).toBe("陈述 F0001");
+    expect(citeTokens[1].text()).toBe("问答 F0002");
+
+    await citeTokens[1].trigger("click");
+    await flushPromises();
+
+    expect(document.body.textContent).toContain("第二个来源正文。");
+    expect(document.body.textContent).not.toContain("第一个来源正文。");
+  });
+
+  it("会在短类别缺失时回退显示裸 cite id", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content: "正文",
+        contentWithCite: "正文[cite:F0001,F9999]",
+        citationSources: [
+          {
+            cite_id: "F0001",
+            strategy_name: "custom_strategy",
+            source_tag: "custom_strategy",
+            content_type: "自定义策略内容",
+            preview_text: "未知类别来源预览",
+            full_text: "未知类别来源正文。",
+          },
+        ],
+      },
+    });
+
+    await flushPromises();
+    const citeTokens = wrapper.findAll("[data-cite-token='true']");
+
+    expect(citeTokens[0].text()).toBe("F0001");
+    expect(citeTokens[1].text()).toBe("F9999");
+    expect(citeTokens[0].attributes("data-cite-id")).toBe("F0001");
+    expect(citeTokens[1].attributes("data-cite-id")).toBe("F9999");
+  });
+
   it("会在 FAQ cite 详情中显示问题，并允许展开答案", async () => {
     const wrapper = mount(MarkdownContent, {
       attachTo: document.body,

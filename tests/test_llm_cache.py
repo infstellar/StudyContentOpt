@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -81,6 +82,41 @@ class _FakeTextModel:
                     "fused": True,
                     "source_strategy": "statement",
                     "source_tag": "cached",
+                    "content_type": "正文",
+                }
+            ]
+        )
+
+
+class _TextModelWithContent:
+    """可配置返回内容的文本模型桩对象。
+
+    作用：
+        让缓存命中测试能区分响应来自哪个模型或路由。
+
+    调用场景：
+        request bucket 与兼容命中测试需要断言第二次调用是否真实触发模型。
+    """
+
+    def __init__(self, content: str) -> None:
+        """初始化固定返回内容和调用计数。"""
+
+        self.content = content
+        self.invoke_calls = 0
+
+    def with_structured_output(self, schema):
+        """保持与 LangChain 接口一致并返回自身。"""
+
+        return self
+
+    def invoke(self, prompt: str) -> LLMComposedSectionResponse:
+        """返回携带固定正文的结构化响应。"""
+
+        self.invoke_calls += 1
+        return LLMComposedSectionResponse(
+            sections=[
+                {
+                    "content": self.content,
                     "content_type": "正文",
                 }
             ]
@@ -1036,8 +1072,390 @@ def test_resolve_model_routes_assigns_fallback_credentials_and_base_url(monkeypa
     assert captured_client_kwargs["base_url"] == "https://fallback-gateway.example/v1"
 
 
+def test_request_bucket_identity_ignores_model_and_provider(tmp_path: Path) -> None:
+    """request bucket identity 不应包含 provider 和 model 路由信息。"""
+
+    build_identity = invoke_structured_output_with_cache.__globals__["_build_cache_identity"]
+    build_key = invoke_structured_output_with_cache.__globals__["_build_cache_key"]
+    normalize = invoke_structured_output_with_cache.__globals__["_normalize_cache_value"]
+    cache_payload = {
+        "period_id": "period_001",
+        "prompt": "请输出结构化 section",
+    }
+    openai_settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        openai_base_url="https://openai-proxy.example/v1",
+        _env_file=None,
+    )
+    google_settings = AppSettings(
+        llm_provider="google_genai",
+        llm_model="gemini-3.1-pro",
+        cache_dir=tmp_path / ".cache",
+        google_base_url="https://gemini-proxy.example/v1beta",
+        _env_file=None,
+    )
+    normalized_request = normalize(cache_payload, openai_settings)
+
+    openai_key = build_key(
+        build_identity(
+            settings=openai_settings,
+            schema=LLMComposedSectionResponse,
+            operation_name="within_period_composition",
+            model_role="text",
+            normalized_request=normalized_request,
+        )
+    )
+    google_key = build_key(
+        build_identity(
+            settings=google_settings,
+            schema=LLMComposedSectionResponse,
+            operation_name="within_period_composition",
+            model_role="text",
+            normalized_request=normalized_request,
+        )
+    )
+    different_schema_key = build_key(
+        build_identity(
+            settings=openai_settings,
+            schema=LLMStrategyFragmentResponse,
+            operation_name="within_period_composition",
+            model_role="text",
+            normalized_request=normalized_request,
+        )
+    )
+
+    assert openai_key == google_key
+    assert openai_key != different_schema_key
+
+
+def test_request_bucket_keeps_distinct_model_candidates_by_default(tmp_path: Path) -> None:
+    """未配置兼容策略时，同一 bucket 内不同模型候选不应互相复用。"""
+
+    first_model = _TextModelWithContent("gpt-5.4 生成的正文。[cite:F0001]")
+    second_model = _TextModelWithContent("gpt-5.5 生成的正文。[cite:F0001]")
+    cache_payload = {
+        "period_id": "period_001",
+        "prompt": "请输出结构化 section",
+    }
+    first_settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        openai_base_url="https://openai-proxy.example/v1",
+        _env_file=None,
+    )
+    second_settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.5",
+        cache_dir=tmp_path / ".cache",
+        openai_base_url="https://openai-proxy.example/v1",
+        _env_file=None,
+    )
+
+    first_result = invoke_structured_output_with_cache(
+        settings=first_settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: first_model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload=cache_payload,
+    )
+    second_result = invoke_structured_output_with_cache(
+        settings=second_settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: second_model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload=cache_payload,
+    )
+
+    assert first_result.sections[0].content == "gpt-5.4 生成的正文。[cite:F0001]"
+    assert second_result.sections[0].content == "gpt-5.5 生成的正文。[cite:F0001]"
+    assert first_model.invoke_calls == 1
+    assert second_model.invoke_calls == 1
+
+    bucket_files = sorted(
+        (
+            tmp_path
+            / ".cache"
+            / first_settings.llm_cache_subdir
+            / "within_period_composition"
+        ).rglob("*.json")
+    )
+    assert len(bucket_files) == 1
+    bucket_payload = json.loads(bucket_files[0].read_text(encoding="utf-8"))
+    assert [entry["model"] for entry in bucket_payload["entries"]] == [
+        "gpt-5.4",
+        "gpt-5.5",
+    ]
+
+
+def test_env_equivalent_model_reuses_allowed_operation_candidate(tmp_path: Path) -> None:
+    """env 显式允许时，相同 operation 可跨等价模型复用候选。"""
+
+    first_model = _TextModelWithContent("gpt-5.4 可复用正文。[cite:F0001]")
+    second_model = _TextModelWithContent("gpt-5.5 不应被调用。[cite:F0001]")
+    cache_payload = {
+        "period_id": "period_001",
+        "prompt": "请输出结构化 section",
+    }
+    first_settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        openai_base_url="https://openai-proxy.example/v1",
+        llm_cache_model_equivalence_groups={
+            "openai_gpt5_mainline": ["gpt-5.4", "gpt-5.5"]
+        },
+        llm_cache_compatible_match_operations={
+            "within_period_composition": ["openai_gpt5_mainline"]
+        },
+        _env_file=None,
+    )
+    second_settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.5",
+        cache_dir=tmp_path / ".cache",
+        openai_base_url="https://openai-proxy.example/v1",
+        llm_cache_model_equivalence_groups={
+            "openai_gpt5_mainline": ["gpt-5.4", "gpt-5.5"]
+        },
+        llm_cache_compatible_match_operations={
+            "within_period_composition": ["openai_gpt5_mainline"]
+        },
+        _env_file=None,
+    )
+
+    first_result = invoke_structured_output_with_cache(
+        settings=first_settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: first_model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload=cache_payload,
+    )
+    second_result = invoke_structured_output_with_cache(
+        settings=second_settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: second_model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload=cache_payload,
+    )
+
+    assert first_result.sections[0].content == "gpt-5.4 可复用正文。[cite:F0001]"
+    assert second_result.sections[0].content == first_result.sections[0].content
+    assert first_model.invoke_calls == 1
+    assert second_model.invoke_calls == 0
+
+
+def test_equivalent_model_requires_operation_allow_list(tmp_path: Path) -> None:
+    """模型属于等价组但 operation 未允许时，仍应执行真实调用。"""
+
+    first_model = _TextModelWithContent("gpt-5.4 候选正文。[cite:F0001]")
+    second_model = _TextModelWithContent("gpt-5.5 新生成正文。[cite:F0001]")
+    cache_payload = {
+        "period_id": "period_001",
+        "prompt": "请输出结构化 section",
+    }
+    common_settings = {
+        "llm_provider": "openai",
+        "cache_dir": tmp_path / ".cache",
+        "openai_base_url": "https://openai-proxy.example/v1",
+        "llm_cache_model_equivalence_groups": {
+            "openai_gpt5_mainline": ["gpt-5.4", "gpt-5.5"]
+        },
+        "llm_cache_compatible_match_operations": {
+            "other_operation": ["openai_gpt5_mainline"]
+        },
+        "_env_file": None,
+    }
+    first_settings = AppSettings(llm_model="gpt-5.4", **common_settings)
+    second_settings = AppSettings(llm_model="gpt-5.5", **common_settings)
+
+    invoke_structured_output_with_cache(
+        settings=first_settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: first_model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload=cache_payload,
+    )
+    result = invoke_structured_output_with_cache(
+        settings=second_settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: second_model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload=cache_payload,
+    )
+
+    assert result.sections[0].content == "gpt-5.5 新生成正文。[cite:F0001]"
+    assert first_model.invoke_calls == 1
+    assert second_model.invoke_calls == 1
+
+
+def test_cache_entry_persists_source_facts_not_compatibility_policy(tmp_path: Path) -> None:
+    """缓存条目应只保存来源事实，不保存运行时兼容策略。"""
+
+    model = _TextModelWithContent("缓存条目元数据正文。[cite:F0001]")
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        openai_base_url="https://openai-proxy.example/v1",
+        llm_cache_model_equivalence_groups={
+            "openai_gpt5_mainline": ["gpt-5.4", "gpt-5.5"]
+        },
+        llm_cache_compatible_match_operations={
+            "within_period_composition": ["openai_gpt5_mainline"]
+        },
+        _env_file=None,
+    )
+
+    invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload={
+            "period_id": "period_001",
+            "prompt": "请输出结构化 section",
+        },
+    )
+
+    bucket_files = sorted(
+        (
+            tmp_path
+            / ".cache"
+            / settings.llm_cache_subdir
+            / "within_period_composition"
+        ).rglob("*.json")
+    )
+    assert len(bucket_files) == 1
+    bucket_payload = json.loads(bucket_files[0].read_text(encoding="utf-8"))
+    entry = bucket_payload["entries"][0]
+
+    assert entry["provider"] == "openai"
+    assert entry["model"] == "gpt-5.4"
+    assert entry["model_role"] == "text"
+    assert entry["credential_source"] == "primary"
+    assert entry["base_url"] == "https://openai-proxy.example/v1"
+    assert entry["response"]["sections"][0]["content"] == "缓存条目元数据正文。[cite:F0001]"
+    assert "llm_cache_model_equivalence_groups" not in json.dumps(
+        bucket_payload,
+        ensure_ascii=False,
+    )
+    assert "llm_cache_compatible_match_operations" not in json.dumps(
+        bucket_payload,
+        ensure_ascii=False,
+    )
+
+
+def test_legacy_full_identity_cache_is_ignored_after_bucket_change(tmp_path: Path) -> None:
+    """旧完整身份 key 缓存存在时，新 bucket 逻辑也应自然 miss。"""
+
+    model = _TextModelWithContent("新 bucket 生成正文。[cite:F0001]")
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        openai_base_url="https://openai-proxy.example/v1",
+        _env_file=None,
+    )
+    cache_payload = {
+        "period_id": "period_001",
+        "prompt": "请输出结构化 section",
+    }
+    normalized_request = invoke_structured_output_with_cache.__globals__[
+        "_normalize_cache_value"
+    ](cache_payload, settings)
+    schema_hash = invoke_structured_output_with_cache.__globals__["_build_schema_hash"](
+        LLMComposedSectionResponse
+    )
+    legacy_identity = {
+        "cache_version": settings.llm_cache_version,
+        "operation_name": "within_period_composition",
+        "provider": "openai",
+        "credential_source": "primary",
+        "model_role": "text",
+        "model": "gpt-5.4",
+        "schema_name": "LLMComposedSectionResponse",
+        "schema_hash": schema_hash,
+        "request": normalized_request,
+        "base_url": "https://openai-proxy.example/v1",
+        "temperature": 0,
+    }
+    legacy_key = hashlib.sha1(
+        json.dumps(
+            legacy_identity,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    legacy_path = (
+        settings.cache_dir
+        / settings.llm_cache_subdir
+        / "within_period_composition"
+        / legacy_key[:2]
+        / f"{legacy_key}.json"
+    )
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "cache_key": legacy_key,
+                "cache_version": settings.llm_cache_version,
+                "operation_name": "within_period_composition",
+                "model_role": "text",
+                "provider": "openai",
+                "model": "gpt-5.4",
+                "schema_name": "LLMComposedSectionResponse",
+                "schema_hash": schema_hash,
+                "request": normalized_request,
+                "response": {
+                    "sections": [
+                        {
+                            "content": "旧缓存正文。[cite:F0001]",
+                            "content_type": "正文",
+                        }
+                    ]
+                },
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload=cache_payload,
+    )
+
+    assert result.sections[0].content == "新 bucket 生成正文。[cite:F0001]"
+    assert model.invoke_calls == 1
+    assert "旧缓存正文" in legacy_path.read_text(encoding="utf-8")
+
+
 def test_operation_model_override_changes_cache_key(monkeypatch, tmp_path: Path) -> None:
-    """不同操作模型覆盖应生成不同缓存键，避免错误复用旧缓存。"""
+    """不同操作模型覆盖应生成不同候选，避免默认复用其他模型结果。"""
 
     first_model = _FakeTextModel()
     second_model = _FakeTextModel()
@@ -1098,8 +1516,8 @@ def test_operation_model_override_changes_cache_key(monkeypatch, tmp_path: Path)
     assert second_model.invoke_calls == 1
 
 
-def test_route_credential_source_changes_cache_key(monkeypatch, tmp_path: Path) -> None:
-    """同模型同请求在主路由与 fallback 路由上不应共享缓存。"""
+def test_route_credential_source_is_candidate_metadata(monkeypatch, tmp_path: Path) -> None:
+    """credential_source 应作为候选元数据保存，而不再拆分 request bucket。"""
 
     primary_model = _FakeVisionModel()
     fallback_model = _FakeVisionModel()
@@ -1210,7 +1628,18 @@ def test_route_credential_source_changes_cache_key(monkeypatch, tmp_path: Path) 
         )
     )
 
-    assert primary_cache_key != fallback_cache_key
+    assert primary_cache_key == fallback_cache_key
+
+    bucket_path = (
+        settings.cache_dir
+        / settings.llm_cache_subdir
+        / "strategy_execution_vision_faq"
+        / primary_cache_key[:2]
+        / f"{primary_cache_key}.json"
+    )
+    bucket_payload = json.loads(bucket_path.read_text(encoding="utf-8"))
+    assert bucket_payload["entries"][0]["credential_source"] == "primary"
+    assert bucket_payload["entries"][0]["base_url"] == "https://primary-gateway.example/v1"
 
 
 def test_structured_output_invocation_uses_fallback_route_after_primary_failure(

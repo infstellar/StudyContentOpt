@@ -1500,6 +1500,126 @@ def test_compose_within_period_fragments_normalizes_formula_code_fences(
     assert sections[0].content.endswith("这是解释段落。")
 
 
+def test_compose_within_period_fragments_allows_formula_blocks_without_block_cites(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """公式引导句和公式块可由后续合法 cite 覆盖。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    registry = build_default_strategy_registry(settings)
+    fragments = [
+        StrategyFragment(
+            cite_id="F0001",
+            strategy_name="statement",
+            period_id=period.period_id,
+            content_type="公式说明",
+            source_tag="exposition",
+            content="原始公式说明。",
+        )
+    ]
+    issues: list[str] = []
+
+    def _fake_invoke(**kwargs):
+        """返回包含独立公式块且仅在解释段末尾挂 cite 的组合结果。"""
+
+        return LLMComposedSectionResponse(
+            sections=[
+                {
+                    "content": (
+                        "### 质心公式\n\n"
+                        "若只关心竖直方向坐标 \\(\\bar y\\)，公式为\n\n"
+                        "\\[\n"
+                        "\\bar y=\\frac{\\sum m_i y_i}{\\sum m_i}\n"
+                        "\\]\n\n"
+                        "这个公式表示质量加权平均。[cite:F0001]"
+                    ),
+                    "content_type": "公式讲解",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    sections = compose_within_period_fragments_with_llm(
+        period=period,
+        fragments=fragments,
+        registry=registry,
+        settings=settings,
+        issues=issues,
+    )
+
+    assert len(sections) == 1
+    assert sections[0].content_with_cite is not None
+    assert "\\bar y=\\frac{\\sum m_i y_i}{\\sum m_i}" in sections[0].content
+    assert sections[0].source_fragment_ids == ["F0001"]
+    assert len(sections[0].citation_spans) == 1
+    assert any("does not end with a cite marker" in item for item in issues)
+
+
+def test_compose_fragments_keeps_non_terminal_block_cite_issues_non_fatal(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """普通 Markdown block 未以 cite 结尾时不应单独设置 composition_failed。"""
+
+    settings = AppSettings(
+        llm_model="test-model",
+        cache_dir=tmp_path / ".cache",
+        llm_max_parallel_calls=1,
+    )
+    period = _build_periods()[0]
+    fragments = [
+        StrategyFragment(
+            cite_id="F0001",
+            strategy_name="statement",
+            period_id=period.period_id,
+            content_type="正文",
+            source_tag="exposition",
+            content="第一段原文。",
+        )
+    ]
+
+    def _fake_invoke(**kwargs):
+        """返回首个普通 block 无 cite、后续 block 有合法 cite 的组合结果。"""
+
+        return LLMComposedSectionResponse(
+            sections=[
+                {
+                    "content": (
+                        "### 结构说明\n\n"
+                        "第一段先建立上下文，但这一段末尾没有 cite。\n\n"
+                        "第二段给出来源覆盖。[cite:F0001]"
+                    ),
+                    "content_type": "结构讲解",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    state = compose_fragments(
+        {
+            "content_core": ContentCore(periods=[period], chunks=_build_chunks()),
+            "strategy_fragments": fragments,
+            "validation_issues": [],
+        },
+        settings,
+    )
+
+    assert state["composition_failed"] is False
+    assert len(state["composed_sections"]) == 1
+    assert state["composed_sections"][0].source_fragment_ids == ["F0001"]
+    assert any("does not end with a cite marker" in item for item in state["validation_issues"])
+
+
 def test_composed_section_response_accepts_top_level_list() -> None:
     """融合响应 schema 应兼容 Gemini 返回的顶层数组。"""
 
@@ -1740,6 +1860,108 @@ def test_compose_within_period_fragments_rejects_unknown_cite_id(
 
     assert exc_info.value.stage == "citation_validation"
     assert any("unknown cite ids" in item for item in issues)
+
+
+def test_compose_within_period_fragments_rejects_content_without_any_cite(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """LLM-B 输出非空正文但没有任何 cite 时应显式失败。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    registry = build_default_strategy_registry(settings)
+    fragments = [
+        StrategyFragment(
+            cite_id="F0001",
+            strategy_name="statement",
+            period_id=period.period_id,
+            content_type="正文一",
+            source_tag="exposition",
+            content="第一段解释内容。",
+        )
+    ]
+    issues: list[str] = []
+
+    def _fake_invoke(**kwargs):
+        """返回完全缺少 cite marker 的正文。"""
+
+        return LLMComposedSectionResponse(
+            sections=[
+                {
+                    "content": "这段正文没有任何来源标记。",
+                    "content_type": "无来源正文",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    with pytest.raises(CompositionFailureError) as exc_info:
+        compose_within_period_fragments_with_llm(
+            period=period,
+            fragments=fragments,
+            registry=registry,
+            settings=settings,
+            issues=issues,
+        )
+
+    assert exc_info.value.stage == "citation_validation"
+    assert any("trailing text without a closing cite marker" in item for item in issues)
+
+
+def test_compose_within_period_fragments_rejects_text_after_final_cite(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """最后一个 cite 之后继续输出正文时应显式失败。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    registry = build_default_strategy_registry(settings)
+    fragments = [
+        StrategyFragment(
+            cite_id="F0001",
+            strategy_name="statement",
+            period_id=period.period_id,
+            content_type="正文一",
+            source_tag="exposition",
+            content="第一段解释内容。",
+        )
+    ]
+    issues: list[str] = []
+
+    def _fake_invoke(**kwargs):
+        """返回 cite 后仍带裸文本的正文。"""
+
+        return LLMComposedSectionResponse(
+            sections=[
+                {
+                    "content": "有来源的正文。[cite:F0001]\n\n这段尾部文本没有来源覆盖。",
+                    "content_type": "尾部裸文本",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    with pytest.raises(CompositionFailureError) as exc_info:
+        compose_within_period_fragments_with_llm(
+            period=period,
+            fragments=fragments,
+            registry=registry,
+            settings=settings,
+            issues=issues,
+        )
+
+    assert exc_info.value.stage == "citation_validation"
+    assert any("trailing text without a closing cite marker" in item for item in issues)
 
 
 def test_compose_within_period_fragments_does_not_return_preserved_only_on_failure(

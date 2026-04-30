@@ -26,7 +26,7 @@ request bucket 定位层
 - 让相同业务请求进入同一个 request bucket，并允许 bucket 内存在多条候选响应。
 - 将 provider、model、credential_source、base_url 等路由信息从“定位键”下沉为“候选条目元数据”。
 - 保留严格默认行为：未配置宽松策略时，优先只复用与当前路由精确匹配的候选。
-- 为显式模型等价策略留出扩展点，例如允许同一 provider/base_url 下的 `gpt-5.4` 与 `gpt-5.5` 共享缓存。
+- 通过 env / `.env` 显式配置模型等价组与 operation 允许范围，例如允许同一 provider/base_url 下的 `gpt-5.4` 与 `gpt-5.5` 在指定 operation 中共享缓存。
 - 保留 schema 校验和业务级 `response_validator` 校验，避免坏缓存或过期结构被复用。
 - 在日志与调试信息中暴露命中条目的真实模型和命中策略，便于排查“当前模型使用了哪份缓存”。
 
@@ -35,6 +35,8 @@ request bucket 定位层
 - 不自动推断“相似模型”，例如不根据模型名前缀或版本号自行判断等价。
 - 不跨 schema、operation 或 cache_version 共享缓存。
 - 不默认跨 provider、credential_source 或 base_url 共享缓存。
+- 不在缓存 JSON 中持久化“是否允许复用”的策略规则。
+- 不在第一版引入独立配置文件或 YAML 配置系统。
 - 不改变业务调用方对 `invoke_structured_output_with_cache()` 的主要使用方式。
 
 ## Decisions
@@ -106,18 +108,44 @@ llm_calls/<operation>/<bucket_key[:2]>/<bucket_key>/<entry_key>.json
 - 显式策略让“类似模型共享”可控、可审计。
 - 分层顺序避免宽松候选抢占精确候选。
 
-### Decision 4: 旧缓存兼容采用读取兼容，不强制迁移
+### Decision 4: 第一版复用规则放在 env / AppSettings
+
+允许复用的规则由运行时配置提供，第一版新增 `AppSettings` 字段并通过 `SCO_` 环境变量或 `.env` 读取。建议配置形态为：
+
+```env
+SCO_LLM_CACHE_MODEL_EQUIVALENCE_GROUPS='{"openai_gpt5_mainline":["gpt-5.4","gpt-5.5"]}'
+SCO_LLM_CACHE_COMPATIBLE_MATCH_OPERATIONS='{"within_period_composition":["openai_gpt5_mainline"]}'
+```
+
+含义：
+
+- `llm_cache_model_equivalence_groups` 声明哪些模型属于同一个显式等价组。
+- `llm_cache_compatible_match_operations` 声明哪些 operation 可以使用哪些等价组进行兼容命中。
+
+缓存 JSON 只保存候选条目的事实元数据，例如 provider、model、credential_source、base_url、schema 与 response；它不保存“当前运行是否允许复用”的策略。这样同一份缓存可以在不同运行配置下得到不同命中决策，便于通过 env 快速开启、关闭或收窄兼容复用范围。
+
+替代方案是把规则写入缓存文件或代码常量。前者会把历史运行策略固化进数据，导致回滚和收窄策略困难；后者需要发版才能调整，不适合模型切换实验。
+
+### Decision 5: 旧缓存采用最小方案，不做兼容读取
 
 旧缓存文件使用完整身份 key 作为文件名，无法直接被新 bucket key 定位。实现时可选择：
 
 - 最小方案：新逻辑只读新 bucket 格式，旧缓存自然失效。
 - 兼容方案：在 bucket miss 后，尝试用旧完整身份 key 查找精确旧缓存；命中后将其作为候选写入新 bucket。
 
-建议采用兼容方案，因为它能复用已有精确缓存，同时避免一次性迁移脚本。
+本变更采用最小方案：上线新 bucket 格式后，不再尝试读取旧完整身份 key 缓存，也不做自动迁移。理由：
+
+- 实现面更小，避免在新命中模型之外再维护一条旧格式读取分支。
+- 行为更清楚：新缓存语义从上线后开始生效，旧缓存自然 miss 并由真实调用生成新候选。
+- 避免旧缓存缺少完整候选 metadata 时被过度解释，尤其是 `credential_source`、`base_url` 等字段在旧 payload 中不一定完整落盘。
+
+代价是首次切换到新格式后会损失一部分已有缓存命中率，需要接受一次缓存重新积累。
 
 ## Risks / Trade-offs
 
 - [风险] bucket 文件内 `entries` 数组并发追加可能发生覆盖或丢写。→ 继续使用原子写入，并在写入前重新读取合并当前 bucket 内容；必要时后续引入文件锁。
 - [风险] 宽松命中复用旧模型结果，可能掩盖新模型质量差异。→ 默认只精确匹配，模型等价必须显式配置，并在日志中标记 `cache_match_strategy`。
+- [风险] env 中 JSON 配置较长且不易注释。→ 第一版保持与现有 `AppSettings` 配置方式一致；若规则复杂化，再重构为独立配置文件。
 - [风险] 单 bucket 文件随着候选增多变大。→ 候选数量通常受模型/路由组合限制；若后续膨胀，可增加清理策略或切换为 bucket 目录下多 entry 文件。
-- [风险] 旧缓存兼容路径增加读取复杂度。→ 将旧格式读取限制为 exact match，并在成功后转换写入新格式，降低长期分支成本。
+- [风险] 新格式上线后旧缓存无法复用，首次运行会增加真实模型调用。→ 接受一次性缓存重新积累，用更简单明确的实现换取较低长期维护成本。
+  

@@ -23,6 +23,7 @@ def _write_sample_material(
     include_dirty_math: bool = False,
     include_period_metadata: bool = False,
     include_faq_structured_payload: bool = False,
+    use_unknown_fragment_category: bool = False,
     include_fragment_provenance: bool = True,
     include_explanation_layer: bool = True,
     include_slide_image_asset: bool = True,
@@ -106,6 +107,10 @@ def _write_sample_material(
         }
         section_content = "### 自由度说明\n\n阅读这里的解释。"
         section_content_with_cite = "### 自由度说明\n\n阅读这里的解释。[cite:F0001]"
+    if use_unknown_fragment_category:
+        fragment_strategy_name = "custom_strategy"
+        fragment_source_tag = "custom_strategy"
+        fragment_content_type = "自定义策略内容"
     if include_fragment_provenance:
         fragment_source_subtitle_ids = ["sub_0001"]
         fragment_source_slide_ids = ["slide_0001"]
@@ -334,6 +339,7 @@ def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
     assert (
         payload["periods"][0]["sections"][0]["citation_sources"][0]["strategy_name"] == "statement"
     )
+    assert payload["periods"][0]["sections"][0]["citation_sources"][0]["category_label"] == "陈述"
     assert payload["periods"][0]["sections"][0]["citation_sources"][0]["full_text"] == "测试正文。"
     assert payload["periods"][0]["sections"][0]["citation_sources"][0]["source_subtitles"][0][
         "explanation"
@@ -372,11 +378,31 @@ def test_get_viewer_material_includes_structured_faq_citation_source(tmp_path: P
     citation_source = response.json()["periods"][0]["sections"][0]["citation_sources"][0]
     assert citation_source["strategy_name"] == "faq"
     assert citation_source["source_tag"] == "faq"
+    assert citation_source["category_label"] == "问答"
     assert citation_source["structured_payload"] == {
         "kind": "faq",
         "question": "什么是自由度？",
         "answer": "自由度表示描述系统状态所需的独立变量个数。",
     }
+
+
+def test_get_viewer_material_omits_category_label_for_unknown_strategy(
+    tmp_path: Path,
+) -> None:
+    """材料详情接口遇到未知策略时不应编造 cite 短类别。"""
+
+    _write_sample_material(tmp_path, use_unknown_fragment_category=True)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    citation_source = response.json()["periods"][0]["sections"][0]["citation_sources"][0]
+    assert citation_source["cite_id"] == "F0001"
+    assert citation_source["strategy_name"] == "custom_strategy"
+    assert citation_source["source_tag"] == "custom_strategy"
+    assert citation_source["category_label"] is None
+    assert citation_source["full_text"] == "测试正文。"
 
 
 def test_get_viewer_material_includes_fragment_provenance_details(tmp_path: Path) -> None:

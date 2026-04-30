@@ -198,21 +198,23 @@ def _validate_cite_blocks(
     *,
     content_with_cite: str,
     section_label: str,
-    issues: list[str] | None,
+    warnings: list[str] | None,
 ) -> None:
-    """按自然段粒度校验 cite 是否完整。
+    """按自然段粒度收集 cite 格式提醒。
 
     作用：
-        对 LLM 输出做轻量约束检查，尽早发现“自然段未以 cite 结尾”等问题。
+        对 LLM 输出做轻量约束检查，尽早发现“自然段未以 cite 结尾”等
+        格式问题，但不把这类问题升级为来源合法性失败。
 
     关键输入输出：
-        输入为带 cite 的 Markdown 与 section 标识；输出通过 `issues` 追加问题描述。
+        输入为带 cite 的 Markdown 与 section 标识；输出通过 `warnings`
+        追加非阻断问题描述。
 
     调用场景：
         `compose_within_period_fragments_with_llm()` 在解析引用前调用。
     """
 
-    if issues is None:
+    if warnings is None:
         return
     blocks = re.split(r"\n\s*\n", content_with_cite.strip())
     for block_index, block in enumerate(blocks, start=1):
@@ -223,7 +225,7 @@ def _validate_cite_blocks(
         if stripped.startswith("#") and "\n" not in stripped and "[cite:" not in stripped:
             continue
         if not re.search(r"\[cite:[^\]]+\]\s*$", stripped):
-            issues.append(
+            warnings.append(
                 f"Section '{section_label}' block {block_index} does not end with a cite marker."
             )
 
@@ -234,15 +236,17 @@ def _parse_citation_spans(
     valid_cite_ids: set[str],
     section_label: str,
     issues: list[str] | None,
+    warnings: list[str] | None = None,
 ) -> tuple[str, list[CitationSpan], list[str]]:
     """解析带 cite 标记的 Markdown 内容。
 
     作用：
         把 LLM 输出中的 `[cite:...]` 语法转换成干净正文与结构化引用区间，
-        并在同一步中完成基础合法性校验。
+        并在同一步中完成基础合法性校验与非阻断格式提醒收集。
 
     关键输入输出：
-        输入为带 cite 的 Markdown、合法 cite id 集合与问题列表；
+        输入为带 cite 的 Markdown、合法 cite id 集合、阻断问题列表和
+        非阻断提醒列表；
         输出为清洗后的正文、citation spans 与按出现顺序收集的来源 id。
 
     调用场景：
@@ -258,7 +262,7 @@ def _parse_citation_spans(
     _validate_cite_blocks(
         content_with_cite=content_with_cite,
         section_label=section_label,
-        issues=issues,
+        warnings=warnings,
     )
 
     for match in _CITE_PATTERN.finditer(content_with_cite):
@@ -271,7 +275,8 @@ def _parse_citation_spans(
             invalid_ids = [item for item in cite_ids if item not in valid_cite_ids]
             if invalid_ids and issues is not None:
                 issues.append(
-                    f"Section '{section_label}' contains unknown cite ids: {', '.join(invalid_ids)}."
+                    f"Section '{section_label}' contains unknown cite ids: "
+                    f"{', '.join(invalid_ids)}."
                 )
             if text_segment.strip():
                 spans.append(CitationSpan(start=start, end=clean_length, cite_ids=cite_ids))
@@ -302,12 +307,14 @@ def _build_composed_section(
     content_with_cite: str,
     fragment_lookup: dict[str, StrategyFragment],
     issues: list[str] | None = None,
+    warnings: list[str] | None = None,
 ) -> ComposedSection:
     """根据 cite 解析结果构造最终段落对象。
 
     作用：
         统一把带 cite 的原始输出转换成最终 `ComposedSection`，
-        并由程序确定性聚合来源字段，避免 provenance 依赖 LLM 填写。
+        并由程序确定性聚合来源字段，避免 provenance 依赖 LLM 填写；
+        同时把来源合法性问题和格式提醒分离，避免格式偏好阻断产物。
 
     关键输入输出：
         输入为 section 基础元数据、带 cite 正文和 fragment 查找表；
@@ -323,6 +330,7 @@ def _build_composed_section(
         valid_cite_ids=set(fragment_lookup),
         section_label=section_id,
         issues=issues,
+        warnings=warnings,
     )
     source_fragment_ids = [cite_id for cite_id in referenced_ids if cite_id in fragment_lookup]
     source_strategies: list[str] = []
@@ -576,6 +584,7 @@ def compose_within_period_fragments_with_llm(
         if not content_with_cite:
             continue
         section_issues: list[str] = []
+        section_warnings: list[str] = []
         section = _build_composed_section(
             section_id=f"section_{period.period_id}_{order + len(sections):03d}",
             placement="within_period",
@@ -585,7 +594,10 @@ def compose_within_period_fragments_with_llm(
             content_with_cite=content_with_cite,
             fragment_lookup=fragment_lookup,
             issues=section_issues,
+            warnings=section_warnings,
         )
+        if section_warnings and issues is not None:
+            issues.extend(section_warnings)
         if section_issues:
             if issues is not None:
                 issues.extend(section_issues)
