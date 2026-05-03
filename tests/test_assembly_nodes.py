@@ -40,6 +40,7 @@ from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
 from study_content_opt.system_a.graphs.assembly.models import (
     ComposedSection,
     ContentCore,
+    CourseOverview,
     LearningMaterial,
     RawMaterialExplanationLayer,
     RawMaterialPeriodExplanation,
@@ -48,7 +49,9 @@ from study_content_opt.system_a.graphs.assembly.models import (
     StrategyPlan,
 )
 from study_content_opt.system_a.graphs.assembly.nodes import (
+    build_course_overview_layer,
     build_content_core,
+    build_period_summary_layer,
     build_raw_material_explanation_layer,
     compose_fragments,
     execute_strategies,
@@ -63,6 +66,7 @@ from study_content_opt.system_a.graphs.assembly.prompts import (
 from study_content_opt.system_a.graphs.assembly.schemas import (
     LLMComposedSectionResponse,
     LLMFAQStrategyFragmentResponse,
+    LLMPeriodSummaryResponse,
     LLMPeriodStrategyAssignment,
     LLMRawMaterialSubtitleExplanationResponse,
     LLMStrategyFragmentResponse,
@@ -200,6 +204,22 @@ def _build_subtitles() -> list[SubtitleUnit]:
             raw_index=3,
         ),
     ]
+
+
+def _build_course_overview() -> CourseOverview:
+    """构造测试用课程梗概对象。"""
+
+    return CourseOverview(
+        content=(
+            "学习目标：掌握核心概念。\n"
+            "整体路线图：先定义再应用。\n"
+            "核心概念：自由度。\n"
+            "重点难点：概念迁移。\n"
+            "前置知识：基础代数。"
+        ),
+        source_period_ids=["period_001", "period_002"],
+        generated_at="2026-01-01T00:00:00+00:00",
+    )
 
 
 class _RecordingSinglePeriodStrategy:
@@ -771,6 +791,7 @@ def test_render_artifacts_persists_learning_material(tmp_path: Path) -> None:
         {
             "output_dir": str(tmp_path),
             "content_core": content_core,
+            "course_overview": _build_course_overview(),
             "strategy_plan": StrategyPlan(
                 period_strategy_map={
                     "period_001": ["statement"],
@@ -818,6 +839,8 @@ def test_render_artifacts_persists_learning_material(tmp_path: Path) -> None:
     )
 
     assert state["learning_material"].sections
+    assert state["learning_material"].course_overview is not None
+    assert "学习目标" in state["learning_material"].course_overview.content
     assert (tmp_path / "learning_material.json").exists()
     assert (tmp_path / "learning_material.md").exists()
     assert "课程导读。" in (tmp_path / "learning_material.md").read_text(encoding="utf-8")
@@ -956,6 +979,7 @@ def test_render_artifacts_rejects_composition_failed_state(tmp_path: Path) -> No
             {
                 "output_dir": str(tmp_path),
                 "content_core": ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+                "course_overview": _build_course_overview(),
                 "strategy_plan": StrategyPlan(
                     period_strategy_map={"period_001": ["statement"]},
                     global_strategy_names=[],
@@ -977,6 +1001,37 @@ def test_render_artifacts_rejects_composition_failed_state(tmp_path: Path) -> No
     assert "period_001" in issues_path.read_text(encoding="utf-8")
 
 
+def test_render_artifacts_rejects_missing_course_overview(tmp_path: Path) -> None:
+    """新产物缺少课程梗概时应显式失败。"""
+
+    with pytest.raises(RuntimeError, match="Course overview is required"):
+        render_artifacts(
+            {
+                "output_dir": str(tmp_path),
+                "content_core": ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+                "strategy_plan": StrategyPlan(
+                    period_strategy_map={"period_001": ["statement"]},
+                    global_strategy_names=[],
+                ),
+                "strategy_fragments": [],
+                "composed_sections": [
+                    ComposedSection(
+                        section_id="section_period_001_001",
+                        placement="within_period",
+                        period_id="period_001",
+                        order=1,
+                        content="第一段正文。",
+                        fused=False,
+                    )
+                ],
+                "validation_issues": [],
+            },
+            AppSettings(llm_model="test-model"),
+        )
+
+    assert not (tmp_path / "learning_material.json").exists()
+
+
 def test_render_artifacts_writes_period_metadata_metrics(tmp_path: Path) -> None:
     """最终学习材料应为每个 period 落盘 period metadata/metrics。"""
 
@@ -984,6 +1039,7 @@ def test_render_artifacts_writes_period_metadata_metrics(tmp_path: Path) -> None
         {
             "output_dir": str(tmp_path),
             "content_core": ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+            "course_overview": _build_course_overview(),
             "strategy_plan": StrategyPlan(
                 period_strategy_map={
                     "period_001": ["statement"],
@@ -1090,6 +1146,36 @@ def test_build_strategy_execution_prompt_includes_style_instruction() -> None:
     assert "source_subtitle_ids" in prompt
     assert "source_slide_ids" in prompt
     assert "subtitle_id: sub_0001" in prompt
+
+
+def test_period_summary_is_preserved_in_period_and_context() -> None:
+    """period 摘要应作为稳定字段保留，并进入策略上下文。"""
+
+    period = Period.model_validate(
+        {
+            "period_id": "period_001",
+            "start_ts": 0.0,
+            "end_ts": 20.0,
+            "title": "第一段",
+            "teaching_goal": "介绍核心概念",
+            "period_summary": "这一段先定义核心概念，再说明它为什么重要，帮助学生建立后续学习所需的共同语言和目标感。",
+            "boundary_reason": "test",
+            "confidence": 0.9,
+            "subtitle_ids": ["sub_0001", "sub_0002"],
+        }
+    )
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+
+    context = build_single_period_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+
+    assert period.model_dump(mode="json")["period_summary"].startswith("这一段先定义核心概念")
+    assert context.content_briefs.period_summary == period.period_summary
 
 
 def test_faq_strategy_prompt_uses_same_provenance_contract() -> None:
@@ -1207,6 +1293,107 @@ def test_build_raw_material_explanation_layer_does_not_enter_strategy_fragments(
     assert "strategy_fragments" not in state
 
 
+def test_build_course_overview_layer_builds_fixed_material_background(monkeypatch) -> None:
+    """课程梗概层应由固定节点生成，并保存为独立材料背景。"""
+
+    def _fake_run(self, context):
+        """返回可识别的全局梗概片段，避免测试触发真实 LLM。"""
+
+        return [
+            StrategyFragment(
+                strategy_name="overview",
+                content_type="课程梗概",
+                source_tag="overview",
+                content=(
+                    "学习目标：掌握核心概念。\n"
+                    "整体路线图：先定义再应用。\n"
+                    "核心概念：自由度。\n"
+                    "重点难点：概念迁移。\n"
+                    "前置知识：基础代数。"
+                ),
+            )
+        ]
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.strategies.overview.OverviewStrategy.run",
+        _fake_run,
+    )
+
+    state = build_course_overview_layer(
+        {
+            "content_core": ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+        },
+        AppSettings(llm_model="test-model"),
+    )
+
+    overview = state["course_overview"]
+    assert overview.content.startswith("学习目标")
+    assert overview.source_period_ids == ["period_001", "period_002"]
+    assert "strategy_fragments" not in state
+
+
+def test_build_period_summary_layer_generates_summary_for_each_period(monkeypatch) -> None:
+    """固定 period 摘要层应为每个 period 回写一条摘要。"""
+
+    def _fake_invoke(**kwargs):
+        period_id = kwargs["cache_input_payload"]["period_id"]
+        if period_id == "period_001":
+            return LLMPeriodSummaryResponse(
+                summary="这一段先介绍核心概念的定义、边界和作用，再帮助学生理解为什么它会成为后续推导、例子分析与课堂讨论的共同基础。"
+            )
+        return LLMPeriodSummaryResponse(
+            summary="这一段围绕前面概念做结论整理与回收，帮助学生把零散信息收束成可复述、可迁移、可用于后续应用判断的整体认识。"
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    state = build_period_summary_layer(
+        {
+            "content_core": ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+            "subtitle_units": _build_subtitles(),
+        },
+        AppSettings(llm_model="test-model", llm_cache_enabled=False),
+    )
+
+    periods = state["content_core"].periods
+    assert periods[0].period_summary.startswith("这一段先介绍核心概念")
+    assert periods[1].period_summary.startswith("这一段围绕前面概念做结论整理")
+
+
+def test_build_course_overview_layer_fails_explicitly_when_generation_fails(monkeypatch) -> None:
+    """课程梗概生成失败时应显式失败，不生成保守回退梗概。"""
+
+    def _fake_run(self, context):
+        """模拟 OverviewStrategy 底层调用失败。"""
+
+        raise RuntimeError("overview llm failed")
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.strategies.overview.OverviewStrategy.run",
+        _fake_run,
+    )
+
+    with pytest.raises(RuntimeError, match="Course overview generation failed"):
+        build_course_overview_layer(
+            {
+                "content_core": ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+            },
+            AppSettings(llm_model="test-model"),
+        )
+
+
+def test_default_strategy_registry_does_not_expose_overview() -> None:
+    """默认策略目录不应把 overview 作为 LLM-A 可选普通策略。"""
+
+    registry = build_default_strategy_registry(AppSettings(llm_model="test-model"))
+
+    assert "overview" not in registry.names()
+    assert "overview" not in registry.build_catalog_for_prompt()
+
+
 def test_compose_within_period_fragments_accepts_short_valid_llm_output(
     monkeypatch,
     tmp_path: Path,
@@ -1309,6 +1496,7 @@ def test_render_artifacts_writes_raw_material_explanation_layer_and_ignores_it_i
         {
             "output_dir": str(tmp_path),
             "content_core": ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1]),
+            "course_overview": _build_course_overview(),
             "strategy_plan": StrategyPlan(
                 period_strategy_map={
                     "period_001": ["statement"],

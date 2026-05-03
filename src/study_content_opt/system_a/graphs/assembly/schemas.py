@@ -30,6 +30,22 @@ class LLMStrategyPlanResponse(BaseModel):
     global_strategy_names: list[str] = Field(default_factory=list)
 
 
+class LLMPeriodSummaryResponse(BaseModel):
+    """固定 period 摘要生成结果。"""
+
+    summary: str = Field(min_length=50, max_length=300)
+
+    @model_validator(mode="after")
+    def validate_summary_content(self) -> "LLMPeriodSummaryResponse":
+        """校验摘要去掉首尾空白后仍满足长度约束。"""
+
+        normalized = self.summary.strip()
+        if len(normalized) < 50 or len(normalized) > 300:
+            raise ValueError("summary must be between 50 and 300 characters after strip.")
+        self.summary = normalized
+        return self
+
+
 class LLMStrategyFragmentItem(BaseModel):
     """单个策略片段项。"""
 

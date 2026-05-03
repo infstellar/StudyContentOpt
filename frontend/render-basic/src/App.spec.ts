@@ -18,16 +18,19 @@ import type { ViewerMaterial, ViewerMaterialSummary } from "./types";
 const {
   fetchMaterialSummariesMock,
   fetchViewerMaterialMock,
+  submitQuestionMock,
   typesetElementMock,
 } = vi.hoisted(() => ({
   fetchMaterialSummariesMock: vi.fn<() => Promise<ViewerMaterialSummary[]>>(),
   fetchViewerMaterialMock: vi.fn<(materialKey: string) => Promise<ViewerMaterial>>(),
+  submitQuestionMock: vi.fn(),
   typesetElementMock: vi.fn(async () => undefined),
 }));
 
 vi.mock("./api", () => ({
   fetchMaterialSummaries: fetchMaterialSummariesMock,
   fetchViewerMaterial: fetchViewerMaterialMock,
+  submitQuestion: submitQuestionMock,
 }));
 
 vi.mock("./composables/useMathJax", () => ({
@@ -41,7 +44,7 @@ function buildViewerMaterial(): ViewerMaterial {
     material_id: "material_test",
     title: "Sample Material",
     capabilities: {
-      question: false,
+      question: true,
       feedback: false,
       annotation: false,
     },
@@ -51,6 +54,8 @@ function buildViewerMaterial(): ViewerMaterial {
         period_id: "period_001",
         title: "Period 1",
         teaching_goal: "验证 slide 回退渲染。",
+        period_summary:
+          "这一段先说明当前 period 的阅读目标，再概括本段如何通过正文和引用来源帮助用户建立整体理解。",
         topic_tags: ["test"],
         sections: [
           {
@@ -186,6 +191,15 @@ describe("App slide rendering", () => {
     ]);
     fetchViewerMaterialMock.mockResolvedValue(buildViewerMaterial());
     typesetElementMock.mockClear();
+    submitQuestionMock.mockReset();
+    document.body.innerHTML = "";
+    submitQuestionMock.mockResolvedValue({
+      question_id: "question_001",
+      answer: {
+        status: "answered",
+        content: "这是本次问题的回答。",
+      },
+    });
     window.localStorage.clear();
   });
 
@@ -242,6 +256,16 @@ describe("App slide rendering", () => {
     expect(quizCard.text()).not.toContain("自由度描述系统状态所需的独立变量个数。");
   });
 
+  it("会在右侧信息区展示当前 period 摘要", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    const summaryBlock = wrapper.find(".period-summary-block");
+    expect(summaryBlock.exists()).toBe(true);
+    expect(summaryBlock.text()).toContain("当前 period 的阅读目标");
+  });
+
   it("会让 slide 预览遮罩层级高于 cite 弹层", () => {
     const specDir = dirname(fileURLToPath(import.meta.url));
     const styleSource = readFileSync(resolve(specDir, "style.css"), "utf-8");
@@ -255,5 +279,62 @@ describe("App slide rendering", () => {
     expect(citeOverlayMatch).not.toBeNull();
     expect(previewOverlayMatch).not.toBeNull();
     expect(Number(previewOverlayMatch?.[1])).toBeGreaterThan(Number(citeOverlayMatch?.[1]));
+  });
+
+  it("从 section 提问入口提交 section payload", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    await wrapper.find("[data-testid='section-question-button']").trigger("click");
+    await wrapper.find("[data-testid='question-textarea']").setValue("这里为什么这样定义？");
+    await wrapper.find("[data-testid='question-submit-button']").trigger("click");
+    await flushPromises();
+
+    expect(submitQuestionMock).toHaveBeenCalledWith({
+      material_key: "sample-course",
+      question_text: "这里为什么这样定义？",
+      anchor: {
+        anchor_type: "section",
+        period_id: "period_001",
+        section_id: "section_001",
+      },
+      selected_text: null,
+      context_excerpt: "正文",
+    });
+    expect(wrapper.text()).toContain("这是本次问题的回答。");
+  });
+
+  it("从 cite 详情提问入口提交 fragment payload", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    await wrapper.find("[data-cite-token='true']").trigger("click");
+    await flushPromises();
+    const citationButton = document.body.querySelector(
+      "[data-testid='citation-question-button']"
+    ) as HTMLButtonElement | null;
+    expect(citationButton).not.toBeNull();
+    citationButton?.click();
+    await flushPromises();
+
+    await wrapper.find("[data-testid='question-textarea']").setValue("这个来源是什么意思？");
+    await wrapper.find("[data-testid='question-submit-button']").trigger("click");
+    await flushPromises();
+
+    expect(submitQuestionMock).toHaveBeenCalledWith({
+      material_key: "sample-course",
+      question_text: "这个来源是什么意思？",
+      anchor: {
+        anchor_type: "fragment",
+        period_id: "period_001",
+        section_id: "section_001",
+        cite_id: "F0001",
+        fragment_source_id: "F0001",
+      },
+      selected_text: null,
+      context_excerpt: "引用全文",
+    });
   });
 });

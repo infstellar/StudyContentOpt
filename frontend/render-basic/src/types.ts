@@ -87,6 +87,12 @@ export interface ViewerCompanionBlock {
   default_collapsed: boolean;
 }
 
+export interface ViewerCourseOverview {
+  content: string;
+  source_period_ids: string[];
+  generated_at?: string | null;
+}
+
 export interface ViewerCitationSource {
   cite_id: string;
   strategy_name: string;
@@ -163,6 +169,7 @@ export interface ViewerPeriod {
   period_id: string;
   title: string;
   teaching_goal: string;
+  period_summary: string;
   topic_tags: string[];
   metadata?: ViewerPeriodMetadata | null;
   companion_block?: ViewerCompanionBlock | null;
@@ -181,9 +188,36 @@ export interface ViewerMaterial {
     feedback: boolean;
     annotation: boolean;
   };
+  course_overview?: ViewerCourseOverview | null;
   before_all_sections: ViewerSection[];
   periods: ViewerPeriod[];
   after_all_sections: ViewerSection[];
   source_coverage: Record<string, string | number | boolean>;
   generation_metadata: Record<string, string | number | boolean>;
+}
+
+export interface SubmitQuestionPayload {
+  material_key: string;
+  question_text: string;
+  anchor: {
+    anchor_type: "material" | "section" | "fragment" | "cite" | "slide" | "interactive_block";
+    period_id?: string | null;
+    section_id?: string | null;
+    cite_id?: string | null;
+    fragment_source_id?: string | null;
+    slide_instance_id?: string | null;
+    slide_id?: string | null;
+    interactive_block_id?: string | null;
+  };
+  selected_text?: string | null;
+  context_excerpt?: string | null;
+}
+
+export interface SubmitQuestionResponse {
+  question_id: string;
+  answer: {
+    status: "answered" | "failed";
+    content: string;
+    error_message?: string | null;
+  };
 }

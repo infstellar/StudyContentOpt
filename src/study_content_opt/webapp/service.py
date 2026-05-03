@@ -32,6 +32,7 @@ from study_content_opt.webapp.models import (
     ViewerCitationSpan,
     ViewerCitationSubtitleSource,
     ViewerCompanionBlock,
+    ViewerCourseOverview,
     ViewerFAQStructuredPayload,
     ViewerInteractiveBlock,
     ViewerMaterial,
@@ -196,6 +197,7 @@ class ArtifactMaterialService:
                 period_id=period.period_id,
                 title=period.title,
                 teaching_goal=period.teaching_goal,
+                period_summary=period.period_summary,
                 topic_tags=list(period.topic_tags),
                 metadata=period_metadata_lookup.get(period.period_id),
                 companion_block=self._build_viewer_companion_block(
@@ -233,6 +235,14 @@ class ArtifactMaterialService:
             material_key=material_key,
             material_id=learning_material.material_id,
             title=learning_material.title,
+            capabilities={"question": True, "feedback": False, "annotation": False},
+            course_overview=(
+                ViewerCourseOverview.model_validate(
+                    learning_material.course_overview.model_dump(mode="json")
+                )
+                if learning_material.course_overview is not None
+                else None
+            ),
             before_all_sections=before_all_sections,
             periods=periods,
             after_all_sections=after_all_sections,

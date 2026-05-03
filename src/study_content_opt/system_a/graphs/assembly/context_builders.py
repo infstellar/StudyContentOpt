@@ -33,7 +33,7 @@ def build_content_briefs(period: Period, chunks: list[Chunk]) -> ContentBriefs:
     """为单个 period 构造摘要对象。"""
 
     return ContentBriefs(
-        period_summary=period.title,
+        period_summary=period.period_summary.strip() or period.title,
         chunk_summaries=[
             ChunkBrief(
                 chunk_id=item.chunk_id,

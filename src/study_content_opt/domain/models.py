@@ -63,6 +63,7 @@ class Period(BaseModel):
     end_ts: float
     title: str
     teaching_goal: str
+    period_summary: str = ""
     topic_tags: list[str] = Field(default_factory=list)
     boundary_reason: str
     confidence: float = 0.5

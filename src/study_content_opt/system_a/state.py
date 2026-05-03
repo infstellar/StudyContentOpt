@@ -22,6 +22,7 @@ from study_content_opt.domain.models import (
 from study_content_opt.system_a.graphs.assembly.models import (
     ComposedSection,
     ContentCore,
+    CourseOverview,
     LearningMaterial,
     RawMaterialExplanationLayer,
     StrategyFragment,
@@ -50,6 +51,7 @@ class GraphState(TypedDict, total=False):
     chunks: list[Chunk]
     slide_units: list[SlideUnit]
     content_core: ContentCore
+    course_overview: CourseOverview
     raw_material_explanation_layer: RawMaterialExplanationLayer
     strategy_plan: StrategyPlan
     strategy_fragments: list[StrategyFragment]

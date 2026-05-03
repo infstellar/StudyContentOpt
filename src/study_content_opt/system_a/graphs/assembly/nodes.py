@@ -12,11 +12,14 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from loguru import logger
 
 from study_content_opt.config import AppSettings
+from study_content_opt.providers.llm import build_text_model
+from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
 from study_content_opt.providers.parallel import run_parallel
 from study_content_opt.system_a.graphs.assembly.composition import (
     CompositionFailureError,
@@ -28,9 +31,11 @@ from study_content_opt.system_a.graphs.assembly.context_builders import (
     build_chunk_lookup,
     build_single_period_context,
 )
+from study_content_opt.system_a.graphs.assembly.prompts import build_period_summary_prompt
 from study_content_opt.system_a.graphs.assembly.models import (
     ComposedSection,
     ContentCore,
+    CourseOverview,
     LearningMaterial,
     PeriodMetadata,
     RawMaterialExplanationLayer,
@@ -43,6 +48,8 @@ from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
     sanitize_markdown_text,
 )
 from study_content_opt.system_a.graphs.assembly.orchestration import plan_strategies_with_llm
+from study_content_opt.system_a.graphs.assembly.schemas import LLMPeriodSummaryResponse
+from study_content_opt.system_a.graphs.assembly.strategies.overview import OverviewStrategy
 from study_content_opt.system_a.graphs.assembly.strategies.raw_material_restatement import (
     RawMaterialExplanationBuilder,
 )
@@ -143,6 +150,133 @@ def build_content_core(state: GraphState, _: AppSettings) -> GraphState:
         mounted_slide_count=mounted_slide_count,
     )
     return {"content_core": content_core}
+
+
+def build_course_overview_strategy(settings: AppSettings) -> OverviewStrategy:
+    """创建固定课程梗概策略实例。
+
+    作用：
+        为固定课程梗概节点提供可替换的策略创建边界，便于测试用桩对象避开真实 LLM。
+
+    关键输入输出：
+        输入为全局配置；输出为 `OverviewStrategy` 或等价测试桩对象。
+
+    调用场景：
+        `build_course_overview_layer()` 每次生成梗概前调用。
+    """
+
+    return OverviewStrategy(settings)
+
+
+def _normalize_period_summary_text(summary: str) -> str:
+    """清洗并校验固定 period 摘要文本。"""
+
+    normalized = sanitize_markdown_text(summary).strip()
+    if len(normalized) < 50 or len(normalized) > 300:
+        raise RuntimeError("Period summary must be between 50 and 300 characters.")
+    return normalized
+
+
+def build_period_summary_layer(
+    state: GraphState,
+    settings: AppSettings,
+) -> GraphState:
+    """构造独立于普通策略编排的固定 period 摘要层。
+
+    作用：
+        为每个 period 固定生成一条摘要，并直接回写到稳定内容内核里的
+        `period.period_summary` 字段，供后续固定层、策略层与 viewer 统一复用。
+
+    关键输入输出：
+        输入为已构造的 `content_core` 与字幕索引；输出为写回摘要后的 `content_core`。
+
+    调用场景：
+        assembly 子图在课程梗概和策略编排前调用，确保后续所有链路看到的是同一份
+        固定 period 摘要，而不是临时占位文本。
+    """
+
+    content_core = state["content_core"]
+    subtitle_lookup = {item.subtitle_id: item for item in state.get("subtitle_units", [])}
+    chunk_lookup = build_chunk_lookup(content_core.chunks)
+    updated_periods: list[Period] = []
+
+    for period in content_core.periods:
+        context = build_single_period_context(
+            period=period,
+            chunks=chunk_lookup.get(period.period_id, []),
+            subtitle_lookup=subtitle_lookup,
+            include_raw_transcript=True,
+            include_slide_images=False,
+        )
+        prompt = build_period_summary_prompt(context)
+        response = invoke_structured_output_with_cache(
+            settings=settings,
+            schema=LLMPeriodSummaryResponse,
+            model_factory=build_text_model,
+            invoke_input=prompt,
+            operation_name="period_summary",
+            model_role="text",
+            cache_input_payload={
+                "period_id": period.period_id,
+                "prompt": prompt,
+            },
+        )
+        summary = _normalize_period_summary_text(response.summary)
+        updated_periods.append(period.model_copy(update={"period_summary": summary}))
+        logger.info(
+            "Built fixed period summary",
+            period_id=period.period_id,
+            summary_length=len(summary),
+        )
+
+    return {
+        "content_core": content_core.model_copy(update={"periods": updated_periods}),
+    }
+
+
+def build_course_overview_layer(
+    state: GraphState,
+    settings: AppSettings,
+) -> GraphState:
+    """构造独立于普通策略编排的课程梗概层。
+
+    作用：
+        固定执行全局 overview 生成逻辑，为新学习材料产出稳定课程背景，
+        不让 LLM-A 决定是否启用该能力。
+
+    关键输入输出：
+        输入为已构造的 `content_core`；输出为 `course_overview`。
+
+    调用场景：
+        assembly 子图在策略编排前调用，后续渲染和 system_b 都读取该稳定字段。
+    """
+
+    content_core = state["content_core"]
+    strategy = build_course_overview_strategy(settings)
+    try:
+        fragments = strategy.run(build_all_periods_context(content_core))
+    except Exception as error:
+        raise RuntimeError("Course overview generation failed.") from error
+
+    overview_content = "\n\n".join(
+        sanitize_markdown_text(fragment.content).strip()
+        for fragment in fragments
+        if fragment.content.strip()
+    ).strip()
+    if not overview_content:
+        raise RuntimeError("Course overview generation failed: empty overview content.")
+
+    overview = CourseOverview(
+        content=overview_content,
+        source_period_ids=[period.period_id for period in content_core.periods],
+        generated_at=datetime.now(UTC).isoformat(),
+    )
+    logger.info(
+        "Built course overview layer",
+        source_period_count=len(overview.source_period_ids),
+        content_length=len(overview.content),
+    )
+    return {"course_overview": overview}
 
 
 def build_raw_material_explanation_layer(
@@ -824,7 +958,26 @@ def _render_markdown(learning_material: LearningMaterial) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
-def render_artifacts(state: GraphState, _: AppSettings) -> GraphState:
+def _require_course_overview(state: GraphState) -> CourseOverview:
+    """读取新产物必须具备的课程梗概层。
+
+    作用：
+        在最终落盘前强制校验固定课程背景已经生成，避免新产物静默缺失梗概。
+
+    关键输入输出：
+        输入为图状态；输出为非空 `CourseOverview`。
+
+    调用场景：
+        `render_artifacts()` 构造 `LearningMaterial` 前调用。
+    """
+
+    overview = state.get("course_overview")
+    if overview is None or not overview.content.strip():
+        raise RuntimeError("Course overview is required before rendering learning material.")
+    return overview
+
+
+def render_artifacts(state: GraphState, settings: AppSettings) -> GraphState:
     """把最终学习材料对象和 Markdown 产物写入磁盘。"""
 
     output_dir = resolve_output_dir(state)
@@ -844,6 +997,7 @@ def render_artifacts(state: GraphState, _: AppSettings) -> GraphState:
         )
         raise RuntimeError("Learning material composition failed; refusing to render artifacts.")
 
+    course_overview = _require_course_overview(state)
     learning_material = LearningMaterial(
         material_id="learning_material_v1",
         title="System A Learning Material Draft",
@@ -851,8 +1005,9 @@ def render_artifacts(state: GraphState, _: AppSettings) -> GraphState:
         strategy_plan=state["strategy_plan"],
         fragments=state.get("strategy_fragments", []),
         sections=state.get("composed_sections", []),
+        course_overview=course_overview,
         raw_material_explanation_layer=state.get("raw_material_explanation_layer"),
-        period_metadata=_build_period_metadata(state, _),
+        period_metadata=_build_period_metadata(state, settings),
         source_coverage=_build_source_coverage(state),
         generation_metadata={
             "mode": "strategy_pipeline",

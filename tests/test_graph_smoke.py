@@ -21,6 +21,7 @@ from study_content_opt.system_a.graphs.assembly.models import (
     StrategyPlan,
 )
 from study_content_opt.system_a.graphs.assembly.schemas import (
+    LLMPeriodSummaryResponse,
     LLMRawMaterialSubtitleExplanationResponse,
 )
 from study_content_opt.system_a.graphs.assembly.strategies.registry import StrategyRegistry
@@ -194,6 +195,19 @@ def _fake_raw_material_explanation_invoke(**kwargs):
     )
 
 
+def _fake_period_summary_invoke(**kwargs):
+    """返回固定的 period 摘要结构化结果，避免冒烟测试触发真实模型。"""
+
+    period_id = kwargs["cache_input_payload"]["period_id"]
+    if period_id == "period_001":
+        return LLMPeriodSummaryResponse(
+            summary="这一段先介绍第一部分的核心概念与问题背景，帮助学生理解后续正文为什么要围绕这些基础定义展开分析，并为接下来的细节说明建立统一前提。"
+        )
+    return LLMPeriodSummaryResponse(
+        summary="这一段负责收束第二部分的主要结论与理解目标，帮助学生把前文信息整理成一套能够复述、迁移并用于判断新问题的整体认识。"
+    )
+
+
 def test_graph_smoke(tmp_path: Path, monkeypatch) -> None:
     """主图在使用桩策略和桩编排器时应能生成最终学习材料。"""
 
@@ -220,6 +234,11 @@ def test_graph_smoke(tmp_path: Path, monkeypatch) -> None:
     )
     monkeypatch.setattr(
         assembly_nodes,
+        "build_course_overview_strategy",
+        lambda settings: _FakeOverviewStrategy(),
+    )
+    monkeypatch.setattr(
+        assembly_nodes,
         "plan_strategies_with_llm",
         lambda *, content_core, registry, settings: StrategyPlan(
             period_strategy_map={
@@ -237,6 +256,11 @@ def test_graph_smoke(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(
         "study_content_opt.system_a.graphs.assembly.strategies.raw_material_restatement.invoke_structured_output_with_cache",
         _fake_raw_material_explanation_invoke,
+    )
+    monkeypatch.setattr(
+        assembly_nodes,
+        "invoke_structured_output_with_cache",
+        _fake_period_summary_invoke,
     )
 
     graph = build_graph(AppSettings(output_dir=tmp_path, llm_model="test-model"))

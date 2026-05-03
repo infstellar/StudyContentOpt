@@ -1,0 +1,175 @@
+"""System B 模型与文件存储测试模块。
+
+作用：
+    验证问题锚点、上下文快照、问题记录、分析记录和画像文件存储的基础契约。
+
+调用场景：
+    修改 `study_content_opt.system_b` 模型或存储实现后，通过 pytest 做回归验证。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from study_content_opt.system_b.models import (
+    LearnerProfile,
+    QuestionAnchor,
+    QuestionAnalysis,
+    QuestionContextSnapshot,
+    QuestionRecord,
+    SnapshotSection,
+)
+from study_content_opt.system_b.storage import SystemBFileStorage
+
+
+def _build_snapshot() -> QuestionContextSnapshot:
+    """构造测试用冻结上下文快照。"""
+
+    return QuestionContextSnapshot(
+        material_key="sample_course",
+        material_id="material_test",
+        material_fingerprint="abc123",
+        title="示例材料",
+        course_overview="学习目标：理解自由度。",
+        period_id="period_001",
+        period_title="第一段",
+        period_teaching_goal="理解自由度。",
+        period_topic_tags=["test"],
+        period_sections=[
+            SnapshotSection(
+                section_id="section_001",
+                period_id="period_001",
+                content="正文内容。",
+                content_type="基础陈述",
+            )
+        ],
+        question_section=SnapshotSection(
+            section_id="section_001",
+            period_id="period_001",
+            content="正文内容。",
+            content_type="基础陈述",
+        ),
+        selected_text="自由度",
+        context_excerpt="这里在解释自由度。",
+    )
+
+
+def test_question_anchor_supports_section_fragment_slide_and_interactive_block() -> None:
+    """问题锚点应支持 section、fragment/cite、slide 和交互块来源。"""
+
+    section_anchor = QuestionAnchor(
+        anchor_type="section",
+        period_id="period_001",
+        section_id="section_001",
+    )
+    fragment_anchor = QuestionAnchor(
+        anchor_type="fragment",
+        period_id="period_001",
+        section_id="section_001",
+        cite_id="F0001",
+        fragment_source_id="fragment_001",
+    )
+    slide_anchor = QuestionAnchor(
+        anchor_type="slide",
+        period_id="period_001",
+        slide_id="slide_001",
+    )
+    interactive_anchor = QuestionAnchor(
+        anchor_type="interactive_block",
+        period_id="period_001",
+        interactive_block_id="interactive_period_001_001",
+    )
+
+    assert section_anchor.section_id == "section_001"
+    assert fragment_anchor.cite_id == "F0001"
+    assert slide_anchor.slide_id == "slide_001"
+    assert interactive_anchor.interactive_block_id == "interactive_period_001_001"
+
+
+def test_required_question_fields_reject_blank_values() -> None:
+    """问题记录和上下文快照的关键材料字段不得为空。"""
+
+    with pytest.raises(ValidationError):
+        QuestionRecord(
+            question_id="q1",
+            material_key="",
+            material_id="material_test",
+            material_fingerprint="abc123",
+            question_text="什么是自由度？",
+            anchor=QuestionAnchor(anchor_type="material"),
+            context_snapshot=_build_snapshot(),
+        )
+
+    with pytest.raises(ValidationError):
+        QuestionContextSnapshot(
+            material_key="sample_course",
+            material_id="material_test",
+            material_fingerprint="",
+            title="示例材料",
+        )
+
+
+def test_file_storage_round_trips_questions_analyses_and_profiles(tmp_path: Path) -> None:
+    """文件存储应支持问题、分析和画像的写入与回读。"""
+
+    storage = SystemBFileStorage(tmp_path / "system_b")
+    snapshot = _build_snapshot()
+    record = QuestionRecord(
+        question_id="q1",
+        material_key=snapshot.material_key,
+        material_id=snapshot.material_id,
+        material_fingerprint=snapshot.material_fingerprint,
+        question_text="什么是自由度？",
+        anchor=QuestionAnchor(
+            anchor_type="fragment",
+            period_id="period_001",
+            section_id="section_001",
+            cite_id="F0001",
+        ),
+        selected_text="自由度",
+        context_excerpt="这里在解释自由度。",
+        context_snapshot=snapshot,
+    )
+    analysis = QuestionAnalysis(
+        analysis_id="a1",
+        question_id="q1",
+        material_key=snapshot.material_key,
+        material_id=snapshot.material_id,
+        material_fingerprint=snapshot.material_fingerprint,
+        status="completed",
+        involved_knowledge_points=["自由度"],
+        possible_blockers=["不知道独立变量的含义"],
+        missing_knowledge=["变量独立性"],
+        suggested_direction="先解释独立变量。",
+        summary="用户可能卡在自由度和变量数量的关系上。",
+    )
+    profile = LearnerProfile(
+        profile_id="p1",
+        material_key=snapshot.material_key,
+        material_id=snapshot.material_id,
+        material_fingerprint=snapshot.material_fingerprint,
+        summary="当前用户可能需要更多自由度例子。",
+        evidence_question_ids=["q1"],
+    )
+
+    storage.append_question(record)
+    storage.append_analysis(analysis)
+    storage.save_profile(profile)
+
+    assert storage.get_question("q1") == record
+    assert storage.list_questions(
+        material_key="sample_course",
+        material_fingerprint="abc123",
+    ) == [record]
+    assert storage.get_analysis_for_question("q1") == analysis
+    assert storage.list_analyses(
+        material_key="sample_course",
+        material_fingerprint="abc123",
+    ) == [analysis]
+    assert storage.get_profile(
+        material_key="sample_course",
+        material_fingerprint="abc123",
+    ) == profile

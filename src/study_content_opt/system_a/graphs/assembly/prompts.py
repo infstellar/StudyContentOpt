@@ -18,6 +18,42 @@ from study_content_opt.system_a.graphs.assembly.models import (
 )
 
 
+def build_period_summary_prompt(context: SinglePeriodStrategyContext) -> str:
+    """构造固定 period 摘要生成 prompt。"""
+
+    chunk_lines = "\n".join(
+        f"- {item.chunk_id} | type={item.chunk_type.value} | summary={item.summary}"
+        for item in context.content_briefs.chunk_summaries
+    )
+    raw_transcript_block = (
+        context.raw_transcript.strip()
+        if context.raw_transcript and context.raw_transcript.strip()
+        else "未提供原始字幕。"
+    )
+    return f"""
+你是一名大学课程学习材料编辑。请为单个 period 生成一段固定摘要，供阅读器在切换 period 时直接展示。
+
+## 当前 period
+- period_id: {context.period.period_id}
+- title: {context.period.title}
+- teaching_goal: {context.period.teaching_goal}
+
+## chunk 摘要
+{chunk_lines or "无 chunk 摘要。"}
+
+## 原始字幕
+{raw_transcript_block}
+
+## 输出要求
+1. 只返回一个 `summary` 字段，不要输出额外说明。
+2. 使用中文自然段，不要用列表。
+3. 摘要必须同时说明“这段在讲什么”和“这段希望学生学会什么/理解什么”。
+4. 摘要正文长度必须在 50 到 300 字之间。
+5. 不要重复抄写标题，要把信息组织成适合阅读器直接展示的概括文本。
+6. 不要使用 Markdown 标题、引用标记或代码块。
+""".strip()
+
+
 def render_writing_style_requirements(style_instruction: str) -> str:
     """渲染写作风格约束文本。
 

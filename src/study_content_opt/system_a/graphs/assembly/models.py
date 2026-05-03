@@ -301,6 +301,28 @@ class RawMaterialExplanationLayer(BaseModel):
     periods: list[RawMaterialPeriodExplanation] = Field(default_factory=list)
 
 
+class CourseOverview(BaseModel):
+    """课程梗概层对象。
+
+    作用：
+        独立承载整门课的学习目标、路线图、核心概念、重点难点和前置知识，
+        避免这类全局背景继续作为普通策略片段参与正文编排。
+
+    核心字段含义：
+        `content` 是可直接展示和供 system_b 使用的自然语言梗概；
+        `source_period_ids` 记录本次梗概覆盖的 period 范围；
+        `generated_at` 记录固定节点生成该梗概的时间。
+
+    调用场景：
+        `build_course_overview_layer()` 生成后写入图状态，
+        `render_artifacts()` 固化到最终学习材料对象。
+    """
+
+    content: str
+    source_period_ids: list[str] = Field(default_factory=list)
+    generated_at: str
+
+
 class StrategyFragment(BaseModel):
     """策略片段对象。
 
@@ -406,6 +428,7 @@ class LearningMaterial(BaseModel):
     strategy_plan: StrategyPlan
     fragments: list[StrategyFragment] = Field(default_factory=list)
     sections: list[ComposedSection] = Field(default_factory=list)
+    course_overview: CourseOverview | None = None
     raw_material_explanation_layer: RawMaterialExplanationLayer | None = None
     period_metadata: list[PeriodMetadata] = Field(default_factory=list)
     source_coverage: dict[str, int | float] = Field(default_factory=dict)

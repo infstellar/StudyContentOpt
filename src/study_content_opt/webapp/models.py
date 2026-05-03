@@ -190,6 +190,26 @@ class ViewerCompanionBlock(BaseModel):
     default_collapsed: bool = True
 
 
+class ViewerCourseOverview(BaseModel):
+    """viewer 课程梗概对象。
+
+    作用：
+        把学习材料中的稳定课程梗概层以明确字段返回给前端和 system_b 上下文构建器。
+
+    核心字段含义：
+        `content` 是课程级自然语言梗概；
+        `source_period_ids` 表示该梗概覆盖的 period；
+        `generated_at` 是生成时间或历史产物中的空值。
+
+    调用场景：
+        `ViewerMaterial.course_overview` 持有该对象，历史材料缺失时为 `None`。
+    """
+
+    content: str
+    source_period_ids: list[str] = Field(default_factory=list)
+    generated_at: str | None = None
+
+
 class ViewerCitationSource(BaseModel):
     """viewer 单条引用来源对象。
 
@@ -328,6 +348,7 @@ class ViewerPeriod(BaseModel):
     period_id: str
     title: str
     teaching_goal: str
+    period_summary: str = ""
     topic_tags: list[str] = Field(default_factory=list)
     metadata: ViewerPeriodMetadata | None = None
     companion_block: ViewerCompanionBlock | None = None
@@ -370,8 +391,95 @@ class ViewerMaterial(BaseModel):
     material_id: str
     title: str
     capabilities: ViewerCapabilities = Field(default_factory=ViewerCapabilities)
+    course_overview: ViewerCourseOverview | None = None
     before_all_sections: list[ViewerSection] = Field(default_factory=list)
     periods: list[ViewerPeriod] = Field(default_factory=list)
     after_all_sections: list[ViewerSection] = Field(default_factory=list)
     source_coverage: dict[str, int | float] = Field(default_factory=dict)
     generation_metadata: dict[str, str | int | float | bool] = Field(default_factory=dict)
+
+
+class QuestionAnchorDTO(BaseModel):
+    """提交问题锚点 DTO。
+
+    作用：
+        接收前端传回的 section、fragment/cite、slide 或交互块定位信息。
+
+    调用场景：
+        `POST /api/questions` 请求体中使用，路由层再转换为 system_b 模型。
+    """
+
+    anchor_type: Literal["material", "section", "fragment", "cite", "slide", "interactive_block"]
+    period_id: str | None = None
+    section_id: str | None = None
+    cite_id: str | None = None
+    fragment_source_id: str | None = None
+    slide_instance_id: str | None = None
+    slide_id: str | None = None
+    interactive_block_id: str | None = None
+
+
+class SubmitQuestionRequest(BaseModel):
+    """提交问题请求 DTO。
+
+    作用：
+        表示前端主动提问的最小 HTTP 输入，不包含用户身份。
+
+    调用场景：
+        webapp `POST /api/questions` 读取后转换为 `QuestionSubmissionRequest`。
+    """
+
+    material_key: str
+    question_text: str
+    anchor: QuestionAnchorDTO = Field(
+        default_factory=lambda: QuestionAnchorDTO(anchor_type="material")
+    )
+    selected_text: str | None = None
+    context_excerpt: str | None = None
+
+
+class QuestionAnswerResponse(BaseModel):
+    """问题解答响应 DTO。
+
+    作用：
+        只返回本次问题的同步解答状态和正文，不携带学习者画像。
+
+    调用场景：
+        `SubmitQuestionResponse.answer` 使用该对象。
+    """
+
+    status: Literal["answered", "failed"]
+    content: str = ""
+    error_message: str | None = None
+
+
+class SubmitQuestionResponse(BaseModel):
+    """提交问题响应 DTO。
+
+    作用：
+        返回问题 ID 和本次解答，并刻意不包含画像字段。
+
+    调用场景：
+        webapp `POST /api/questions` 的 response model。
+    """
+
+    question_id: str
+    answer: QuestionAnswerResponse
+
+
+class LearnerProfileResponse(BaseModel):
+    """学习者画像读取响应 DTO。
+
+    作用：
+        返回当前材料版本下的自然语言画像摘要和证据问题 ID。
+
+    调用场景：
+        webapp 画像读取接口返回该对象；画像未生成时摘要为空、证据列表为空。
+    """
+
+    material_key: str
+    material_id: str | None = None
+    material_fingerprint: str
+    summary: str | None = None
+    updated_at: str | None = None
+    evidence_question_ids: list[str] = Field(default_factory=list)

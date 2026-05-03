@@ -23,6 +23,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   openCitationSlidePreview: [slide: ViewerCitationSlideSource];
+  "ask-citation-question": [source: ViewerCitationSource];
 }>();
 
 const containerRef = ref<HTMLElement | null>(null);
@@ -390,6 +391,20 @@ function openCitationSlidePreview(slide: ViewerCitationSlideSource): void {
 
 /**
  * 作用：
+ *   将当前固定打开的 cite 来源作为提问上下文上抛给外层阅读页。
+ *
+ * 调用场景：
+ *   用户在 cite 详情面板中点击提问按钮时调用。
+ */
+function askAboutActiveCitation(): void {
+  if (!activeCitationSource.value) {
+    return;
+  }
+  emit("ask-citation-question", activeCitationSource.value);
+}
+
+/**
+ * 作用：
  *   判断某个事件目标是否仍位于 cite token 或面板内部，用于避免无意抖动关闭。
  *
  * 关键输入输出：
@@ -712,14 +727,25 @@ onUnmounted(() => {
             <span class="inline-cite-panel-eyebrow">引用来源</span>
             <h4>{{ activeCitationSource?.cite_id || activeCiteId }}</h4>
           </div>
-          <button
-            type="button"
-            class="inline-cite-panel-close"
-            aria-label="关闭引用来源面板"
-            @click="closeCitationPanel"
-          >
-            关闭
-          </button>
+          <div class="inline-cite-modal-actions">
+            <button
+              v-if="activeCitationSource"
+              type="button"
+              class="inline-cite-panel-close"
+              data-testid="citation-question-button"
+              @click="askAboutActiveCitation"
+            >
+              提问
+            </button>
+            <button
+              type="button"
+              class="inline-cite-panel-close"
+              aria-label="关闭引用来源面板"
+              @click="closeCitationPanel"
+            >
+              关闭
+            </button>
+          </div>
         </div>
         <div class="inline-cite-modal-body">
           <div class="inline-cite-panel-meta">

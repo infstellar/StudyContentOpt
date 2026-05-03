@@ -14,6 +14,9 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from study_content_opt.system_b.models import QuestionAnalysis
+from study_content_opt.system_b.service import LearnerProfileService
+from study_content_opt.system_b.storage import SystemBFileStorage
 from study_content_opt.webapp.main import create_webapp
 
 
@@ -22,11 +25,13 @@ def _write_sample_material(
     *,
     include_dirty_math: bool = False,
     include_period_metadata: bool = False,
+    include_period_summary: bool = False,
     include_faq_structured_payload: bool = False,
     include_quiz_interactive_block: bool = False,
     use_unknown_fragment_category: bool = False,
     include_fragment_provenance: bool = True,
     include_explanation_layer: bool = True,
+    include_course_overview: bool = True,
     include_slide_image_asset: bool = True,
 ) -> None:
     """写入一份最小学习材料样例。
@@ -229,6 +234,11 @@ def _write_sample_material(
                     "end_ts": 120.0,
                     "title": "示例 Period",
                     "teaching_goal": "验证 viewer 渲染层的基础数据流。",
+                    "period_summary": (
+                        "这一段先介绍 viewer 需要消费的最小 period 数据，再说明为什么这些字段足以支撑页面渲染。"
+                        if include_period_summary
+                        else ""
+                    ),
                     "topic_tags": ["viewer", "test"],
                     "boundary_reason": "测试数据。",
                     "confidence": 0.9,
@@ -295,6 +305,18 @@ def _write_sample_material(
             "section_count": 1,
         },
     }
+    if include_course_overview:
+        material_payload["course_overview"] = {
+            "content": (
+                "学习目标：理解自由度。\n"
+                "整体路线图：先看定义，再看例子。\n"
+                "核心概念：自由度。\n"
+                "重点难点：区分自由度和样本数量。\n"
+                "前置知识：基础统计。"
+            ),
+            "source_period_ids": ["period_001"],
+            "generated_at": "2026-01-01T00:00:00+00:00",
+        }
     if include_explanation_layer:
         material_payload["raw_material_explanation_layer"] = {
             "periods": [
@@ -369,6 +391,8 @@ def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
     assert response.status_code == 200
     payload = response.json()
     assert payload["material_key"] == "sample_course"
+    assert payload["capabilities"]["question"] is True
+    assert payload["course_overview"]["content"].startswith("学习目标")
     assert payload["periods"][0]["period_id"] == "period_001"
     assert payload["periods"][0]["slides"][0]["slide_id"] == "slide_0001"
     assert payload["periods"][0]["slides"][0]["slide_instance_id"].startswith(
@@ -395,6 +419,20 @@ def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
     assert payload["periods"][0]["interactive_blocks"] == []
 
 
+def test_get_viewer_material_allows_historical_material_without_course_overview(
+    tmp_path: Path,
+) -> None:
+    """历史材料缺少课程梗概时 viewer 仍应可读取。"""
+
+    _write_sample_material(tmp_path, include_course_overview=False)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    assert response.json()["course_overview"] is None
+
+
 def test_get_viewer_material_includes_period_metadata_metrics(tmp_path: Path) -> None:
     """材料详情接口应把 period metadata/metrics 一并返回给 viewer。"""
 
@@ -413,6 +451,32 @@ def test_get_viewer_material_includes_period_metadata_metrics(tmp_path: Path) ->
         "text_count_method": "plain_text_mixed_units_v1",
         "duration_estimation_method": "fixed_rate_plain_text_mixed_units_v1",
     }
+
+
+def test_get_viewer_material_includes_period_summary(tmp_path: Path) -> None:
+    """材料详情接口应把当前 period 摘要一并返回给 viewer。"""
+
+    _write_sample_material(tmp_path, include_period_summary=True)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    assert response.json()["periods"][0]["period_summary"].startswith("这一段先介绍 viewer")
+
+
+def test_get_viewer_material_allows_historical_material_without_period_summary(
+    tmp_path: Path,
+) -> None:
+    """历史产物缺少 period 摘要时 viewer 应返回兼容空值。"""
+
+    _write_sample_material(tmp_path, include_period_summary=False)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    assert response.json()["periods"][0]["period_summary"] == ""
 
 
 def test_get_viewer_material_includes_structured_faq_citation_source(tmp_path: Path) -> None:
@@ -600,3 +664,124 @@ def test_get_asset_serves_project_file(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     assert response.content == b"fake-image"
+
+
+def _build_question_service(tmp_path: Path) -> LearnerProfileService:
+    """构造 webapp API 测试用画像服务。"""
+
+    material_service = create_webapp(
+        artifacts_dir=tmp_path / "artifacts",
+        project_root=tmp_path,
+    ).state.material_service
+
+    def _answer(record, snapshot):
+        """返回固定问题解答。"""
+
+        return f"回答：{record.question_text}"
+
+    def _analysis(record, snapshot):
+        """返回固定问题分析。"""
+
+        return QuestionAnalysis(
+            question_id=record.question_id,
+            material_key=record.material_key,
+            material_id=record.material_id,
+            material_fingerprint=record.material_fingerprint,
+            status="completed",
+            involved_knowledge_points=["自由度"],
+            possible_blockers=["可能不知道独立变量。"],
+            missing_knowledge=["变量独立性"],
+            suggested_direction="先给例子。",
+            summary="用户可能卡在自由度定义。",
+        )
+
+    def _profile(analyses):
+        """返回固定画像摘要。"""
+
+        return "当前用户可能需要更多自由度例子。"
+
+    return LearnerProfileService(
+        material_service=material_service,
+        storage=SystemBFileStorage(tmp_path / "artifacts" / "system_b"),
+        answer_generator=_answer,
+        analysis_generator=_analysis,
+        profile_generator=_profile,
+    )
+
+
+def test_submit_question_returns_answer_without_profile_and_updates_profile(
+    tmp_path: Path,
+) -> None:
+    """提交问题接口应同步返回解答且不返回画像，画像由后台任务更新。"""
+
+    _write_sample_material(tmp_path)
+    service = _build_question_service(tmp_path)
+    client = TestClient(
+        create_webapp(
+            artifacts_dir=tmp_path / "artifacts",
+            project_root=tmp_path,
+            learner_profile_service=service,
+        )
+    )
+
+    response = client.post(
+        "/api/questions",
+        json={
+            "material_key": "sample_course",
+            "question_text": "什么是自由度？",
+            "anchor": {
+                "anchor_type": "fragment",
+                "period_id": "period_001",
+                "section_id": "section_period_001_001",
+                "cite_id": "F0001",
+            },
+            "selected_text": "自由度",
+            "context_excerpt": "这里在解释自由度。",
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["question_id"]
+    assert payload["answer"]["status"] == "answered"
+    assert payload["answer"]["content"] == "回答：什么是自由度？"
+    assert "profile" not in payload
+    assert service.storage.get_question(payload["question_id"]) is not None
+
+    profile_response = client.get("/api/materials/sample_course/learner-profile")
+    assert profile_response.status_code == 200
+    profile_payload = profile_response.json()
+    assert profile_payload["summary"] == "当前用户可能需要更多自由度例子。"
+    assert profile_payload["evidence_question_ids"] == [payload["question_id"]]
+
+
+def test_get_learner_profile_returns_empty_payload_when_profile_missing(tmp_path: Path) -> None:
+    """当前材料版本还没有画像时，读取接口应返回空画像响应而不是报错。"""
+
+    _write_sample_material(tmp_path)
+    service = _build_question_service(tmp_path)
+    client = TestClient(
+        create_webapp(
+            artifacts_dir=tmp_path / "artifacts",
+            project_root=tmp_path,
+            learner_profile_service=service,
+        )
+    )
+
+    response = client.get("/api/materials/sample_course/learner-profile")
+
+    assert response.status_code == 200
+    assert response.json()["summary"] is None
+    assert response.json()["evidence_question_ids"] == []
+
+
+def test_system_b_does_not_register_direct_http_routes(tmp_path: Path) -> None:
+    """system_b 不应直接向前端暴露 HTTP 路由。"""
+
+    _write_sample_material(tmp_path)
+    app = create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path)
+
+    paths = {route.path for route in app.routes}
+
+    assert "/api/questions" in paths
+    assert not any(path.startswith("/system_b") for path in paths)

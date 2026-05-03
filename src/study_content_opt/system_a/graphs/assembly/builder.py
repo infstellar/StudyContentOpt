@@ -14,6 +14,8 @@ from langgraph.graph import END, START, StateGraph
 from study_content_opt.config import AppSettings
 from study_content_opt.system_a.graphs.assembly.nodes import (
     build_content_core,
+    build_course_overview_layer,
+    build_period_summary_layer,
     build_raw_material_explanation_layer,
     compose_fragments,
     execute_strategies,
@@ -33,6 +35,14 @@ def build_assembly_subgraph(settings: AppSettings):
             (
                 "build_content_core",
                 bind_node(build_content_core, settings),
+            ),
+            (
+                "build_period_summary_layer",
+                bind_node(build_period_summary_layer, settings),
+            ),
+            (
+                "build_course_overview_layer",
+                bind_node(build_course_overview_layer, settings),
             ),
             (
                 "build_raw_material_explanation_layer",

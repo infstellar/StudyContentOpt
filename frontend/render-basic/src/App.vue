@@ -9,14 +9,17 @@
 
 import { computed, onMounted, ref } from "vue";
 
-import { fetchMaterialSummaries, fetchViewerMaterial } from "./api";
+import { fetchMaterialSummaries, fetchViewerMaterial, submitQuestion } from "./api";
 import MarkdownContent from "./components/MarkdownContent.vue";
 import QuizInteractiveBlock from "./components/QuizInteractiveBlock.vue";
 import SlideTextContent from "./components/SlideTextContent.vue";
 import type {
+  SubmitQuestionPayload,
   ViewerCitationSlideSource,
+  ViewerCitationSource,
   ViewerMaterial,
   ViewerMaterialSummary,
+  ViewerSection,
   ViewerSlide,
 } from "./types";
 
@@ -31,6 +34,16 @@ const loading = ref(false);
 const errorMessage = ref("");
 const readerFontSizePx = ref(16);
 const readerFontSizeInput = ref("16");
+const questionComposer = ref<{
+  anchor: SubmitQuestionPayload["anchor"];
+  contextExcerpt: string | null;
+  selectedText: string | null;
+  targetLabel: string;
+} | null>(null);
+const questionText = ref("");
+const questionSubmitting = ref(false);
+const questionStatusMessage = ref("");
+const questionAnswer = ref("");
 
 const readerFontSizeValue = computed(() => `${readerFontSizePx.value}px`);
 
@@ -80,6 +93,7 @@ async function loadMaterial(materialKey: string): Promise<void> {
   try {
     const material = await fetchViewerMaterial(materialKey);
     currentMaterial.value = material;
+    closeQuestionComposer();
     selectedMaterialKey.value = materialKey;
     activePeriodId.value = material.periods[0]?.period_id ?? "";
     selectedSlideInstanceId.value = material.periods[0]?.slides[0]?.slide_instance_id ?? "";
@@ -162,6 +176,138 @@ function openCitationSlidePreview(slide: ViewerCitationSlideSource): void {
       anchor_type: "slide",
     },
   });
+}
+
+/**
+ * 作用：
+ *   截取适合随问题一起提交的上下文片段，避免前端发送完整正文。
+ *
+ * 调用场景：
+ *   section 和 cite 提问入口在打开提问面板前调用。
+ */
+function buildContextExcerpt(source: string): string {
+  const normalized = source.replace(/\s+/g, " ").trim();
+  if (normalized.length <= 500) {
+    return normalized;
+  }
+  return `${normalized.slice(0, 497).trim()}...`;
+}
+
+/**
+ * 作用：
+ *   读取当前浏览器选中文本，作为可选问题上下文。
+ *
+ * 调用场景：
+ *   用户从 section 或 cite 详情中发起提问时调用。
+ */
+function getSelectedText(): string | null {
+  const selectedText = window.getSelection()?.toString().trim();
+  return selectedText || null;
+}
+
+/**
+ * 作用：
+ *   打开 section 级提问面板，并记录 section 交互上下文。
+ *
+ * 调用场景：
+ *   用户点击任意正文 section 的提问按钮时调用。
+ */
+function openSectionQuestion(section: ViewerSection): void {
+  questionComposer.value = {
+    anchor: {
+      anchor_type: "section",
+      period_id: section.interaction_context.period_id,
+      section_id: section.interaction_context.section_id,
+    },
+    contextExcerpt: buildContextExcerpt(section.content),
+    selectedText: getSelectedText(),
+    targetLabel: section.content_type || section.section_id,
+  };
+  questionText.value = "";
+  questionStatusMessage.value = "";
+  questionAnswer.value = "";
+}
+
+/**
+ * 作用：
+ *   打开 cite/fragment 来源级提问面板，同时保留所属 section 锚点。
+ *
+ * 调用场景：
+ *   MarkdownContent 中的 cite 详情提问按钮触发后调用。
+ */
+function openCitationQuestion(section: ViewerSection, source: ViewerCitationSource): void {
+  questionComposer.value = {
+    anchor: {
+      anchor_type: "fragment",
+      period_id: section.interaction_context.period_id,
+      section_id: section.interaction_context.section_id,
+      cite_id: source.cite_id,
+      fragment_source_id: source.cite_id,
+    },
+    contextExcerpt: buildContextExcerpt(source.full_text || source.preview_text),
+    selectedText: getSelectedText(),
+    targetLabel: source.category_label
+      ? `${source.category_label} ${source.cite_id}`
+      : source.cite_id,
+  };
+  questionText.value = "";
+  questionStatusMessage.value = "";
+  questionAnswer.value = "";
+}
+
+/**
+ * 作用：
+ *   关闭轻量提问面板并清理本次状态。
+ *
+ * 调用场景：
+ *   用户取消提问或切换材料时调用。
+ */
+function closeQuestionComposer(): void {
+  questionComposer.value = null;
+  questionText.value = "";
+  questionSubmitting.value = false;
+  questionStatusMessage.value = "";
+  questionAnswer.value = "";
+}
+
+/**
+ * 作用：
+ *   提交当前提问面板中的问题，并显示本次同步解答状态。
+ *
+ * 调用场景：
+ *   用户在提问面板点击提交时调用。
+ */
+async function submitActiveQuestion(): Promise<void> {
+  if (!currentMaterial.value || !questionComposer.value) {
+    return;
+  }
+  const trimmedQuestion = questionText.value.trim();
+  if (!trimmedQuestion) {
+    questionStatusMessage.value = "请输入问题。";
+    return;
+  }
+  questionSubmitting.value = true;
+  questionStatusMessage.value = "";
+  questionAnswer.value = "";
+  try {
+    const response = await submitQuestion({
+      material_key: currentMaterial.value.material_key,
+      question_text: trimmedQuestion,
+      anchor: questionComposer.value.anchor,
+      selected_text: questionComposer.value.selectedText,
+      context_excerpt: questionComposer.value.contextExcerpt,
+    });
+    if (response.answer.status === "answered") {
+      questionStatusMessage.value = "已提交";
+      questionAnswer.value = response.answer.content;
+    } else {
+      questionStatusMessage.value = response.answer.error_message || "解答失败。";
+    }
+  } catch (error) {
+    questionStatusMessage.value = error instanceof Error ? error.message : "提交失败。";
+  } finally {
+    questionSubmitting.value = false;
+  }
 }
 
 /**
@@ -437,12 +583,22 @@ onMounted(() => {
               <span class="section-chip strategy-chip">
                 source_strategies: {{ joinDebugValues(section.source_strategies) }}
               </span>
+              <button
+                v-if="currentMaterial.capabilities.question"
+                type="button"
+                class="section-question-button"
+                data-testid="section-question-button"
+                @click="openSectionQuestion(section)"
+              >
+                提问
+              </button>
             </div>
             <MarkdownContent
               :content="section.content"
               :content-with-cite="section.content_with_cite"
               :citation-sources="section.citation_sources"
               @open-citation-slide-preview="openCitationSlidePreview"
+              @ask-citation-question="openCitationQuestion(section, $event)"
             />
           </div>
         </section>
@@ -491,6 +647,15 @@ onMounted(() => {
                   <span class="section-chip strategy-chip">
                     source_strategies: {{ joinDebugValues(section.source_strategies) }}
                   </span>
+                  <button
+                    v-if="currentMaterial.capabilities.question"
+                    type="button"
+                    class="section-question-button"
+                    data-testid="section-question-button"
+                    @click.prevent="openSectionQuestion(section)"
+                  >
+                    提问
+                  </button>
                 </span>
               </summary>
               <MarkdownContent
@@ -498,6 +663,7 @@ onMounted(() => {
                 :content-with-cite="section.content_with_cite"
                 :citation-sources="section.citation_sources"
                 @open-citation-slide-preview="openCitationSlidePreview"
+                @ask-citation-question="openCitationQuestion(section, $event)"
               />
             </details>
           </div>
@@ -529,12 +695,22 @@ onMounted(() => {
               <span class="section-chip strategy-chip">
                 source_strategies: {{ joinDebugValues(section.source_strategies) }}
               </span>
+              <button
+                v-if="currentMaterial.capabilities.question"
+                type="button"
+                class="section-question-button"
+                data-testid="section-question-button"
+                @click="openSectionQuestion(section)"
+              >
+                提问
+              </button>
             </div>
             <MarkdownContent
               :content="section.content"
               :content-with-cite="section.content_with_cite"
               :citation-sources="section.citation_sources"
               @open-citation-slide-preview="openCitationSlidePreview"
+              @ask-citation-question="openCitationQuestion(section, $event)"
             />
           </div>
         </section>
@@ -542,6 +718,41 @@ onMounted(() => {
     </main>
 
     <aside class="right-panel">
+      <div v-if="questionComposer" class="panel-block question-panel">
+        <div class="panel-header">
+          <p class="panel-label">Question</p>
+          <button class="panel-toggle" @click="closeQuestionComposer">关闭</button>
+        </div>
+        <p class="question-target">{{ questionComposer.targetLabel }}</p>
+        <textarea
+          v-model="questionText"
+          class="question-textarea"
+          data-testid="question-textarea"
+          rows="4"
+        ></textarea>
+        <button
+          type="button"
+          class="question-submit-button"
+          data-testid="question-submit-button"
+          :disabled="questionSubmitting"
+          @click="submitActiveQuestion"
+        >
+          {{ questionSubmitting ? "提交中" : "提交" }}
+        </button>
+        <p v-if="questionStatusMessage" class="question-status">{{ questionStatusMessage }}</p>
+        <p v-if="questionAnswer" class="question-answer">{{ questionAnswer }}</p>
+      </div>
+
+      <div v-if="activePeriod" class="panel-block">
+        <p class="panel-label">Period Summary</p>
+        <div class="period-summary-block">
+          <p v-if="activePeriod.period_summary" class="period-summary-text">
+            {{ activePeriod.period_summary }}
+          </p>
+          <p v-else class="meta-note">当前产物尚未提供 period 摘要。</p>
+        </div>
+      </div>
+
       <div v-if="activePeriod" class="panel-block">
         <p class="panel-label">Period Metadata</p>
         <dl class="meta-list">
