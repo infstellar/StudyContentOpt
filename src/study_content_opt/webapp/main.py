@@ -11,29 +11,39 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import BackgroundTasks, FastAPI, Query
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-from study_content_opt.webapp import PROJECT_ROOT
+from study_content_opt.config import AppSettings
 from study_content_opt.system_b.models import QuestionAnchor, QuestionSubmissionRequest
 from study_content_opt.system_b.service import LearnerProfileService
+from study_content_opt.webapp import PROJECT_ROOT
 from study_content_opt.webapp.models import (
+    ConversationDetailResponse,
+    ConversationMessageResponse,
+    ConversationSummaryResponse,
     LearnerProfileResponse,
     QuestionAnswerResponse,
+    QuestionAnchorDTO,
     SubmitQuestionRequest,
     SubmitQuestionResponse,
     ViewerMaterial,
     ViewerMaterialSummary,
+    ViewerTextPolishingRequest,
+    ViewerTextPolishingResponse,
 )
 from study_content_opt.webapp.service import ArtifactMaterialService
+from study_content_opt.webapp.text_polishing import ViewerTextPolishingService
 
 
 def create_webapp(
     *,
     artifacts_dir: Path | None = None,
     project_root: Path | None = None,
+    settings: AppSettings | None = None,
     learner_profile_service: LearnerProfileService | None = None,
+    text_polishing_service: ViewerTextPolishingService | None = None,
 ) -> FastAPI:
     """创建渲染层 FastAPI 应用。
 
@@ -42,7 +52,7 @@ def create_webapp(
         返回一个可直接运行的 FastAPI 实例。
 
     关键输入输出：
-        输入为可选的产物目录和仓库根目录；
+        输入为可选的产物目录、仓库根目录和运行配置；
         输出为配置完成的 FastAPI 应用。
 
     调用场景：
@@ -50,19 +60,26 @@ def create_webapp(
     """
 
     resolved_project_root = (project_root or PROJECT_ROOT).resolve()
+    resolved_settings = settings or AppSettings()
     resolved_artifacts_dir = (artifacts_dir or resolved_project_root / "artifacts").resolve()
     material_service = ArtifactMaterialService(
         artifacts_dir=resolved_artifacts_dir,
         project_root=resolved_project_root,
+        settings=resolved_settings,
     )
     system_b_service = learner_profile_service or LearnerProfileService.create_default(
         material_service=material_service,
         data_dir=resolved_artifacts_dir / "system_b",
+        settings=resolved_settings,
+    )
+    viewer_text_polishing_service = text_polishing_service or ViewerTextPolishingService(
+        settings=resolved_settings
     )
 
     app = FastAPI(title="Study Content Opt Viewer API", version="0.1.0")
     app.state.material_service = material_service
     app.state.learner_profile_service = system_b_service
+    app.state.text_polishing_service = viewer_text_polishing_service
     app.add_middleware(
         CORSMiddleware,
         # 这里采用本地开发优先的全开放 CORS 策略，
@@ -159,22 +176,6 @@ def create_webapp(
             evidence_question_ids=list(profile.evidence_question_ids),
         )
 
-    @app.get("/api/materials/{material_key:path}", response_model=ViewerMaterial)
-    def get_viewer_material(material_key: str) -> ViewerMaterial:
-        """返回单个材料的 viewer 详情。
-
-        作用：
-            提供阅读页真正消费的主数据结构。
-
-        关键输入输出：
-            输入为材料 key；输出 `ViewerMaterial`。
-
-        调用场景：
-            前端打开某个学习材料时调用。
-        """
-
-        return material_service.load_viewer_material(material_key)
-
     @app.post("/api/questions", response_model=SubmitQuestionResponse)
     def submit_question(
         request: SubmitQuestionRequest,
@@ -196,6 +197,7 @@ def create_webapp(
             QuestionSubmissionRequest(
                 material_key=request.material_key,
                 question_text=request.question_text,
+                conversation_id=request.conversation_id,
                 anchor=QuestionAnchor.model_validate(request.anchor.model_dump()),
                 selected_text=request.selected_text,
                 context_excerpt=request.context_excerpt,
@@ -206,6 +208,7 @@ def create_webapp(
             result.question_id,
         )
         return SubmitQuestionResponse(
+            conversation_id=result.conversation_id,
             question_id=result.question_id,
             answer=QuestionAnswerResponse(
                 status=result.answer.status,
@@ -213,6 +216,103 @@ def create_webapp(
                 error_message=result.answer.error_message,
             ),
         )
+
+    @app.get(
+        "/api/materials/{material_key:path}/sections/{section_id:path}/question-conversation",
+        response_model=ConversationSummaryResponse | None,
+    )
+    def get_section_question_conversation(
+        material_key: str,
+        section_id: str,
+    ) -> ConversationSummaryResponse | None:
+        """读取 section 当前唯一历史会话摘要。"""
+
+        material_fingerprint = system_b_service.get_material_fingerprint(material_key)
+        conversation = system_b_service.get_section_conversation(
+            material_key=material_key,
+            section_id=section_id,
+            material_fingerprint=material_fingerprint,
+        )
+        if conversation is None:
+            return None
+        return ConversationSummaryResponse(
+            conversation_id=conversation.conversation_id,
+            material_key=conversation.material_key,
+            material_id=conversation.material_id,
+            material_fingerprint=conversation.material_fingerprint,
+            message_count=conversation.message_count,
+            created_at=conversation.created_at,
+            updated_at=conversation.updated_at,
+            anchor=QuestionAnchorDTO.model_validate(conversation.anchor.model_dump()),
+        )
+
+    @app.get(
+        "/api/question-conversations/{conversation_id:path}",
+        response_model=ConversationDetailResponse,
+    )
+    def get_question_conversation(conversation_id: str) -> ConversationDetailResponse:
+        """读取单个会话的完整详情。"""
+
+        detail = system_b_service.get_conversation_detail(conversation_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail="conversation not found")
+        return ConversationDetailResponse(
+            conversation_id=detail.conversation.conversation_id,
+            material_key=detail.conversation.material_key,
+            material_id=detail.conversation.material_id,
+            material_fingerprint=detail.conversation.material_fingerprint,
+            message_count=detail.conversation.message_count,
+            created_at=detail.conversation.created_at,
+            updated_at=detail.conversation.updated_at,
+            anchor=QuestionAnchorDTO.model_validate(detail.conversation.anchor.model_dump()),
+            messages=[
+                ConversationMessageResponse(
+                    message_id=message.message_id,
+                    question_id=message.question_id,
+                    answer_id=message.answer_id,
+                    role=message.role,
+                    message_order=message.message_order,
+                    content=message.content,
+                    answer_status=message.answer_status,
+                    created_at=message.created_at,
+                )
+                for message in detail.messages
+            ],
+        )
+
+    @app.get("/api/materials/{material_key:path}", response_model=ViewerMaterial)
+    def get_viewer_material(material_key: str) -> ViewerMaterial:
+        """返回单个材料的 viewer 详情。
+
+        作用：
+            提供阅读页真正消费的主数据结构。
+
+        关键输入输出：
+            输入为材料 key；输出 `ViewerMaterial`。
+
+        调用场景：
+            前端打开某个学习材料时调用。
+        """
+
+        return material_service.load_viewer_material(material_key)
+
+    @app.post("/api/text-polish", response_model=ViewerTextPolishingResponse)
+    def polish_viewer_text(
+        request: ViewerTextPolishingRequest,
+    ) -> ViewerTextPolishingResponse:
+        """执行 viewer 侧按需文本润色。
+
+        作用：
+            接收前端发来的 section 或 fragment 原文，返回润色后的展示文本或安全错误结构。
+
+        关键输入输出：
+            输入为目标身份、原文和原文 hash；输出统一的润色响应 DTO。
+
+        调用场景：
+            前端在单目标润色或全局润色阅读模式下按需调用。
+        """
+
+        return viewer_text_polishing_service.polish_text(request)
 
     @app.get("/api/assets")
     def get_asset(path: str = Query(..., description="项目根目录内的相对资源路径")) -> FileResponse:

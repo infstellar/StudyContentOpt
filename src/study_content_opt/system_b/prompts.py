@@ -9,7 +9,12 @@
 
 from __future__ import annotations
 
-from study_content_opt.system_b.models import QuestionAnalysis, QuestionContextSnapshot, QuestionRecord
+from study_content_opt.system_b.models import (
+    ConversationDetail,
+    QuestionAnalysis,
+    QuestionContextSnapshot,
+    QuestionRecord,
+)
 
 
 def format_snapshot_context(snapshot: QuestionContextSnapshot) -> str:
@@ -46,7 +51,20 @@ def format_snapshot_context(snapshot: QuestionContextSnapshot) -> str:
     )
 
 
-def build_question_answer_prompt(record: QuestionRecord) -> str:
+def format_conversation_history(conversation_detail: ConversationDetail) -> str:
+    """把完整会话历史格式化为 LLM 可读文本。"""
+
+    if not conversation_detail.messages:
+        return "无历史消息。"
+    lines = []
+    for message in conversation_detail.messages:
+        lines.append(
+            f"{message.message_order}. {message.role}: {message.content}"
+        )
+    return "\n".join(lines)
+
+
+def build_question_answer_prompt(record: QuestionRecord, conversation_detail: ConversationDetail) -> str:
     """构造同步问题解答 prompt。
 
     作用：
@@ -63,6 +81,7 @@ def build_question_answer_prompt(record: QuestionRecord) -> str:
         "你是学习材料中的答疑助手。请只基于下面的课程梗概和材料上下文，"
         "回答用户当前问题；如果上下文不足，请明确说明还缺什么信息。\n\n"
         f"{format_snapshot_context(record.context_snapshot)}\n\n"
+        f"## 当前会话完整历史\n{format_conversation_history(conversation_detail)}\n\n"
         f"## 用户问题\n{record.question_text}"
     )
 

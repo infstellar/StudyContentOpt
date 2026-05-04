@@ -183,13 +183,14 @@ def webapp(
 
     import uvicorn
 
+    settings = AppSettings()
     resolved_artifacts_dir = artifacts_dir or Path("artifacts")
     console.print(
         f"Starting viewer API on http://{host}:{port} "
         f"(artifacts: {resolved_artifacts_dir})"
     )
     uvicorn.run(
-        create_webapp(artifacts_dir=resolved_artifacts_dir),
+        create_webapp(artifacts_dir=resolved_artifacts_dir, settings=settings),
         host=host,
         port=port,
     )

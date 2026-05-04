@@ -12,7 +12,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from study_content_opt.system_b.models import (
+    ConversationDetail,
     LearnerProfile,
     QuestionAnalysis,
     QuestionAnchor,
@@ -122,7 +125,7 @@ def _build_service(
 ) -> LearnerProfileService:
     """构造带可控生成器的画像服务实例。"""
 
-    def _answer(record, snapshot):
+    def _answer(record, snapshot, conversation_detail):
         """返回可识别的同步问题解答。"""
 
         return f"基于{snapshot.title}回答：{record.question_text}"
@@ -194,6 +197,7 @@ def test_answer_question_saves_record_and_snapshot_before_returning_answer(
 
     saved = service.storage.get_question(result.question_id)
     assert saved is not None
+    assert result.conversation_id
     assert result.answer.status == "answered"
     assert "基于版本一回答" in result.answer.content
     assert not hasattr(result, "profile")
@@ -202,6 +206,17 @@ def test_answer_question_saves_record_and_snapshot_before_returning_answer(
     assert saved.context_snapshot.citation_source is not None
     assert saved.context_snapshot.citation_source.full_text.startswith("引用全文")
     assert saved.selected_text == "自由度"
+    assert saved.conversation_id == result.conversation_id
+    assert saved.conversation_message_order == 1
+    conversation = service.storage.get_conversation(result.conversation_id)
+    assert conversation is not None
+    assert conversation.anchor.section_id == "section_001"
+    assert conversation.message_count == 2
+    detail = service.get_conversation_detail(result.conversation_id)
+    assert isinstance(detail, ConversationDetail)
+    assert [message.role for message in detail.messages] == ["user", "assistant"]
+    assert detail.messages[0].content == "什么是自由度？"
+    assert "基于版本一回答" in detail.messages[1].content
 
 
 def test_background_analysis_uses_frozen_snapshot_and_updates_profile(
@@ -241,12 +256,146 @@ def test_background_analysis_uses_frozen_snapshot_and_updates_profile(
     )
 
 
+def test_answer_question_reuses_single_section_conversation_and_keeps_full_history(
+    tmp_path: Path,
+) -> None:
+    """同一 section 连续提问时应复用唯一会话，并向回答生成器注入完整历史。"""
+
+    material_service = _MutableMaterialService()
+    received_history_lengths: list[int] = []
+
+    def _answer(record, snapshot, conversation_detail):
+        """记录历史消息长度，便于验证完整历史已经进入回答链路。"""
+
+        received_history_lengths.append(len(conversation_detail.messages))
+        return (
+            f"历史消息数：{len(conversation_detail.messages)}；"
+            f"最后问题：{record.question_text}"
+        )
+
+    service = LearnerProfileService(
+        material_service=material_service,
+        storage=SystemBFileStorage(tmp_path / "system_b"),
+        answer_generator=_answer,
+    )
+
+    first = service.answer_question(
+        QuestionSubmissionRequest(
+            material_key="sample_course",
+            question_text="第一问是什么？",
+            anchor=QuestionAnchor(
+                anchor_type="section",
+                period_id="period_001",
+                section_id="section_001",
+            ),
+        )
+    )
+    second = service.answer_question(
+        QuestionSubmissionRequest(
+            material_key="sample_course",
+            question_text="第二问接着追问。",
+            conversation_id=first.conversation_id,
+            anchor=QuestionAnchor(
+                anchor_type="section",
+                period_id="period_001",
+                section_id="section_001",
+            ),
+        )
+    )
+
+    assert second.conversation_id == first.conversation_id
+    assert received_history_lengths == [1, 3]
+    detail = service.get_conversation_detail(first.conversation_id)
+    assert detail is not None
+    assert [message.content for message in detail.messages] == [
+        "第一问是什么？",
+        "历史消息数：1；最后问题：第一问是什么？",
+        "第二问接着追问。",
+        "历史消息数：3；最后问题：第二问接着追问。",
+    ]
+    assert service.storage.get_question(second.question_id).conversation_message_order == 3
+
+
+def test_answer_question_without_conversation_id_reuses_existing_section_conversation(
+    tmp_path: Path,
+) -> None:
+    """未显式传入 conversation_id 时，应按同 section 唯一会话自动复用。"""
+
+    material_service = _MutableMaterialService()
+    service = _build_service(tmp_path, material_service)
+
+    first = service.answer_question(
+        QuestionSubmissionRequest(
+            material_key="sample_course",
+            question_text="第一次提问",
+            anchor=QuestionAnchor(
+                anchor_type="section",
+                period_id="period_001",
+                section_id="section_001",
+            ),
+        )
+    )
+    second = service.answer_question(
+        QuestionSubmissionRequest(
+            material_key="sample_course",
+            question_text="第二次提问",
+            anchor=QuestionAnchor(
+                anchor_type="section",
+                period_id="period_001",
+                section_id="section_001",
+            ),
+        )
+    )
+
+    assert second.conversation_id == first.conversation_id
+    assert service.get_section_conversation(
+        material_key="sample_course",
+        section_id="section_001",
+    ) is not None
+
+
+def test_answer_question_rejects_cross_fingerprint_conversation_append(
+    tmp_path: Path,
+) -> None:
+    """材料版本变化后，不应继续向旧版本会话追加追问。"""
+
+    material_service = _MutableMaterialService()
+    service = _build_service(tmp_path, material_service)
+    first = service.answer_question(
+        QuestionSubmissionRequest(
+            material_key="sample_course",
+            question_text="第一版里的问题",
+            anchor=QuestionAnchor(
+                anchor_type="section",
+                period_id="period_001",
+                section_id="section_001",
+            ),
+        )
+    )
+
+    material_service.switch_to_second_version()
+
+    with pytest.raises(ValueError, match="material fingerprint"):
+        service.answer_question(
+            QuestionSubmissionRequest(
+                material_key="sample_course",
+                question_text="新版里继续追问",
+                conversation_id=first.conversation_id,
+                anchor=QuestionAnchor(
+                    anchor_type="section",
+                    period_id="period_001",
+                    section_id="section_001",
+                ),
+            )
+        )
+
+
 def test_answer_failure_still_preserves_question_record(tmp_path: Path) -> None:
     """同步解答失败时仍应保留原始问题和上下文快照。"""
 
     material_service = _MutableMaterialService()
 
-    def _failing_answer(record, snapshot):
+    def _failing_answer(record, snapshot, conversation_detail):
         """模拟解答模型失败。"""
 
         raise RuntimeError("answer failed")
@@ -267,3 +416,4 @@ def test_answer_failure_still_preserves_question_record(tmp_path: Path) -> None:
 
     assert result.answer.status == "failed"
     assert service.storage.get_question(result.question_id) is not None
+    assert service.get_conversation_detail(result.conversation_id) is not None

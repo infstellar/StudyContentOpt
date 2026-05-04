@@ -335,6 +335,123 @@ describe("MarkdownContent cite companion", () => {
     expect(document.body.textContent).toContain("\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta");
   });
 
+  it("会为 cite 来源正文与解释正文标记独立的阅读字号语义 class", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content: "正文",
+        contentWithCite: "正文[cite:F2001]",
+        citationSources: [
+          {
+            cite_id: "F2001",
+            strategy_name: "statement",
+            source_tag: "exposition",
+            content_type: "正文讲解",
+            preview_text: "证据预览",
+            full_text: "这里是来源正文。",
+            source_subtitle_ids: ["sub_0201"],
+            source_slide_ids: ["slide_0201"],
+            source_subtitles: [
+              {
+                subtitle_id: "sub_0201",
+                start_ts: 0,
+                end_ts: 6,
+                text: "字幕原文",
+                explanation: "字幕解释",
+                omission_reason: null,
+              },
+            ],
+            source_slides: [
+              {
+                slide_id: "slide_0201",
+                page_index: 1,
+                image_url: null,
+                vlm_summary: "slide 解释",
+                extracted_text: "slide 原文",
+                visual_entities: [],
+                formula_notes: ["公式解释"],
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    await flushPromises();
+    await wrapper.get("[data-cite-token='true']").trigger("click");
+    await flushPromises();
+
+    expect(document.body.querySelector(".inline-cite-modal-markdown")).not.toBeNull();
+    expect(
+      document.body
+        .querySelector(".inline-cite-modal-markdown")
+        ?.classList.contains("reader-body-content")
+    ).toBe(true);
+
+    const explanationBlocks = document.body.querySelectorAll(
+      ".inline-cite-evidence-markdown.reader-explanation-content"
+    );
+    expect(explanationBlocks.length).toBeGreaterThanOrEqual(3);
+    expect(
+      document.body.querySelector(".inline-cite-panel-close")?.classList.contains(
+        "reader-body-content"
+      )
+    ).toBe(false);
+  });
+
+  it("会让 cite 来源正文和解释正文不被固定字号样式覆盖", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content: "正文",
+        contentWithCite: "正文[cite:F2002]",
+        citationSources: [
+          {
+            cite_id: "F2002",
+            strategy_name: "statement",
+            source_tag: "exposition",
+            content_type: "正文讲解",
+            preview_text: "证据预览",
+            full_text: "这里是来源正文。",
+            source_subtitle_ids: ["sub_0202"],
+            source_slide_ids: ["slide_0202"],
+            source_subtitles: [
+              {
+                subtitle_id: "sub_0202",
+                start_ts: 0,
+                end_ts: 6,
+                text: "字幕原文",
+                explanation: "字幕解释",
+                omission_reason: null,
+              },
+            ],
+            source_slides: [
+              {
+                slide_id: "slide_0202",
+                page_index: 1,
+                image_url: null,
+                vlm_summary: "slide 解释",
+                extracted_text: "slide 原文",
+                visual_entities: [],
+                formula_notes: ["公式解释"],
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    await flushPromises();
+    await wrapper.get("[data-cite-token='true']").trigger("click");
+    await flushPromises();
+
+    const modalMarkdown = document.body.querySelector(".inline-cite-modal-markdown");
+    const evidenceMarkdown = document.body.querySelector(".inline-cite-evidence-markdown");
+
+    expect(modalMarkdown?.getAttribute("style")).toBeNull();
+    expect(evidenceMarkdown?.getAttribute("style")).toBeNull();
+  });
+
   it("会在 cite PPT 证据缺少图片时回退为 text-only 卡片", async () => {
     const wrapper = mount(MarkdownContent, {
       attachTo: document.body,

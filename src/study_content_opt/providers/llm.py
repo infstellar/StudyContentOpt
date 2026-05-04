@@ -37,6 +37,7 @@ class ResolvedModelRoute:
     model: str
     base_url: str | None = None
     credential_source: str = "primary"
+    use_responses_api: bool | None = None
 
 
 def _normalize_provider_name(provider_name: str | None) -> str:
@@ -61,24 +62,22 @@ def _normalize_provider_name(provider_name: str | None) -> str:
 
 
 def _normalize_credential_source(credential_source: str | None) -> str:
-    """把路由凭证来源归一化到主/备两种稳定标识。
+    """把路由凭证来源归一化到稳定标识。
 
     作用：
         兼容 route chain 配置里可能出现的空值或大小写差异，
-        让 provider 层、缓存层和日志层都基于同一组枚举判断主路由与 fallback 路由。
+        让 provider 层、缓存层和日志层都基于同一组标识判断不同凭证池。
 
     关键输入输出：
         输入为原始凭证来源字符串；
-        输出为 `primary` 或 `fallback`。
+        输出为归一化后的凭证来源名称；空值默认回退到 `primary`。
 
     调用场景：
         解析 `LLMOperationOverride` 与构造 `ResolvedModelRoute` 时调用。
     """
 
     normalized = (credential_source or "primary").strip().lower()
-    if normalized == "fallback":
-        return "fallback"
-    return "primary"
+    return normalized or "primary"
 
 
 def _looks_like_gemini_model(model_name: str | None) -> bool:
@@ -139,6 +138,8 @@ def _resolve_default_base_url(
 
     if provider == "google_genai":
         return settings.google_base_url or settings.openai_base_url
+    if provider == "openai" and credential_source == "viewer_text_polishing":
+        return settings.viewer_text_polishing_base_url or settings.openai_base_url
     if provider == "openai" and credential_source == "fallback":
         # fallback URL 未单独配置时，保守复用主路由地址，避免把“是否启用 fallback”
         # 与“是否已经补齐全部环境变量”强绑定在一起。
@@ -160,6 +161,8 @@ def _resolve_openai_api_key(settings: AppSettings, *, route: ResolvedModelRoute)
         `ChatOpenAI` 与原生 `OpenAI` 客户端构造前调用。
     """
 
+    if route.credential_source == "viewer_text_polishing":
+        return settings.viewer_text_polishing_api_key or settings.openai_api_key
     if route.credential_source == "fallback":
         return settings.openai_fallback_api_key or settings.openai_api_key
     return settings.openai_api_key
@@ -244,6 +247,7 @@ def _build_route_from_override(
         model=model,
         base_url=base_url,
         credential_source=credential_source,
+        use_responses_api=override.use_responses_api,
     )
 
 
@@ -313,6 +317,7 @@ def resolve_model_routes(
                     credential_source="primary",
                 ),
                 credential_source="primary",
+                use_responses_api=None,
             )
         ]
 
@@ -326,6 +331,7 @@ def resolve_model_routes(
                 credential_source="primary",
             ),
             credential_source="primary",
+            use_responses_api=None,
         )
     ]
 
@@ -401,7 +407,10 @@ def _build_openai_chat_model(
         `build_text_model()` 和 `build_vision_model()` 在路由到 openai provider 时调用。
     """
 
-    openai_extra_options = _build_openai_extra_options(settings)
+    openai_extra_options = _build_openai_extra_options_for_route(
+        settings,
+        route=route,
+    )
     return ChatOpenAI(
         model=route.model,
         api_key=_resolve_openai_api_key(settings, route=route),
@@ -470,6 +479,34 @@ def _build_openai_extra_options(settings: AppSettings) -> dict[str, Any]:
     }
     if settings.llm_openai_output_version:
         options["output_version"] = settings.llm_openai_output_version
+    return options
+
+
+def _build_openai_extra_options_for_route(
+    settings: AppSettings,
+    *,
+    route: ResolvedModelRoute,
+) -> dict[str, Any]:
+    """根据路由覆写 OpenAI 客户端附加参数。
+
+    作用：
+        允许个别 OpenAI-compatible 路由关闭 Responses API，
+        同时不影响项目其他默认仍走 Responses API 的调用。
+
+    关键输入输出：
+        输入为全局配置和已解析路由；
+        输出为可直接传给 `ChatOpenAI` 的附加关键字参数。
+
+    调用场景：
+        `_build_openai_chat_model()` 在创建 OpenAI-compatible 客户端前调用。
+    """
+
+    options = _build_openai_extra_options(settings)
+    if route.use_responses_api is None:
+        return options
+    options["use_responses_api"] = route.use_responses_api
+    if not route.use_responses_api:
+        options.pop("output_version", None)
     return options
 
 
@@ -576,6 +613,56 @@ def build_text_model(
         operation_name=operation_name,
         route_override=route_override,
     )
+
+
+def extract_text_response_content(response: Any) -> str:
+    """从聊天模型响应中提取纯文本正文。
+
+    作用：
+        兼容 LangChain/OpenAI-compatible 返回的字符串、消息对象和分段内容列表，
+        为不需要结构化 schema 的轻量文本调用提供统一提取逻辑。
+
+    关键输入输出：
+        输入为 `model.invoke(...)` 的原始返回值；
+        输出为拼接后的纯文本字符串。
+
+    调用场景：
+        viewer 文本润色、system_b 自由文本生成等非结构化文本调用会复用该函数。
+    """
+
+    content = getattr(response, "content", response)
+    if isinstance(content, list):
+        return "\n".join(str(item) for item in content)
+    return str(content)
+
+
+def invoke_text_model(
+    settings: AppSettings,
+    *,
+    prompt: str,
+    operation_name: str | None = None,
+    route_override: ResolvedModelRoute | None = None,
+) -> str:
+    """执行一次非结构化文本模型调用并返回纯文本。
+
+    作用：
+        为无需 schema 的简单文本任务提供统一入口，避免业务层重复处理
+        `build_text_model(...).invoke(...)` 与响应文本提取细节。
+
+    关键输入输出：
+        输入为配置、prompt 和可选 operation 路由信息；
+        输出为模型返回的纯文本字符串。
+
+    调用场景：
+        viewer 文本润色等轻量展示层改写任务调用。
+    """
+
+    model = build_text_model(
+        settings,
+        operation_name=operation_name,
+        route_override=route_override,
+    )
+    return extract_text_response_content(model.invoke(prompt))
 
 
 def build_vision_model(

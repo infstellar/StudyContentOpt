@@ -8,6 +8,9 @@
 """
 
 from study_content_opt.system_b.models import (
+    ConversationDetail,
+    ConversationMessage,
+    ConversationRecord,
     LearnerProfile,
     QuestionAnalysis,
     QuestionAnswer,
@@ -23,6 +26,9 @@ from study_content_opt.system_b.storage import SystemBFileStorage
 __all__ = [
     "LearnerProfile",
     "LearnerProfileService",
+    "ConversationDetail",
+    "ConversationMessage",
+    "ConversationRecord",
     "QuestionAnalysis",
     "QuestionAnswer",
     "QuestionAnchor",

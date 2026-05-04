@@ -1072,6 +1072,66 @@ def test_resolve_model_routes_assigns_fallback_credentials_and_base_url(monkeypa
     assert captured_client_kwargs["base_url"] == "https://fallback-gateway.example/v1"
 
 
+def test_resolve_model_route_supports_viewer_text_polishing_dedicated_credentials(
+    monkeypatch,
+) -> None:
+    """viewer 文本润色应可绑定独立凭证池，而不是复用 fallback。"""
+
+    captured_chat_kwargs: dict[str, object] = {}
+
+    class _CapturedChatOpenAI:
+        """记录 ChatOpenAI 初始化参数。"""
+
+        def __init__(self, **kwargs) -> None:
+            """保存参数供断言使用。"""
+
+            captured_chat_kwargs.update(kwargs)
+
+    monkeypatch.setattr("study_content_opt.providers.llm.ChatOpenAI", _CapturedChatOpenAI)
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        openai_api_key="primary-key",
+        openai_base_url="https://primary-gateway.example/v1",
+        openai_fallback_api_key="fallback-key",
+        openai_fallback_base_url="https://fallback-gateway.example/v1",
+        viewer_text_polishing_api_key="viewer-polish-key",
+        viewer_text_polishing_base_url="https://deepseek.example/v1",
+        llm_operation_overrides={
+            "viewer_text_polishing": {
+                "provider": "openai",
+                "model": "deepseek-v4-pro",
+                "credential_source": "viewer_text_polishing",
+                "use_responses_api": False,
+            }
+        },
+        _env_file=None,
+    )
+
+    route = resolve_model_route(
+        settings,
+        model_role="text",
+        operation_name="viewer_text_polishing",
+    )
+
+    assert route.credential_source == "viewer_text_polishing"
+    assert route.base_url == "https://deepseek.example/v1"
+    assert route.use_responses_api is False
+
+    model = build_text_model(
+        settings,
+        operation_name="viewer_text_polishing",
+        route_override=route,
+    )
+
+    assert isinstance(model, _CapturedChatOpenAI)
+    assert captured_chat_kwargs["api_key"] == "viewer-polish-key"
+    assert captured_chat_kwargs["base_url"] == "https://deepseek.example/v1"
+    assert captured_chat_kwargs["use_responses_api"] is False
+    assert "output_version" not in captured_chat_kwargs
+
+
 def test_request_bucket_identity_ignores_model_and_provider(tmp_path: Path) -> None:
     """request bucket identity 不应包含 provider 和 model 路由信息。"""
 

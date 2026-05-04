@@ -14,6 +14,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from study_content_opt.config import AppSettings
 from study_content_opt.system_b.models import QuestionAnalysis
 from study_content_opt.system_b.service import LearnerProfileService
 from study_content_opt.system_b.storage import SystemBFileStorage
@@ -235,7 +236,8 @@ def _write_sample_material(
                     "title": "示例 Period",
                     "teaching_goal": "验证 viewer 渲染层的基础数据流。",
                     "period_summary": (
-                        "这一段先介绍 viewer 需要消费的最小 period 数据，再说明为什么这些字段足以支撑页面渲染。"
+                        "这一段先介绍 viewer 需要消费的最小 period 数据，"
+                        "再说明为什么这些字段足以支撑页面渲染。"
                         if include_period_summary
                         else ""
                     ),
@@ -674,7 +676,7 @@ def _build_question_service(tmp_path: Path) -> LearnerProfileService:
         project_root=tmp_path,
     ).state.material_service
 
-    def _answer(record, snapshot):
+    def _answer(record, snapshot, conversation_detail):
         """返回固定问题解答。"""
 
         return f"回答：{record.question_text}"
@@ -742,6 +744,7 @@ def test_submit_question_returns_answer_without_profile_and_updates_profile(
 
     assert response.status_code == 200
     payload = response.json()
+    assert payload["conversation_id"]
     assert payload["question_id"]
     assert payload["answer"]["status"] == "answered"
     assert payload["answer"]["content"] == "回答：什么是自由度？"
@@ -753,6 +756,94 @@ def test_submit_question_returns_answer_without_profile_and_updates_profile(
     profile_payload = profile_response.json()
     assert profile_payload["summary"] == "当前用户可能需要更多自由度例子。"
     assert profile_payload["evidence_question_ids"] == [payload["question_id"]]
+
+
+def test_submit_question_reuses_same_section_conversation_and_returns_detail(
+    tmp_path: Path,
+) -> None:
+    """同一 section 连续提问时，接口应复用单会话并返回完整历史详情。"""
+
+    _write_sample_material(tmp_path)
+    service = _build_question_service(tmp_path)
+    client = TestClient(
+        create_webapp(
+            artifacts_dir=tmp_path / "artifacts",
+            project_root=tmp_path,
+            learner_profile_service=service,
+        )
+    )
+
+    first = client.post(
+        "/api/questions",
+        json={
+            "material_key": "sample_course",
+            "question_text": "第一问是什么？",
+            "anchor": {
+                "anchor_type": "section",
+                "period_id": "period_001",
+                "section_id": "section_period_001_001",
+            },
+        },
+    )
+    second = client.post(
+        "/api/questions",
+        json={
+            "material_key": "sample_course",
+            "question_text": "第二问继续追问。",
+            "anchor": {
+                "anchor_type": "section",
+                "period_id": "period_001",
+                "section_id": "section_period_001_001",
+            },
+        },
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json()["conversation_id"] == first.json()["conversation_id"]
+
+    section_conversation_response = client.get(
+        "/api/materials/sample_course/sections/section_period_001_001/question-conversation"
+    )
+    assert section_conversation_response.status_code == 200
+    section_conversation_payload = section_conversation_response.json()
+    assert section_conversation_payload["conversation_id"] == first.json()["conversation_id"]
+    assert section_conversation_payload["message_count"] == 4
+    assert section_conversation_payload["anchor"]["section_id"] == "section_period_001_001"
+
+    detail_response = client.get(
+        f"/api/question-conversations/{first.json()['conversation_id']}"
+    )
+    assert detail_response.status_code == 200
+    detail_payload = detail_response.json()
+    assert [message["role"] for message in detail_payload["messages"]] == [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    assert detail_payload["messages"][2]["content"] == "第二问继续追问。"
+
+
+def test_get_section_question_conversation_returns_null_when_missing(tmp_path: Path) -> None:
+    """section 尚未有会话时，历史读取接口应返回空结果。"""
+
+    _write_sample_material(tmp_path)
+    service = _build_question_service(tmp_path)
+    client = TestClient(
+        create_webapp(
+            artifacts_dir=tmp_path / "artifacts",
+            project_root=tmp_path,
+            learner_profile_service=service,
+        )
+    )
+
+    response = client.get(
+        "/api/materials/sample_course/sections/section_period_001_001/question-conversation"
+    )
+
+    assert response.status_code == 200
+    assert response.json() is None
 
 
 def test_get_learner_profile_returns_empty_payload_when_profile_missing(tmp_path: Path) -> None:
@@ -785,3 +876,18 @@ def test_system_b_does_not_register_direct_http_routes(tmp_path: Path) -> None:
 
     assert "/api/questions" in paths
     assert not any(path.startswith("/system_b") for path in paths)
+
+
+def test_default_system_b_service_receives_webapp_settings(tmp_path: Path) -> None:
+    """默认 system_b 服务应复用 webapp 启动时解析的 LLM 配置。"""
+
+    _write_sample_material(tmp_path)
+    settings = AppSettings(llm_model="test-model", _env_file=None)
+
+    app = create_webapp(
+        artifacts_dir=tmp_path / "artifacts",
+        project_root=tmp_path,
+        settings=settings,
+    )
+
+    assert app.state.learner_profile_service.settings is settings

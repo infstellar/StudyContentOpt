@@ -29,6 +29,8 @@ class ViewerCapabilities(BaseModel):
     question: bool = False
     feedback: bool = False
     annotation: bool = False
+    text_polishing: bool = False
+    text_polishing_min_length: int = 0
 
 
 class InteractionContext(BaseModel):
@@ -431,6 +433,7 @@ class SubmitQuestionRequest(BaseModel):
 
     material_key: str
     question_text: str
+    conversation_id: str | None = None
     anchor: QuestionAnchorDTO = Field(
         default_factory=lambda: QuestionAnchorDTO(anchor_type="material")
     )
@@ -463,8 +466,70 @@ class SubmitQuestionResponse(BaseModel):
         webapp `POST /api/questions` 的 response model。
     """
 
+    conversation_id: str
     question_id: str
     answer: QuestionAnswerResponse
+
+
+class ConversationMessageResponse(BaseModel):
+    """会话消息响应 DTO。
+
+    作用：
+        返回 section 历史会话中的单条消息，供前端展示消息流和继续追问上下文。
+
+    调用场景：
+        会话详情读取接口返回该对象列表。
+    """
+
+    message_id: str
+    question_id: str
+    answer_id: str | None = None
+    role: Literal["user", "assistant"]
+    message_order: int
+    content: str
+    answer_status: Literal["answered", "failed"] | None = None
+    created_at: str
+
+
+class ConversationSummaryResponse(BaseModel):
+    """section 单会话摘要响应 DTO。
+
+    作用：
+        返回 section 旁打开历史会话入口所需的最小元数据。
+
+    调用场景：
+        按 section 读取当前唯一会话接口返回该对象。
+    """
+
+    conversation_id: str
+    material_key: str
+    material_id: str
+    material_fingerprint: str
+    message_count: int
+    created_at: str
+    updated_at: str
+    anchor: QuestionAnchorDTO
+
+
+class ConversationDetailResponse(BaseModel):
+    """完整会话详情响应 DTO。
+
+    作用：
+        返回会话元数据和按顺序排列的消息流，供前端会话面板回读历史。
+
+    调用场景：
+        按 `conversation_id` 读取会话详情接口返回该对象。
+    """
+
+    conversation_id: str
+    material_key: str
+    material_id: str
+    material_fingerprint: str
+    message_count: int
+    created_at: str
+    updated_at: str
+    anchor: QuestionAnchorDTO
+    messages: list[ConversationMessageResponse] = Field(default_factory=list)
 
 
 class LearnerProfileResponse(BaseModel):
@@ -483,3 +548,41 @@ class LearnerProfileResponse(BaseModel):
     summary: str | None = None
     updated_at: str | None = None
     evidence_question_ids: list[str] = Field(default_factory=list)
+
+
+class ViewerTextPolishingRequest(BaseModel):
+    """viewer 文本润色请求 DTO。
+
+    作用：
+        接收前端发来的按需润色请求，只包含目标身份和当前展示原文，
+        不与原始学习材料产物做写回耦合。
+
+    调用场景：
+        `POST /api/text-polish` 请求体使用该对象。
+    """
+
+    target_type: Literal["section", "fragment", "period_summary"]
+    target_id: str
+    source_text: str
+    source_hash: str
+
+
+class ViewerTextPolishingResponse(BaseModel):
+    """viewer 文本润色响应 DTO。
+
+    作用：
+        返回润色成功结果或可安全回退原文的失败状态，
+        让前端无需区分网络错误与业务级跳过逻辑。
+
+    调用场景：
+        `POST /api/text-polish` 的响应体使用该对象。
+    """
+
+    target_type: Literal["section", "fragment", "period_summary"]
+    target_id: str
+    source_hash: str
+    status: Literal["success", "error"]
+    polished_text: str | None = None
+    cache_hit: bool = False
+    error_code: Literal["disabled", "empty_text", "text_too_short", "model_error"] | None = None
+    error_message: str | None = None

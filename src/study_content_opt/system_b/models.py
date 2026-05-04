@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 AnchorType = Literal["material", "section", "fragment", "cite", "slide", "interactive_block"]
 AnswerStatus = Literal["answered", "failed"]
 AnalysisStatus = Literal["pending", "completed", "failed"]
+ConversationMessageRole = Literal["user", "assistant"]
 
 
 def _now_iso() -> str:
@@ -169,6 +170,8 @@ class QuestionRecord(BaseModel):
     material_key: str
     material_id: str
     material_fingerprint: str
+    conversation_id: str | None = None
+    conversation_message_order: int | None = None
     question_text: str
     anchor: QuestionAnchor
     selected_text: str | None = None
@@ -198,6 +201,7 @@ class QuestionSubmissionRequest(BaseModel):
 
     material_key: str
     question_text: str
+    conversation_id: str | None = None
     anchor: QuestionAnchor = Field(default_factory=lambda: QuestionAnchor(anchor_type="material"))
     selected_text: str | None = None
     context_excerpt: str | None = None
@@ -229,6 +233,91 @@ class QuestionAnswer(BaseModel):
     content: str = ""
     error_message: str | None = None
     created_at: str = Field(default_factory=_now_iso)
+
+
+class ConversationRecord(BaseModel):
+    """section 级连续问答会话元数据。
+
+    作用：
+        表示某个材料版本下、某个 section 当前唯一可追加会话的聚合外壳。
+
+    核心字段含义：
+        `conversation_id` 是稳定主键；`material_key`、`material_fingerprint`
+        和 `anchor.section_id` 共同限定单会话边界；`message_count` 表示当前消息条数。
+
+    调用场景：
+        `LearnerProfileService.answer_question()` 创建或复用会话时保存，
+        webapp 按 section 或 conversation_id 读取历史时复用该对象。
+    """
+
+    conversation_id: str = Field(default_factory=lambda: _new_id("conversation"))
+    created_at: str = Field(default_factory=_now_iso)
+    updated_at: str = Field(default_factory=_now_iso)
+    material_key: str
+    material_id: str
+    material_fingerprint: str
+    anchor: QuestionAnchor
+    message_count: int = 0
+
+    @field_validator("material_key", "material_id", "material_fingerprint")
+    @classmethod
+    def require_non_blank_conversation_identity(cls, value: str) -> str:
+        """校验会话身份字段必须非空。"""
+
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("required conversation field must not be blank.")
+        return stripped
+
+
+class ConversationMessage(BaseModel):
+    """会话中的单条消息记录。
+
+    作用：
+        保存连续问答里的用户消息或助手消息，供历史回读和 prompt 构造复用。
+
+    核心字段含义：
+        `message_order` 表示会话内稳定顺序；`question_id` 用于把消息追溯回问题证据；
+        `answer_id` 与 `answer_status` 只在助手消息上出现。
+
+    调用场景：
+        问题提交成功后先写 user 消息，再写 assistant 消息；读取会话详情时按序返回。
+    """
+
+    message_id: str = Field(default_factory=lambda: _new_id("message"))
+    conversation_id: str
+    question_id: str
+    answer_id: str | None = None
+    role: ConversationMessageRole
+    message_order: int
+    content: str
+    answer_status: AnswerStatus | None = None
+    created_at: str = Field(default_factory=_now_iso)
+
+    @field_validator("conversation_id", "question_id", "content")
+    @classmethod
+    def require_non_blank_message_text(cls, value: str) -> str:
+        """校验消息身份字段和正文必须非空。"""
+
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("required conversation message field must not be blank.")
+        return stripped
+
+
+class ConversationDetail(BaseModel):
+    """完整会话详情对象。
+
+    作用：
+        聚合会话元数据和按顺序排列的消息流，供 webapp 历史读取和回答 prompt 注入。
+
+    调用场景：
+        `SystemBFileStorage.get_conversation_detail()` 和
+        `LearnerProfileService.get_conversation_detail()` 返回该对象。
+    """
+
+    conversation: ConversationRecord
+    messages: list[ConversationMessage] = Field(default_factory=list)
 
 
 class QuestionAnalysis(BaseModel):
@@ -317,5 +406,6 @@ class SubmitQuestionResult(BaseModel):
     """
 
     question_id: str
+    conversation_id: str
     record: QuestionRecord
     answer: QuestionAnswer

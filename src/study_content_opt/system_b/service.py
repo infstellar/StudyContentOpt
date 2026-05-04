@@ -21,6 +21,9 @@ from loguru import logger
 from study_content_opt.config import AppSettings
 from study_content_opt.providers.llm import build_text_model
 from study_content_opt.system_b.models import (
+    ConversationDetail,
+    ConversationMessage,
+    ConversationRecord,
     LearnerProfile,
     QuestionAnalysis,
     QuestionAnswer,
@@ -45,7 +48,10 @@ from study_content_opt.webapp.models import (
     ViewerSection,
 )
 
-AnswerGenerator = Callable[[QuestionRecord, QuestionContextSnapshot], str | QuestionAnswer]
+AnswerGenerator = Callable[
+    [QuestionRecord, QuestionContextSnapshot, ConversationDetail],
+    str | QuestionAnswer
+]
 AnalysisGenerator = Callable[[QuestionRecord, QuestionContextSnapshot], str | QuestionAnalysis]
 ProfileGenerator = Callable[[list[QuestionAnalysis]], str | LearnerProfile]
 
@@ -148,10 +154,14 @@ class LearnerProfileService:
         """
 
         snapshot = self.build_context_snapshot(request)
+        conversation = self._resolve_conversation(request=request, snapshot=snapshot)
+        next_user_message_order = conversation.message_count + 1
         record = QuestionRecord(
             material_key=snapshot.material_key,
             material_id=snapshot.material_id,
             material_fingerprint=snapshot.material_fingerprint,
+            conversation_id=conversation.conversation_id,
+            conversation_message_order=next_user_message_order,
             question_text=request.question_text,
             anchor=request.anchor,
             selected_text=request.selected_text,
@@ -159,9 +169,21 @@ class LearnerProfileService:
             context_snapshot=snapshot,
         )
         self.storage.append_question(record)
+        self.storage.append_conversation_message(
+            ConversationMessage(
+                conversation_id=conversation.conversation_id,
+                question_id=record.question_id,
+                role="user",
+                message_order=next_user_message_order,
+                content=record.question_text,
+            )
+        )
+        answer_input_detail = self.get_conversation_detail(conversation.conversation_id)
+        if answer_input_detail is None:
+            raise ValueError("conversation detail should exist after appending user message.")
 
         try:
-            answer = self._generate_answer(record, snapshot)
+            answer = self._generate_answer(record, snapshot, answer_input_detail)
         except Exception as error:
             logger.exception("Question answer generation failed", question_id=record.question_id)
             answer = QuestionAnswer(
@@ -169,8 +191,31 @@ class LearnerProfileService:
                 status="failed",
                 error_message=str(error),
             )
+        self.storage.append_conversation_message(
+            ConversationMessage(
+                conversation_id=conversation.conversation_id,
+                question_id=record.question_id,
+                answer_id=answer.answer_id,
+                role="assistant",
+                message_order=next_user_message_order + 1,
+                content=answer.content or (answer.error_message or "未生成回答。"),
+                answer_status=answer.status,
+            )
+        )
+        persisted_conversation = ConversationRecord(
+            conversation_id=conversation.conversation_id,
+            created_at=conversation.created_at,
+            updated_at=answer.created_at,
+            material_key=conversation.material_key,
+            material_id=conversation.material_id,
+            material_fingerprint=conversation.material_fingerprint,
+            anchor=conversation.anchor,
+            message_count=next_user_message_order + 1,
+        )
+        self.storage.append_conversation(persisted_conversation)
         return SubmitQuestionResult(
             question_id=record.question_id,
+            conversation_id=conversation.conversation_id,
             record=record,
             answer=answer,
         )
@@ -287,18 +332,40 @@ class LearnerProfileService:
 
         return compute_material_fingerprint(self.material_service.load_raw_material(material_key))
 
+    def get_section_conversation(
+        self,
+        *,
+        material_key: str,
+        section_id: str,
+        material_fingerprint: str | None = None,
+    ) -> ConversationRecord | None:
+        """读取某个 section 当前唯一会话。"""
+
+        resolved_fingerprint = material_fingerprint or self.get_material_fingerprint(material_key)
+        return self.storage.get_section_conversation(
+            material_key=material_key,
+            material_fingerprint=resolved_fingerprint,
+            section_id=section_id,
+        )
+
+    def get_conversation_detail(self, conversation_id: str) -> ConversationDetail | None:
+        """读取单个会话的完整详情。"""
+
+        return self.storage.get_conversation_detail(conversation_id)
+
     def _generate_answer(
         self,
         record: QuestionRecord,
         snapshot: QuestionContextSnapshot,
+        conversation_detail: ConversationDetail,
     ) -> QuestionAnswer:
         """执行同步问题解答生成。"""
 
         if self.answer_generator is not None:
-            generated = self.answer_generator(record, snapshot)
+            generated = self.answer_generator(record, snapshot, conversation_detail)
         else:
             generated = self._invoke_llm_text(
-                build_question_answer_prompt(record),
+                build_question_answer_prompt(record, conversation_detail),
                 operation_name="system_b_answer_question",
             )
         if isinstance(generated, QuestionAnswer):
@@ -308,6 +375,40 @@ class LearnerProfileService:
             status="answered",
             content=str(generated).strip(),
         )
+
+    def _resolve_conversation(
+        self,
+        *,
+        request: QuestionSubmissionRequest,
+        snapshot: QuestionContextSnapshot,
+    ) -> ConversationRecord:
+        """根据请求和材料指纹定位或创建当前会话。"""
+
+        if request.conversation_id:
+            existing = self.storage.get_conversation(request.conversation_id)
+            if existing is None:
+                raise ValueError("conversation_id does not exist.")
+            if existing.material_fingerprint != snapshot.material_fingerprint:
+                raise ValueError("conversation material fingerprint does not match current material fingerprint.")
+            return existing
+        section_id = request.anchor.section_id
+        if section_id:
+            existing = self.storage.get_section_conversation(
+                material_key=snapshot.material_key,
+                material_fingerprint=snapshot.material_fingerprint,
+                section_id=section_id,
+            )
+            if existing is not None:
+                return existing
+        created = ConversationRecord(
+            material_key=snapshot.material_key,
+            material_id=snapshot.material_id,
+            material_fingerprint=snapshot.material_fingerprint,
+            anchor=request.anchor,
+            message_count=0,
+        )
+        self.storage.append_conversation(created)
+        return created
 
     def _generate_analysis(
         self,

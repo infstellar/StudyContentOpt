@@ -16,3 +16,4 @@ frontend/render-basic/dist/
 .claude/
 err.log
 error.log
+.playwright-mcp/

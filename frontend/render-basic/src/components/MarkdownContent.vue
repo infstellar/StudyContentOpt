@@ -16,14 +16,28 @@ import { typesetElement } from "../composables/useMathJax";
 import CitationFaqContent from "./CitationFaqContent.vue";
 import type { ViewerCitationSlideSource, ViewerCitationSource } from "../types";
 
+interface CitationTextPolishingState {
+  status: "idle" | "loading" | "success" | "error";
+  showPolished: boolean;
+  polishedText?: string | null;
+  errorMessage?: string | null;
+}
+
 const props = defineProps<{
   content: string;
   contentWithCite?: string | null;
   citationSources?: ViewerCitationSource[];
+  textPolishingEnabled?: boolean;
+  textPolishingMinLength?: number;
+  autoTextPolishingEnabled?: boolean;
+  citationPolishingStates?: Record<string, CitationTextPolishingState | undefined>;
 }>();
 const emit = defineEmits<{
   openCitationSlidePreview: [slide: ViewerCitationSlideSource];
   "ask-citation-question": [source: ViewerCitationSource];
+  "citation-opened": [source: ViewerCitationSource];
+  "citation-polish-ensure": [source: ViewerCitationSource];
+  "citation-polish-action": [source: ViewerCitationSource];
 }>();
 
 const containerRef = ref<HTMLElement | null>(null);
@@ -313,12 +327,30 @@ const activeFaqPayload = computed(() => {
   }
   return payload;
 });
-const activeCitationSourceHtml = computed(() => {
-  const markdownSource =
+const activeCitationPolishing = computed<CitationTextPolishingState | null>(() => {
+  const citeId = activeCitationSource.value?.cite_id;
+  if (!citeId) {
+    return null;
+  }
+  return props.citationPolishingStates?.[citeId] ?? null;
+});
+const activeCitationDisplayMarkdown = computed(() => {
+  const polishingState = activeCitationPolishing.value;
+  if (
+    polishingState?.status === "success" &&
+    polishingState.showPolished &&
+    polishingState.polishedText?.trim()
+  ) {
+    return polishingState.polishedText;
+  }
+  return (
     activeCitationSource.value?.full_text?.trim() ||
     activeCitationSource.value?.preview_text ||
-    "未找到该 cite 的来源详情。";
-  return renderMarkdownWithProtectedMath(markdownSource);
+    "未找到该 cite 的来源详情。"
+  );
+});
+const activeCitationSourceHtml = computed(() => {
+  return renderMarkdownWithProtectedMath(activeCitationDisplayMarkdown.value);
 });
 /**
  * 作用：
@@ -405,6 +437,61 @@ function askAboutActiveCitation(): void {
 
 /**
  * 作用：
+ *   判断当前固定打开的 cite 来源是否值得提供润色入口。
+ *
+ * 调用场景：
+ *   pinned cite modal 渲染润色按钮和自动触发全局模式时调用。
+ */
+const canPolishActiveCitation = computed(() => {
+  if (!props.textPolishingEnabled || !activeCitationSource.value) {
+    return false;
+  }
+  const minLength = props.textPolishingMinLength ?? 0;
+  return countMeaningfulTextLength(activeCitationSource.value.full_text) >= minLength;
+});
+
+/**
+ * 作用：
+ *   统一生成 cite 来源局部显示切换按钮文案，避免模板层散落判断逻辑。
+ *
+ * 调用场景：
+ *   pinned cite modal 的原文 / 润色版切换按钮使用。
+ */
+const activeCitationPolishButtonLabel = computed(() => {
+  const polishingState = activeCitationPolishing.value;
+  if (polishingState?.status === "success") {
+    return polishingState.showPolished ? "看原文" : "看润色版";
+  }
+  return "看润色版";
+});
+
+/**
+ * 作用：
+ *   判断当前固定打开的 cite 来源是否已经具备局部显示切换能力。
+ *
+ * 调用场景：
+ *   pinned cite modal 渲染原文 / 润色版切换按钮前调用。
+ */
+const canToggleActiveCitationPolishingDisplay = computed(() => {
+  return activeCitationPolishing.value?.status === "success";
+});
+
+/**
+ * 作用：
+ *   返回 cite 来源润色失败时可直接展示的错误文本。
+ *
+ * 调用场景：
+ *   pinned cite modal 在请求失败后显示轻量回退提示。
+ */
+const activeCitationPolishErrorMessage = computed(() => {
+  if (activeCitationPolishing.value?.status !== "error") {
+    return "";
+  }
+  return activeCitationPolishing.value.errorMessage || "润色失败，已保留原文。";
+});
+
+/**
+ * 作用：
  *   判断某个事件目标是否仍位于 cite token 或面板内部，用于避免无意抖动关闭。
  *
  * 关键输入输出：
@@ -486,6 +573,10 @@ function pinCitationSource(citeId: string, anchorElement: HTMLElement): void {
   hoveredCiteId.value = null;
   panelMode.value = "pinned";
   updatePanelPosition(anchorElement);
+  const source = citationSourceLookup.value[citeId];
+  if (source) {
+    emit("citation-opened", source);
+  }
 }
 
 /**
@@ -618,6 +709,45 @@ function handleViewportChange(): void {
   }
 }
 
+/**
+ * 作用：
+ *   统计去掉空白后的有效字符数，用于前端最小长度阈值判断。
+ *
+ * 调用场景：
+ *   cite 来源润色入口和全局模式自动触发前调用。
+ */
+function countMeaningfulTextLength(sourceText: string): number {
+  return sourceText.replace(/\s+/g, "").length;
+}
+
+/**
+ * 作用：
+ *   将当前固定打开的 cite 来源显示切换动作上抛给外层页面。
+ *
+ * 调用场景：
+ *   用户点击 pinned cite modal 的原文 / 润色版切换按钮时调用。
+ */
+function requestActiveCitationPolishing(): void {
+  if (!activeCitationSource.value) {
+    return;
+  }
+  emit("citation-polish-action", activeCitationSource.value);
+}
+
+/**
+ * 作用：
+ *   在自动润色开启且 cite 详情处于固定打开状态时，请求外层 ensure 当前来源已润色。
+ *
+ * 调用场景：
+ *   cite 详情首次打开，或用户重新开启自动润色时调用。
+ */
+function ensureActiveCitationPolishing(): void {
+  if (!activeCitationSource.value || !canPolishActiveCitation.value) {
+    return;
+  }
+  emit("citation-polish-ensure", activeCitationSource.value);
+}
+
 watch(
   [renderedHtml, activeCitationSourceHtml, panelMode],
   async () => {
@@ -632,6 +762,16 @@ watch(
   () => props.contentWithCite,
   () => {
     closeCitationPanel();
+  }
+);
+
+watch(
+  [() => props.autoTextPolishingEnabled, activeCitationSource, panelMode],
+  ([isEnabled, source, currentPanelMode]) => {
+    if (!isEnabled || currentPanelMode !== "pinned" || !source || !canPolishActiveCitation.value) {
+      return;
+    }
+    ensureActiveCitationPolishing();
   }
 );
 
@@ -653,7 +793,7 @@ onUnmounted(() => {
 <template>
   <article
     ref="containerRef"
-    class="markdown-content"
+    class="markdown-content reader-body-content"
     v-html="renderedHtml"
     @mouseover="handleArticleMouseOver"
     @mouseout="handleArticleMouseOut"
@@ -729,6 +869,15 @@ onUnmounted(() => {
           </div>
           <div class="inline-cite-modal-actions">
             <button
+              v-if="canToggleActiveCitationPolishingDisplay"
+              type="button"
+              class="inline-cite-panel-close"
+              data-testid="citation-polish-button"
+              @click="requestActiveCitationPolishing"
+            >
+              {{ activeCitationPolishButtonLabel }}
+            </button>
+            <button
               v-if="activeCitationSource"
               type="button"
               class="inline-cite-panel-close"
@@ -757,10 +906,16 @@ onUnmounted(() => {
             <div class="inline-cite-evidence-layout">
               <section class="inline-cite-source-block">
                 <span class="inline-cite-evidence-section-label">来源正文</span>
+                <p
+                  v-if="activeCitationPolishErrorMessage"
+                  class="inline-cite-evidence-note"
+                >
+                  {{ activeCitationPolishErrorMessage }}
+                </p>
                 <CitationFaqContent v-if="activeFaqPayload" :payload="activeFaqPayload" />
                 <article
                   v-else
-                  class="markdown-content inline-cite-modal-markdown"
+                  class="markdown-content reader-body-content inline-cite-modal-markdown"
                   v-html="activeCitationSourceHtml"
                 ></article>
               </section>
@@ -787,7 +942,7 @@ onUnmounted(() => {
                       <section class="inline-cite-evidence-group">
                         <span class="inline-cite-evidence-group-label">原始</span>
                         <div
-                          class="markdown-content inline-cite-evidence-markdown"
+                          class="markdown-content reader-body-content inline-cite-evidence-markdown"
                           v-html="renderEvidenceMarkdown(subtitle.text)"
                         ></div>
                       </section>
@@ -797,7 +952,7 @@ onUnmounted(() => {
                       >
                         <span class="inline-cite-evidence-group-label">解释</span>
                         <div
-                          class="markdown-content inline-cite-evidence-markdown"
+                          class="markdown-content reader-explanation-content inline-cite-evidence-markdown"
                           v-html="
                             renderEvidenceMarkdown(
                               subtitle.explanation ||
@@ -836,7 +991,7 @@ onUnmounted(() => {
                       <section v-if="slide.extracted_text" class="inline-cite-evidence-group">
                         <span class="inline-cite-evidence-group-label">原始</span>
                         <div
-                          class="markdown-content inline-cite-evidence-markdown"
+                          class="markdown-content reader-body-content inline-cite-evidence-markdown"
                           v-html="renderEvidenceMarkdown(slide.extracted_text)"
                         ></div>
                       </section>
@@ -851,7 +1006,7 @@ onUnmounted(() => {
                         <span class="inline-cite-evidence-group-label">解释</span>
                         <div
                           v-if="slide.vlm_summary"
-                          class="markdown-content inline-cite-evidence-markdown"
+                          class="markdown-content reader-explanation-content inline-cite-evidence-markdown"
                           v-html="renderEvidenceMarkdown(slide.vlm_summary)"
                         ></div>
                         <p
@@ -863,7 +1018,7 @@ onUnmounted(() => {
                         <div
                           v-for="(formulaNote, index) in slide.formula_notes"
                           :key="`${slide.slide_id}-formula-${index}`"
-                          class="markdown-content inline-cite-evidence-markdown"
+                          class="markdown-content reader-explanation-content inline-cite-evidence-markdown"
                           v-html="renderEvidenceMarkdown(formulaNote)"
                         ></div>
                       </section>

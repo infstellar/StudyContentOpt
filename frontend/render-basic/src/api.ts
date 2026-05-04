@@ -1,8 +1,12 @@
 import type {
+  QuestionConversationDetail,
+  QuestionConversationSummary,
   SubmitQuestionPayload,
   SubmitQuestionResponse,
   ViewerMaterial,
   ViewerMaterialSummary,
+  ViewerTextPolishingRequest,
+  ViewerTextPolishingResponse,
 } from "./types";
 
 /**
@@ -74,4 +78,48 @@ export function submitQuestion(
   payload: SubmitQuestionPayload
 ): Promise<SubmitQuestionResponse> {
   return postJson<SubmitQuestionResponse>("/api/questions", payload);
+}
+
+/**
+ * 作用：
+ *   读取某个 section 当前唯一历史会话摘要。
+ *
+ * 调用场景：
+ *   section 旁的历史会话入口打开前调用。
+ */
+export function fetchSectionQuestionConversation(
+  materialKey: string,
+  sectionId: string
+): Promise<QuestionConversationSummary | null> {
+  return requestJson<QuestionConversationSummary | null>(
+    `/api/materials/${materialKey}/sections/${sectionId}/question-conversation`
+  );
+}
+
+/**
+ * 作用：
+ *   读取单个会话的完整消息流。
+ *
+ * 调用场景：
+ *   前端需要在右侧面板回读历史消息并继续追问时调用。
+ */
+export function fetchQuestionConversationDetail(
+  conversationId: string
+): Promise<QuestionConversationDetail> {
+  return requestJson<QuestionConversationDetail>(
+    `/api/question-conversations/${conversationId}`
+  );
+}
+
+/**
+ * 作用：
+ *   请求后端对当前 viewer 可见文本执行一次按需润色。
+ *
+ * 调用场景：
+ *   section / cite 来源的单目标润色和全局润色阅读模式都会调用。
+ */
+export function requestTextPolishing(
+  payload: ViewerTextPolishingRequest
+): Promise<ViewerTextPolishingResponse> {
+  return postJson<ViewerTextPolishingResponse>("/api/text-polish", payload);
 }

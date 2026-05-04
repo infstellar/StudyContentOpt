@@ -17,6 +17,7 @@ from urllib.parse import quote
 
 from fastapi import HTTPException, status
 
+from study_content_opt.config import AppSettings
 from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
     sanitize_markdown_text,
 )
@@ -91,7 +92,13 @@ class ArtifactMaterialService:
         FastAPI 应用启动后创建一个服务实例，并在每次请求中复用。
     """
 
-    def __init__(self, *, artifacts_dir: Path, project_root: Path) -> None:
+    def __init__(
+        self,
+        *,
+        artifacts_dir: Path,
+        project_root: Path,
+        settings: AppSettings,
+    ) -> None:
         """初始化产物读取服务。
 
         作用：
@@ -106,6 +113,7 @@ class ArtifactMaterialService:
 
         self.artifacts_dir = artifacts_dir.resolve()
         self.project_root = project_root.resolve()
+        self.settings = settings
 
     def list_materials(self) -> list[ViewerMaterialSummary]:
         """扫描可用学习材料列表。
@@ -235,7 +243,13 @@ class ArtifactMaterialService:
             material_key=material_key,
             material_id=learning_material.material_id,
             title=learning_material.title,
-            capabilities={"question": True, "feedback": False, "annotation": False},
+            capabilities={
+                "question": True,
+                "feedback": False,
+                "annotation": False,
+                "text_polishing": self.settings.viewer_text_polishing_enabled,
+                "text_polishing_min_length": self.settings.viewer_text_polishing_min_length,
+            },
             course_overview=(
                 ViewerCourseOverview.model_validate(
                     learning_material.course_overview.model_dump(mode="json")

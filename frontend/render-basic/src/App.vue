@@ -7,21 +7,53 @@
  *   前端应用启动后作为根组件挂载。
  */
 
-import { computed, onMounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 
-import { fetchMaterialSummaries, fetchViewerMaterial, submitQuestion } from "./api";
+import {
+  fetchQuestionConversationDetail,
+  fetchSectionQuestionConversation,
+  fetchMaterialSummaries,
+  fetchViewerMaterial,
+  requestTextPolishing,
+  submitQuestion,
+} from "./api";
 import MarkdownContent from "./components/MarkdownContent.vue";
 import QuizInteractiveBlock from "./components/QuizInteractiveBlock.vue";
 import SlideTextContent from "./components/SlideTextContent.vue";
 import type {
+  QuestionConversationDetail,
+  QuestionConversationMessage,
   SubmitQuestionPayload,
   ViewerCitationSlideSource,
   ViewerCitationSource,
   ViewerMaterial,
   ViewerMaterialSummary,
+  ViewerPeriod,
   ViewerSection,
   ViewerSlide,
+  ViewerTextPolishingResponse,
 } from "./types";
+
+type TextPolishingTargetType = "section" | "fragment" | "period_summary";
+
+interface TextPolishingTask {
+  key: string;
+  targetType: TextPolishingTargetType;
+  targetId: string;
+  sourceText: string;
+  sourceHash: string;
+}
+
+interface TextPolishingOverlayState {
+  targetType: TextPolishingTargetType;
+  targetId: string;
+  sourceHash: string;
+  status: "idle" | "loading" | "success" | "error";
+  polishedText: string | null;
+  errorMessage: string | null;
+  cacheHit: boolean;
+  showPolished: boolean;
+}
 
 const materials = ref<ViewerMaterialSummary[]>([]);
 const currentMaterial = ref<ViewerMaterial | null>(null);
@@ -36,6 +68,9 @@ const readerFontSizePx = ref(16);
 const readerFontSizeInput = ref("16");
 const questionComposer = ref<{
   anchor: SubmitQuestionPayload["anchor"];
+  conversationId: string | null;
+  conversationLoading: boolean;
+  messages: QuestionConversationMessage[];
   contextExcerpt: string | null;
   selectedText: string | null;
   targetLabel: string;
@@ -44,8 +79,58 @@ const questionText = ref("");
 const questionSubmitting = ref(false);
 const questionStatusMessage = ref("");
 const questionAnswer = ref("");
+const autoTextPolishingEnabled = ref(true);
+const textPolishingStateByKey = ref<Record<string, TextPolishingOverlayState>>({});
+const visibleSectionIds = ref<Record<string, boolean>>({});
+
+const sectionCardElementMap = new Map<string, HTMLElement>();
+const textPolishingTaskQueue: TextPolishingTask[] = [];
+const queuedTextPolishingKeys = new Set<string>();
+const inflightTextPolishingKeys = new Set<string>();
+const maxConcurrentTextPolishingRequests = 2;
+let activeTextPolishingRequests = 0;
+let sectionVisibilityObserver: IntersectionObserver | null = null;
 
 const readerFontSizeValue = computed(() => `${readerFontSizePx.value}px`);
+/**
+ * 作用：
+ *   把单一的正文字号状态扩展为多组阅读语义变量，供正文、摘要和解释区统一消费。
+ *
+ * 关键输入输出：
+ *   输入为当前生效的正文字号像素值；输出为根容器 style 绑定使用的 CSS 变量字典。
+ *
+ * 调用场景：
+ *   根容器渲染时调用，让各阅读区在不新增状态入口的前提下共享同一字号来源。
+ */
+const readerTypographyVariables = computed<Record<string, string>>(() => {
+  const summaryFontSizePx = Math.max(12, Math.round(readerFontSizePx.value * 0.94));
+  const explanationFontSizePx = Math.max(12, Math.round(readerFontSizePx.value * 0.96));
+  return {
+    "--reader-font-size": readerFontSizeValue.value,
+    "--reader-body-font-size": readerFontSizeValue.value,
+    "--reader-body-line-height": "1.75",
+    "--reader-summary-font-size": `${summaryFontSizePx}px`,
+    "--reader-summary-line-height": "1.68",
+    "--reader-explanation-font-size": `${explanationFontSizePx}px`,
+    "--reader-explanation-line-height": "1.65",
+  };
+});
+const textPolishingEnabled = computed(
+  () => currentMaterial.value?.capabilities.text_polishing ?? false
+);
+const textPolishingMinLength = computed(
+  () => currentMaterial.value?.capabilities.text_polishing_min_length ?? 0
+);
+const renderedSections = computed(() => {
+  if (!currentMaterial.value || !activePeriod.value) {
+    return [];
+  }
+  return [
+    ...currentMaterial.value.before_all_sections,
+    ...activePeriod.value.sections,
+    ...currentMaterial.value.after_all_sections,
+  ];
+});
 
 const activePeriod = computed(() => {
   if (!currentMaterial.value) {
@@ -57,6 +142,31 @@ const activePeriod = computed(() => {
     null
   );
 });
+
+/**
+ * 作用：
+ *   把阅读字号语义变量同步到文档根节点，确保 Teleport 到 `body` 的阅读弹层也能继承同一套字号配置。
+ *
+ * 关键输入输出：
+ *   输入为当前计算得到的 CSS 变量字典；输出为更新后的 `document.documentElement.style`。
+ *
+ * 调用场景：
+ *   正文字号初始化、用户修改字号以及组件卸载清理时调用。
+ */
+function syncReaderTypographyVariablesToDocument(
+  variables: Record<string, string> | null
+): void {
+  if (typeof document === "undefined") {
+    return;
+  }
+  for (const variableName of Object.keys(readerTypographyVariables.value)) {
+    if (variables) {
+      document.documentElement.style.setProperty(variableName, variables[variableName] ?? "");
+    } else {
+      document.documentElement.style.removeProperty(variableName);
+    }
+  }
+}
 
 /**
  * 作用：
@@ -93,6 +203,7 @@ async function loadMaterial(materialKey: string): Promise<void> {
   try {
     const material = await fetchViewerMaterial(materialKey);
     currentMaterial.value = material;
+    resetTextPolishingRuntimeState();
     closeQuestionComposer();
     selectedMaterialKey.value = materialKey;
     activePeriodId.value = material.periods[0]?.period_id ?? "";
@@ -219,6 +330,9 @@ function openSectionQuestion(section: ViewerSection): void {
       period_id: section.interaction_context.period_id,
       section_id: section.interaction_context.section_id,
     },
+    conversationId: null,
+    conversationLoading: false,
+    messages: [],
     contextExcerpt: buildContextExcerpt(section.content),
     selectedText: getSelectedText(),
     targetLabel: section.content_type || section.section_id,
@@ -244,6 +358,9 @@ function openCitationQuestion(section: ViewerSection, source: ViewerCitationSour
       cite_id: source.cite_id,
       fragment_source_id: source.cite_id,
     },
+    conversationId: null,
+    conversationLoading: false,
+    messages: [],
     contextExcerpt: buildContextExcerpt(source.full_text || source.preview_text),
     selectedText: getSelectedText(),
     targetLabel: source.category_label
@@ -253,6 +370,734 @@ function openCitationQuestion(section: ViewerSection, source: ViewerCitationSour
   questionText.value = "";
   questionStatusMessage.value = "";
   questionAnswer.value = "";
+}
+
+/**
+ * 作用：
+ *   打开某个 section 当前唯一历史会话，并在右侧面板回读完整消息流。
+ *
+ * 调用场景：
+ *   用户点击 section 旁的历史会话入口时调用。
+ */
+async function openSectionConversation(section: ViewerSection): Promise<void> {
+  if (!currentMaterial.value) {
+    return;
+  }
+  questionComposer.value = {
+    anchor: {
+      anchor_type: "section",
+      period_id: section.interaction_context.period_id,
+      section_id: section.interaction_context.section_id,
+    },
+    conversationId: null,
+    conversationLoading: true,
+    messages: [],
+    contextExcerpt: buildContextExcerpt(section.content),
+    selectedText: getSelectedText(),
+    targetLabel: section.content_type || section.section_id,
+  };
+  questionText.value = "";
+  questionStatusMessage.value = "";
+  questionAnswer.value = "";
+  try {
+    const summary = await fetchSectionQuestionConversation(
+      currentMaterial.value.material_key,
+      section.section_id
+    );
+    if (!questionComposer.value) {
+      return;
+    }
+    if (!summary) {
+      questionStatusMessage.value = "当前 section 还没有历史会话。";
+      return;
+    }
+    const detail = await fetchQuestionConversationDetail(summary.conversation_id);
+    hydrateQuestionComposerConversation(detail);
+  } catch (error) {
+    questionStatusMessage.value = error instanceof Error ? error.message : "读取历史会话失败。";
+  } finally {
+    if (questionComposer.value) {
+      questionComposer.value.conversationLoading = false;
+    }
+  }
+}
+
+/**
+ * 作用：
+ *   把后端返回的完整会话详情写回当前提问面板状态。
+ *
+ * 调用场景：
+ *   section 历史回读成功后，以及后续可能的刷新会话详情时调用。
+ */
+function hydrateQuestionComposerConversation(detail: QuestionConversationDetail): void {
+  if (!questionComposer.value) {
+    return;
+  }
+  questionComposer.value = {
+    ...questionComposer.value,
+    anchor: detail.anchor,
+    conversationId: detail.conversation_id,
+    conversationLoading: false,
+    messages: [...detail.messages],
+  };
+}
+
+/**
+ * 作用：
+ *   规范化展示文本，保证 hash 与长度计算在 section / fragment 上使用同一规则。
+ *
+ * 调用场景：
+ *   文本润色请求入队、去重和回退展示前调用。
+ */
+function normalizeTextPolishingSourceText(sourceText: string): string {
+  return sourceText.replace(/\r\n/g, "\n").trim();
+}
+
+/**
+ * 作用：
+ *   用轻量同步 hash 为前端去重和 overlay 状态提供稳定键。
+ *
+ * 调用场景：
+ *   section / fragment 文本润色请求入队前调用。
+ */
+function buildTextPolishingSourceHash(sourceText: string): string {
+  const normalized = normalizeTextPolishingSourceText(sourceText);
+  let hash = 2166136261;
+  for (let index = 0; index < normalized.length; index += 1) {
+    hash ^= normalized.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `fnv1a-${(hash >>> 0).toString(16)}`;
+}
+
+/**
+ * 作用：
+ *   统计去掉空白后的有效字符数，用于前端隐藏不值得润色的入口。
+ *
+ * 调用场景：
+ *   section / fragment 入口展示和全局模式自动触发前调用。
+ */
+function countMeaningfulTextLength(sourceText: string): number {
+  return normalizeTextPolishingSourceText(sourceText).replace(/\s+/g, "").length;
+}
+
+/**
+ * 作用：
+ *   判断一段文本在当前能力配置下是否值得触发润色。
+ *
+ * 调用场景：
+ *   section / fragment 入口展示、自动调度和局部显示切换前都会调用。
+ */
+function isTextPolishingEligible(sourceText: string): boolean {
+  if (!textPolishingEnabled.value) {
+    return false;
+  }
+  return countMeaningfulTextLength(sourceText) >= textPolishingMinLength.value;
+}
+
+/**
+ * 作用：
+ *   为任意润色目标构造前端去重任务对象。
+ *
+ * 调用场景：
+ *   section / fragment 手动触发和全局模式自动触发都会调用。
+ */
+function buildTextPolishingTask(
+  targetType: TextPolishingTargetType,
+  targetId: string,
+  sourceText: string
+): TextPolishingTask {
+  const normalizedSourceText = normalizeTextPolishingSourceText(sourceText);
+  const sourceHash = buildTextPolishingSourceHash(normalizedSourceText);
+  return {
+    key: `${targetType}:${targetId}:${sourceHash}`,
+    targetType,
+    targetId,
+    sourceText: normalizedSourceText,
+    sourceHash,
+  };
+}
+
+/**
+ * 作用：
+ *   根据 section 生成对应的文本润色任务。
+ *
+ * 调用场景：
+ *   section 按钮点击和全局模式懒加载时调用。
+ */
+function buildSectionTextPolishingTask(section: ViewerSection): TextPolishingTask {
+  return buildTextPolishingTask(
+    "section",
+    section.section_id,
+    section.content_with_cite || section.content
+  );
+}
+
+/**
+ * 作用：
+ *   判断某个 section 的可见正文是否达到最小润色阈值。
+ *
+ * 调用场景：
+ *   section 按钮展示和全局模式懒加载触发前调用。
+ */
+function isSectionTextPolishingEligible(section: ViewerSection): boolean {
+  return isTextPolishingEligible(section.content);
+}
+
+/**
+ * 作用：
+ *   根据 cite 来源生成 fragment 文本润色任务。
+ *
+ * 调用场景：
+ *   cite pinned modal 点击润色或全局模式下打开来源时调用。
+ */
+function buildCitationTextPolishingTask(source: ViewerCitationSource): TextPolishingTask {
+  return buildTextPolishingTask(
+    "fragment",
+    source.cite_id,
+    source.full_text || source.preview_text
+  );
+}
+
+/**
+ * 作用：
+ *   根据当前 period 生成摘要润色任务，复用统一的去重和 overlay 键规则。
+ *
+ * 调用场景：
+ *   Period Summary 自动润色和局部显示切换都会调用。
+ */
+function buildPeriodSummaryTextPolishingTask(period: ViewerPeriod): TextPolishingTask {
+  return buildTextPolishingTask("period_summary", period.period_id, period.period_summary);
+}
+
+/**
+ * 作用：
+ *   读取某个 section 当前的 overlay 润色状态。
+ *
+ * 调用场景：
+ *   section 正文渲染、按钮文案和错误提示都通过这里读取。
+ */
+function getSectionTextPolishingState(section: ViewerSection): TextPolishingOverlayState | null {
+  const task = buildSectionTextPolishingTask(section);
+  return textPolishingStateByKey.value[task.key] ?? null;
+}
+
+/**
+ * 作用：
+ *   读取当前 active period 的摘要润色状态，供右侧摘要卡复用。
+ *
+ * 调用场景：
+ *   Period Summary 卡片渲染文案、按钮和错误提示时调用。
+ */
+function getActivePeriodSummaryTextPolishingState(): TextPolishingOverlayState | null {
+  if (!activePeriod.value?.period_summary) {
+    return null;
+  }
+  const task = buildPeriodSummaryTextPolishingTask(activePeriod.value);
+  return textPolishingStateByKey.value[task.key] ?? null;
+}
+
+/**
+ * 作用：
+ *   为一组 cite 来源建立按 `cite_id` 索引的润色状态查找表。
+ *
+ * 调用场景：
+ *   `MarkdownContent` pinned cite modal 读取当前 active source 的润色状态。
+ */
+function buildCitationTextPolishingStateLookup(
+  sources: ViewerCitationSource[]
+): Record<string, TextPolishingOverlayState | undefined> {
+  return Object.fromEntries(
+    sources.map((source) => {
+      const task = buildCitationTextPolishingTask(source);
+      return [source.cite_id, textPolishingStateByKey.value[task.key]];
+    })
+  );
+}
+
+/**
+ * 作用：
+ *   返回 section 当前应该展示的正文内容，优先使用已切换到润色版的 overlay 文本。
+ *
+ * 调用场景：
+ *   section 卡片中的 `MarkdownContent` 渲染前调用。
+ */
+function getSectionDisplayContent(section: ViewerSection): string {
+  const polishingState = getSectionTextPolishingState(section);
+  if (
+    polishingState?.status === "success" &&
+    polishingState.showPolished &&
+    polishingState.polishedText?.trim()
+  ) {
+    return polishingState.polishedText;
+  }
+  return section.content;
+}
+
+/**
+ * 作用：
+ *   返回当前 period 摘要应展示的文本，优先使用已切换到润色版的 overlay 结果。
+ *
+ * 调用场景：
+ *   右侧 Period Summary 卡片正文渲染前调用。
+ */
+function getActivePeriodSummaryDisplayText(): string {
+  if (!activePeriod.value) {
+    return "";
+  }
+  const polishingState = getActivePeriodSummaryTextPolishingState();
+  if (
+    polishingState?.status === "success" &&
+    polishingState.showPolished &&
+    polishingState.polishedText?.trim()
+  ) {
+    return polishingState.polishedText;
+  }
+  return activePeriod.value.period_summary;
+}
+
+/**
+ * 作用：
+ *   返回 section 当前应该用于 Markdown 渲染的带 cite 文本。
+ *
+ * 调用场景：
+ *   section 卡片中的 `MarkdownContent` 读取内容时调用。
+ */
+function getSectionDisplayContentWithCite(section: ViewerSection): string | null {
+  const polishingState = getSectionTextPolishingState(section);
+  if (
+    polishingState?.status === "success" &&
+    polishingState.showPolished &&
+    polishingState.polishedText?.trim()
+  ) {
+    return polishingState.polishedText;
+  }
+  return section.content_with_cite ?? null;
+}
+
+/**
+ * 作用：
+ *   生成 section 局部显示切换按钮文案，只在已有润色结果时使用。
+ *
+ * 调用场景：
+ *   section 级原文 / 润色版切换按钮渲染时调用。
+ */
+function getSectionTextPolishingButtonLabel(section: ViewerSection): string {
+  const polishingState = getSectionTextPolishingState(section);
+  if (polishingState?.status === "success") {
+    return polishingState.showPolished ? "看原文" : "看润色版";
+  }
+  return "看润色版";
+}
+
+/**
+ * 作用：
+ *   判断某个 section 当前是否已经具备局部显示切换能力。
+ *
+ * 调用场景：
+ *   section 工具条渲染原文 / 润色版切换按钮前调用。
+ */
+function canToggleSectionTextPolishingDisplay(section: ViewerSection): boolean {
+  return getSectionTextPolishingState(section)?.status === "success";
+}
+
+/**
+ * 作用：
+ *   判断当前 active period 的摘要是否已经具备原文 / 润色版切换能力。
+ *
+ * 调用场景：
+ *   Period Summary 卡片渲染切换按钮前调用。
+ */
+function canToggleActivePeriodSummaryTextPolishingDisplay(): boolean {
+  return getActivePeriodSummaryTextPolishingState()?.status === "success";
+}
+
+/**
+ * 作用：
+ *   返回 section 当前可选展示的润色失败提示。
+ *
+ * 调用场景：
+ *   section 卡片在保留原文时显示轻量回退说明。
+ */
+function getSectionTextPolishingErrorMessage(section: ViewerSection): string {
+  const polishingState = getSectionTextPolishingState(section);
+  if (polishingState?.status !== "error") {
+    return "";
+  }
+  return polishingState.errorMessage || "润色失败，已保留原文。";
+}
+
+/**
+ * 作用：
+ *   生成当前 active period 摘要的局部显示切换按钮文案。
+ *
+ * 调用场景：
+ *   Period Summary 卡片中的原文 / 润色版按钮渲染时调用。
+ */
+function getActivePeriodSummaryTextPolishingButtonLabel(): string {
+  const polishingState = getActivePeriodSummaryTextPolishingState();
+  if (polishingState?.status === "success") {
+    return polishingState.showPolished ? "看原文" : "看润色版";
+  }
+  return "看润色版";
+}
+
+/**
+ * 作用：
+ *   返回当前 active period 摘要可选展示的润色失败提示。
+ *
+ * 调用场景：
+ *   Period Summary 卡片需要在失败时保留原文并提示回退原因时调用。
+ */
+function getActivePeriodSummaryTextPolishingErrorMessage(): string {
+  const polishingState = getActivePeriodSummaryTextPolishingState();
+  if (polishingState?.status !== "error") {
+    return "";
+  }
+  return polishingState.errorMessage || "润色失败，已保留原文。";
+}
+
+/**
+ * 作用：
+ *   以不可变方式更新某个 target 的 overlay 润色状态。
+ *
+ * 调用场景：
+ *   任务入队、完成、失败和用户切换原文/润色版时调用。
+ */
+function setTextPolishingState(
+  key: string,
+  nextState: TextPolishingOverlayState
+): void {
+  textPolishingStateByKey.value = {
+    ...textPolishingStateByKey.value,
+    [key]: nextState,
+  };
+}
+
+/**
+ * 作用：
+ *   清理当前材料上下文下的润色队列、可见性和 overlay 状态，避免写回原始 material。
+ *
+ * 调用场景：
+ *   切换材料时调用。
+ */
+function resetTextPolishingRuntimeState(): void {
+  textPolishingStateByKey.value = {};
+  visibleSectionIds.value = {};
+  textPolishingTaskQueue.splice(0, textPolishingTaskQueue.length);
+  queuedTextPolishingKeys.clear();
+  inflightTextPolishingKeys.clear();
+  activeTextPolishingRequests = 0;
+}
+
+/**
+ * 作用：
+ *   将文本润色任务加入带去重和并发控制的队列。
+ *
+ * 调用场景：
+ *   section 进入视口、cite 详情打开或自动润色重新开启后调用。
+ */
+function ensureTextPolishingTask(task: TextPolishingTask): void {
+  if (!isTextPolishingEligible(task.sourceText)) {
+    return;
+  }
+  const existingState = textPolishingStateByKey.value[task.key];
+  if (existingState?.status === "success" || existingState?.status === "error") {
+    return;
+  }
+  if (inflightTextPolishingKeys.has(task.key) || queuedTextPolishingKeys.has(task.key)) {
+    return;
+  }
+  setTextPolishingState(task.key, {
+    targetType: task.targetType,
+    targetId: task.targetId,
+    sourceHash: task.sourceHash,
+    status: "loading",
+    polishedText: existingState?.polishedText ?? null,
+    errorMessage: null,
+    cacheHit: existingState?.cacheHit ?? false,
+    showPolished: false,
+  });
+  textPolishingTaskQueue.push(task);
+  queuedTextPolishingKeys.add(task.key);
+  void processTextPolishingQueue();
+}
+
+/**
+ * 作用：
+ *   在已有成功润色结果时切换当前目标显示原文还是润色版。
+ *
+ * 调用场景：
+ *   用户点击 section 或 cite 来源详情中的局部显示切换按钮时调用。
+ */
+function toggleTextPolishingDisplay(task: TextPolishingTask): void {
+  const existingState = textPolishingStateByKey.value[task.key];
+  if (existingState?.status !== "success") {
+    return;
+  }
+  setTextPolishingState(task.key, {
+    ...existingState,
+    showPolished: !existingState.showPolished,
+  });
+}
+
+/**
+ * 作用：
+ *   在达到并发上限前不断消费润色任务队列。
+ *
+ * 调用场景：
+ *   新任务入队或已有任务完成后调用。
+ */
+async function processTextPolishingQueue(): Promise<void> {
+  while (
+    activeTextPolishingRequests < maxConcurrentTextPolishingRequests &&
+    textPolishingTaskQueue.length > 0
+  ) {
+    const task = textPolishingTaskQueue.shift();
+    if (!task) {
+      return;
+    }
+    queuedTextPolishingKeys.delete(task.key);
+    void runTextPolishingTask(task);
+  }
+}
+
+/**
+ * 作用：
+ *   执行单条文本润色请求，并把响应映射回本地 overlay 状态。
+ *
+ * 调用场景：
+ *   `processTextPolishingQueue()` 消费队列时调用。
+ */
+async function runTextPolishingTask(task: TextPolishingTask): Promise<void> {
+  activeTextPolishingRequests += 1;
+  inflightTextPolishingKeys.add(task.key);
+  try {
+    const response = await requestTextPolishing({
+      target_type: task.targetType,
+      target_id: task.targetId,
+      source_text: task.sourceText,
+      source_hash: task.sourceHash,
+    });
+    applyTextPolishingResponse(task, response);
+  } catch (error) {
+    setTextPolishingState(task.key, {
+      targetType: task.targetType,
+      targetId: task.targetId,
+      sourceHash: task.sourceHash,
+      status: "error",
+      polishedText: null,
+      errorMessage: error instanceof Error ? error.message : "润色失败，已保留原文。",
+      cacheHit: false,
+      showPolished: false,
+    });
+  } finally {
+    activeTextPolishingRequests -= 1;
+    inflightTextPolishingKeys.delete(task.key);
+    await processTextPolishingQueue();
+  }
+}
+
+/**
+ * 作用：
+ *   把后端润色响应转换成前端 overlay 状态，保持原始 material 不可变。
+ *
+ * 调用场景：
+ *   单条请求完成后调用。
+ */
+function applyTextPolishingResponse(
+  task: TextPolishingTask,
+  response: ViewerTextPolishingResponse
+): void {
+  if (response.status === "success" && response.polished_text?.trim()) {
+    setTextPolishingState(task.key, {
+      targetType: task.targetType,
+      targetId: task.targetId,
+      sourceHash: task.sourceHash,
+      status: "success",
+      polishedText: response.polished_text,
+      errorMessage: null,
+      cacheHit: response.cache_hit,
+      showPolished: true,
+    });
+    return;
+  }
+  setTextPolishingState(task.key, {
+    targetType: task.targetType,
+    targetId: task.targetId,
+    sourceHash: task.sourceHash,
+    status: "error",
+    polishedText: null,
+    errorMessage: response.error_message || "润色失败，已保留原文。",
+    cacheHit: false,
+    showPolished: false,
+  });
+}
+
+/**
+ * 作用：
+ *   处理用户点击 section 的原文 / 润色版显示切换。
+ *
+ * 调用场景：
+ *   section 卡片中的局部显示切换按钮点击时调用。
+ */
+function handleSectionTextPolishingAction(section: ViewerSection): void {
+  toggleTextPolishingDisplay(buildSectionTextPolishingTask(section));
+}
+
+/**
+ * 作用：
+ *   处理用户点击 Period Summary 的原文 / 润色版显示切换。
+ *
+ * 调用场景：
+ *   右侧摘要卡的局部切换按钮点击时调用。
+ */
+function handleActivePeriodSummaryTextPolishingAction(): void {
+  if (!activePeriod.value) {
+    return;
+  }
+  toggleTextPolishingDisplay(buildPeriodSummaryTextPolishingTask(activePeriod.value));
+}
+
+/**
+ * 作用：
+ *   处理 cite 来源详情中的原文 / 润色版显示切换。
+ *
+ * 调用场景：
+ *   `MarkdownContent` pinned cite modal 中点击局部显示切换按钮时调用。
+ */
+function handleCitationTextPolishingAction(source: ViewerCitationSource): void {
+  toggleTextPolishingDisplay(buildCitationTextPolishingTask(source));
+}
+
+/**
+ * 作用：
+ *   处理 cite 来源详情的自动润色 ensure 请求。
+ *
+ * 调用场景：
+ *   `MarkdownContent` pinned cite modal 打开或重新开启自动润色时调用。
+ */
+function handleCitationTextPolishingEnsure(source: ViewerCitationSource): void {
+  ensureTextPolishingTask(buildCitationTextPolishingTask(source));
+}
+
+/**
+ * 作用：
+ *   在自动润色开启时，对刚打开的 cite 来源按需懒加载润色。
+ *
+ * 调用场景：
+ *   `MarkdownContent` pinned cite modal 首次打开时调用。
+ */
+function handleCitationOpened(source: ViewerCitationSource): void {
+  if (!autoTextPolishingEnabled.value) {
+    return;
+  }
+  handleCitationTextPolishingEnsure(source);
+}
+
+/**
+ * 作用：
+ *   切换当前页面会话级的自动润色开关。
+ *
+ * 调用场景：
+ *   顶部工具条中的自动润色按钮点击时调用。
+ */
+function toggleGlobalTextPolishingMode(): void {
+  autoTextPolishingEnabled.value = !autoTextPolishingEnabled.value;
+  if (autoTextPolishingEnabled.value) {
+    scheduleVisibleSectionTextPolishing();
+  }
+}
+
+/**
+ * 作用：
+ *   为当前视野内的 section 触发懒加载润色请求。
+ *
+ * 调用场景：
+ *   开启自动润色、切换材料或 section 进入视野后调用。
+ */
+function scheduleVisibleSectionTextPolishing(): void {
+  if (!autoTextPolishingEnabled.value) {
+    return;
+  }
+  for (const section of renderedSections.value) {
+    if (!visibleSectionIds.value[section.section_id]) {
+      continue;
+    }
+    if (!isSectionTextPolishingEligible(section)) {
+      continue;
+    }
+    ensureTextPolishingTask(buildSectionTextPolishingTask(section));
+  }
+}
+
+/**
+ * 作用：
+ *   在自动润色开启时，为当前 active period 的摘要按需触发一次润色检查。
+ *
+ * 调用场景：
+ *   初次载入材料、切换 period 或重新开启自动润色时调用。
+ */
+function scheduleActivePeriodSummaryTextPolishing(): void {
+  if (!autoTextPolishingEnabled.value || !activePeriod.value?.period_summary) {
+    return;
+  }
+  if (!isTextPolishingEligible(activePeriod.value.period_summary)) {
+    return;
+  }
+  ensureTextPolishingTask(buildPeriodSummaryTextPolishingTask(activePeriod.value));
+}
+
+/**
+ * 作用：
+ *   更新单个 section 的可见性状态，并在需要时触发自动润色 ensure。
+ *
+ * 调用场景：
+ *   IntersectionObserver 回调和无观察器环境的回退逻辑都会调用。
+ */
+function setSectionVisibility(sectionId: string, isVisible: boolean): void {
+  if (visibleSectionIds.value[sectionId] === isVisible) {
+    return;
+  }
+  visibleSectionIds.value = {
+    ...visibleSectionIds.value,
+    [sectionId]: isVisible,
+  };
+  if (!isVisible || !autoTextPolishingEnabled.value) {
+    return;
+  }
+  const section = renderedSections.value.find((item) => item.section_id === sectionId);
+  if (section && isSectionTextPolishingEligible(section)) {
+    ensureTextPolishingTask(buildSectionTextPolishingTask(section));
+  }
+}
+
+/**
+ * 作用：
+ *   注册每个 section 卡片的 DOM 引用，用于视口可见性观察。
+ *
+ * 调用场景：
+ *   section 模板渲染时通过 `ref` 绑定。
+ */
+function bindSectionCardElement(sectionId: string, element: Element | null): void {
+  const sectionElement = element instanceof HTMLElement ? element : null;
+  const previousElement = sectionCardElementMap.get(sectionId);
+  if (previousElement === sectionElement) {
+    return;
+  }
+  if (previousElement && sectionVisibilityObserver) {
+    sectionVisibilityObserver.unobserve(previousElement);
+  }
+  if (!sectionElement) {
+    sectionCardElementMap.delete(sectionId);
+    return;
+  }
+  sectionCardElementMap.set(sectionId, sectionElement);
+  if (sectionVisibilityObserver) {
+    sectionVisibilityObserver.observe(sectionElement);
+    return;
+  }
+  setSectionVisibility(sectionId, true);
 }
 
 /**
@@ -293,13 +1138,43 @@ async function submitActiveQuestion(): Promise<void> {
     const response = await submitQuestion({
       material_key: currentMaterial.value.material_key,
       question_text: trimmedQuestion,
+      conversation_id: questionComposer.value.conversationId,
       anchor: questionComposer.value.anchor,
       selected_text: questionComposer.value.selectedText,
       context_excerpt: questionComposer.value.contextExcerpt,
     });
+    const submittedQuestion = trimmedQuestion;
     if (response.answer.status === "answered") {
       questionStatusMessage.value = "已提交";
       questionAnswer.value = response.answer.content;
+      if (questionComposer.value) {
+        questionComposer.value = {
+          ...questionComposer.value,
+          conversationId: response.conversation_id,
+          messages: [
+            ...questionComposer.value.messages,
+            {
+              message_id: `local-user:${response.question_id}`,
+              question_id: response.question_id,
+              role: "user",
+              message_order: questionComposer.value.messages.length + 1,
+              content: submittedQuestion,
+              created_at: new Date().toISOString(),
+            },
+            {
+              message_id: `local-assistant:${response.question_id}`,
+              question_id: response.question_id,
+              answer_id: null,
+              role: "assistant",
+              message_order: questionComposer.value.messages.length + 2,
+              content: response.answer.content,
+              answer_status: response.answer.status,
+              created_at: new Date().toISOString(),
+            },
+          ],
+        };
+      }
+      questionText.value = "";
     } else {
       questionStatusMessage.value = response.answer.error_message || "解答失败。";
     }
@@ -489,12 +1364,64 @@ function commitReaderFontSizeInput(): void {
 onMounted(() => {
   const savedReaderFontSize = window.localStorage.getItem("viewer-reader-font-size");
   applyReaderFontSize(savedReaderFontSize);
+  syncReaderTypographyVariablesToDocument(readerTypographyVariables.value);
+  if ("IntersectionObserver" in window) {
+    sectionVisibilityObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const sectionId = (entry.target as HTMLElement).dataset.sectionId;
+          if (!sectionId) {
+            continue;
+          }
+          setSectionVisibility(sectionId, entry.isIntersecting);
+        }
+      },
+      {
+        root: null,
+        threshold: 0.01,
+      }
+    );
+    for (const element of sectionCardElementMap.values()) {
+      sectionVisibilityObserver.observe(element);
+    }
+  }
   void loadMaterials();
 });
+
+onUnmounted(() => {
+  sectionVisibilityObserver?.disconnect();
+  sectionVisibilityObserver = null;
+  syncReaderTypographyVariablesToDocument(null);
+});
+
+watch(
+  [() => renderedSections.value.map((section) => section.section_id).join("|"), autoTextPolishingEnabled],
+  async () => {
+    await nextTick();
+    scheduleVisibleSectionTextPolishing();
+  },
+  { immediate: true }
+);
+
+watch(
+  [activePeriodId, autoTextPolishingEnabled],
+  () => {
+    scheduleActivePeriodSummaryTextPolishing();
+  },
+  { immediate: true }
+);
+
+watch(
+  readerTypographyVariables,
+  (variables) => {
+    syncReaderTypographyVariablesToDocument(variables);
+  },
+  { immediate: true }
+);
 </script>
 
 <template>
-  <div class="app-shell" :style="{ '--reader-font-size': readerFontSizeValue }">
+  <div class="app-shell" :style="readerTypographyVariables">
     <aside class="left-panel">
       <div class="panel-block">
         <div class="panel-header">
@@ -536,6 +1463,17 @@ onMounted(() => {
       <header class="hero">
         <div class="hero-topbar">
           <p class="eyebrow">Study Content Opt Viewer</p>
+          <button
+            v-if="textPolishingEnabled"
+            type="button"
+            class="panel-toggle"
+            data-testid="global-polish-toggle"
+            @click="toggleGlobalTextPolishingMode"
+          >
+            {{
+              autoTextPolishingEnabled ? "自动润色已开启" : "自动润色已暂停"
+            }}
+          </button>
           <label class="viewer-config">
             <span>正文字号</span>
             <input
@@ -568,6 +1506,8 @@ onMounted(() => {
             v-for="section in currentMaterial.before_all_sections"
             :key="section.section_id"
             class="section-card"
+            :data-section-id="section.section_id"
+            :ref="(element) => bindSectionCardElement(section.section_id, element as Element | null)"
           >
             <div class="section-meta-row">
               <span class="section-chip">{{ section.content_type || "未分类内容" }}</span>
@@ -584,6 +1524,23 @@ onMounted(() => {
                 source_strategies: {{ joinDebugValues(section.source_strategies) }}
               </span>
               <button
+                v-if="canToggleSectionTextPolishingDisplay(section)"
+                type="button"
+                class="section-question-button"
+                data-testid="section-polish-button"
+                @click="handleSectionTextPolishingAction(section)"
+              >
+                {{ getSectionTextPolishingButtonLabel(section) }}
+              </button>
+              <button
+                type="button"
+                class="section-question-button"
+                data-testid="section-conversation-button"
+                @click="openSectionConversation(section)"
+              >
+                历史会话
+              </button>
+              <button
                 v-if="currentMaterial.capabilities.question"
                 type="button"
                 class="section-question-button"
@@ -594,12 +1551,27 @@ onMounted(() => {
               </button>
             </div>
             <MarkdownContent
-              :content="section.content"
-              :content-with-cite="section.content_with_cite"
+              :content="getSectionDisplayContent(section)"
+              :content-with-cite="getSectionDisplayContentWithCite(section)"
               :citation-sources="section.citation_sources"
+              :text-polishing-enabled="currentMaterial.capabilities.text_polishing"
+              :text-polishing-min-length="currentMaterial.capabilities.text_polishing_min_length"
+              :auto-text-polishing-enabled="autoTextPolishingEnabled"
+              :citation-polishing-states="
+                buildCitationTextPolishingStateLookup(section.citation_sources)
+              "
               @open-citation-slide-preview="openCitationSlidePreview"
               @ask-citation-question="openCitationQuestion(section, $event)"
+              @citation-opened="handleCitationOpened"
+              @citation-polish-ensure="handleCitationTextPolishingEnsure"
+              @citation-polish-action="handleCitationTextPolishingAction"
             />
+            <p
+              v-if="getSectionTextPolishingErrorMessage(section)"
+              class="meta-note"
+            >
+              {{ getSectionTextPolishingErrorMessage(section) }}
+            </p>
           </div>
         </section>
 
@@ -630,6 +1602,8 @@ onMounted(() => {
             v-for="section in activePeriod.sections"
             :key="section.section_id"
             class="section-card"
+            :data-section-id="section.section_id"
+            :ref="(element) => bindSectionCardElement(section.section_id, element as Element | null)"
           >
             <details :open="!section.default_collapsed">
               <summary class="section-summary">
@@ -648,6 +1622,23 @@ onMounted(() => {
                     source_strategies: {{ joinDebugValues(section.source_strategies) }}
                   </span>
                   <button
+                    v-if="canToggleSectionTextPolishingDisplay(section)"
+                    type="button"
+                    class="section-question-button"
+                    data-testid="section-polish-button"
+                    @click.prevent="handleSectionTextPolishingAction(section)"
+                  >
+                    {{ getSectionTextPolishingButtonLabel(section) }}
+                  </button>
+                  <button
+                    type="button"
+                    class="section-question-button"
+                    data-testid="section-conversation-button"
+                    @click.prevent="openSectionConversation(section)"
+                  >
+                    历史会话
+                  </button>
+                  <button
                     v-if="currentMaterial.capabilities.question"
                     type="button"
                     class="section-question-button"
@@ -659,12 +1650,27 @@ onMounted(() => {
                 </span>
               </summary>
               <MarkdownContent
-                :content="section.content"
-                :content-with-cite="section.content_with_cite"
+                :content="getSectionDisplayContent(section)"
+                :content-with-cite="getSectionDisplayContentWithCite(section)"
                 :citation-sources="section.citation_sources"
+                :text-polishing-enabled="currentMaterial.capabilities.text_polishing"
+                :text-polishing-min-length="currentMaterial.capabilities.text_polishing_min_length"
+                :auto-text-polishing-enabled="autoTextPolishingEnabled"
+                :citation-polishing-states="
+                  buildCitationTextPolishingStateLookup(section.citation_sources)
+                "
                 @open-citation-slide-preview="openCitationSlidePreview"
                 @ask-citation-question="openCitationQuestion(section, $event)"
+                @citation-opened="handleCitationOpened"
+                @citation-polish-ensure="handleCitationTextPolishingEnsure"
+                @citation-polish-action="handleCitationTextPolishingAction"
               />
+              <p
+                v-if="getSectionTextPolishingErrorMessage(section)"
+                class="meta-note"
+              >
+                {{ getSectionTextPolishingErrorMessage(section) }}
+              </p>
             </details>
           </div>
           <QuizInteractiveBlock
@@ -680,6 +1686,8 @@ onMounted(() => {
             v-for="section in currentMaterial.after_all_sections"
             :key="section.section_id"
             class="section-card"
+            :data-section-id="section.section_id"
+            :ref="(element) => bindSectionCardElement(section.section_id, element as Element | null)"
           >
             <div class="section-meta-row">
               <span class="section-chip">{{ section.content_type || "未分类内容" }}</span>
@@ -696,6 +1704,23 @@ onMounted(() => {
                 source_strategies: {{ joinDebugValues(section.source_strategies) }}
               </span>
               <button
+                v-if="canToggleSectionTextPolishingDisplay(section)"
+                type="button"
+                class="section-question-button"
+                data-testid="section-polish-button"
+                @click="handleSectionTextPolishingAction(section)"
+              >
+                {{ getSectionTextPolishingButtonLabel(section) }}
+              </button>
+              <button
+                type="button"
+                class="section-question-button"
+                data-testid="section-conversation-button"
+                @click="openSectionConversation(section)"
+              >
+                历史会话
+              </button>
+              <button
                 v-if="currentMaterial.capabilities.question"
                 type="button"
                 class="section-question-button"
@@ -706,12 +1731,27 @@ onMounted(() => {
               </button>
             </div>
             <MarkdownContent
-              :content="section.content"
-              :content-with-cite="section.content_with_cite"
+              :content="getSectionDisplayContent(section)"
+              :content-with-cite="getSectionDisplayContentWithCite(section)"
               :citation-sources="section.citation_sources"
+              :text-polishing-enabled="currentMaterial.capabilities.text_polishing"
+              :text-polishing-min-length="currentMaterial.capabilities.text_polishing_min_length"
+              :auto-text-polishing-enabled="autoTextPolishingEnabled"
+              :citation-polishing-states="
+                buildCitationTextPolishingStateLookup(section.citation_sources)
+              "
               @open-citation-slide-preview="openCitationSlidePreview"
               @ask-citation-question="openCitationQuestion(section, $event)"
+              @citation-opened="handleCitationOpened"
+              @citation-polish-ensure="handleCitationTextPolishingEnsure"
+              @citation-polish-action="handleCitationTextPolishingAction"
             />
+            <p
+              v-if="getSectionTextPolishingErrorMessage(section)"
+              class="meta-note"
+            >
+              {{ getSectionTextPolishingErrorMessage(section) }}
+            </p>
           </div>
         </section>
       </template>
@@ -724,6 +1764,29 @@ onMounted(() => {
           <button class="panel-toggle" @click="closeQuestionComposer">关闭</button>
         </div>
         <p class="question-target">{{ questionComposer.targetLabel }}</p>
+        <p
+          v-if="questionComposer.conversationLoading"
+          class="question-status"
+        >
+          正在读取历史会话…
+        </p>
+        <div
+          v-else-if="questionComposer.messages.length > 0"
+          class="question-thread"
+          data-testid="question-thread"
+        >
+          <div
+            v-for="message in questionComposer.messages"
+            :key="message.message_id"
+            class="question-message"
+            :class="`question-message-${message.role}`"
+          >
+            <p class="question-message-role">
+              {{ message.role === "user" ? "你" : "助手" }}
+            </p>
+            <p class="question-message-content">{{ message.content }}</p>
+          </div>
+        </div>
         <textarea
           v-model="questionText"
           class="question-textarea"
@@ -746,10 +1809,28 @@ onMounted(() => {
       <div v-if="activePeriod" class="panel-block">
         <p class="panel-label">Period Summary</p>
         <div class="period-summary-block">
-          <p v-if="activePeriod.period_summary" class="period-summary-text">
-            {{ activePeriod.period_summary }}
+          <p
+            v-if="activePeriod.period_summary"
+            class="period-summary-text reader-summary-content"
+          >
+            {{ getActivePeriodSummaryDisplayText() }}
           </p>
           <p v-else class="meta-note">当前产物尚未提供 period 摘要。</p>
+          <button
+            v-if="canToggleActivePeriodSummaryTextPolishingDisplay()"
+            type="button"
+            class="section-question-button"
+            data-testid="period-summary-polish-button"
+            @click="handleActivePeriodSummaryTextPolishingAction"
+          >
+            {{ getActivePeriodSummaryTextPolishingButtonLabel() }}
+          </button>
+          <p
+            v-if="getActivePeriodSummaryTextPolishingErrorMessage()"
+            class="meta-note"
+          >
+            {{ getActivePeriodSummaryTextPolishingErrorMessage() }}
+          </p>
         </div>
       </div>
 

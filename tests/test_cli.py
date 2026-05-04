@@ -143,11 +143,13 @@ def test_webapp_uses_8174_as_default_port(monkeypatch) -> None:
     """验证 `webapp` 命令未显式传端口时默认监听 8174。"""
 
     captured: dict[str, object] = {}
+    monkeypatch.setenv("SCO_LLM_MODEL", "test-model")
 
-    def fake_create_webapp(*, artifacts_dir):
+    def fake_create_webapp(*, artifacts_dir, settings):
         """返回一个可识别对象，避免测试真正创建 FastAPI 应用。"""
 
         captured["artifacts_dir"] = artifacts_dir
+        captured["settings"] = settings
         return "fake-app"
 
     def fake_uvicorn_run(app_obj, *, host, port) -> None:
@@ -168,5 +170,6 @@ def test_webapp_uses_8174_as_default_port(monkeypatch) -> None:
 
     assert result.exit_code == 0
     assert captured["app"] == "fake-app"
+    assert captured["settings"].llm_model
     assert captured["host"] == "0.0.0.0"
     assert captured["port"] == 8174

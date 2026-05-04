@@ -16,6 +16,9 @@ from typing import TypeVar
 from pydantic import BaseModel
 
 from study_content_opt.system_b.models import (
+    ConversationDetail,
+    ConversationMessage,
+    ConversationRecord,
     LearnerProfile,
     QuestionAnalysis,
     QuestionRecord,
@@ -32,6 +35,7 @@ class SystemBFileStorage:
 
     核心字段含义：
         `data_dir` 是数据目录；`questions_path` 与 `analyses_path` 是追加写入 JSONL；
+        `conversations_path` 与 `conversation_messages_path` 记录显式会话；
         `profiles_path` 是按材料 key 和指纹索引的当前画像 JSON。
 
     调用场景：
@@ -44,6 +48,8 @@ class SystemBFileStorage:
         self.data_dir = data_dir
         self.questions_path = self.data_dir / "questions.jsonl"
         self.analyses_path = self.data_dir / "analyses.jsonl"
+        self.conversations_path = self.data_dir / "conversations.jsonl"
+        self.conversation_messages_path = self.data_dir / "conversation_messages.jsonl"
         self.profiles_path = self.data_dir / "profiles.json"
         self.data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -79,6 +85,75 @@ class SystemBFileStorage:
         """追加保存一条问题分析记录。"""
 
         self._append_jsonl(self.analyses_path, analysis)
+
+    def append_conversation(self, conversation: ConversationRecord) -> None:
+        """追加保存一条会话元数据记录。"""
+
+        self._append_jsonl(self.conversations_path, conversation)
+
+    def append_conversation_message(self, message: ConversationMessage) -> None:
+        """追加保存一条会话消息记录。"""
+
+        self._append_jsonl(self.conversation_messages_path, message)
+
+    def get_conversation(self, conversation_id: str) -> ConversationRecord | None:
+        """按会话 ID 读取最新一条会话元数据。"""
+
+        matched = [
+            item
+            for item in self._read_jsonl(self.conversations_path, ConversationRecord)
+            if item.conversation_id == conversation_id
+        ]
+        if matched:
+            return matched[-1]
+        return self._build_legacy_conversation(conversation_id)
+
+    def get_section_conversation(
+        self,
+        *,
+        material_key: str,
+        material_fingerprint: str,
+        section_id: str,
+    ) -> ConversationRecord | None:
+        """按材料版本和 section 读取当前唯一会话。"""
+
+        matched = [
+            item
+            for item in self._read_jsonl(self.conversations_path, ConversationRecord)
+            if item.material_key == material_key
+            and item.material_fingerprint == material_fingerprint
+            and item.anchor.section_id == section_id
+        ]
+        if matched:
+            return matched[-1]
+        return self._build_legacy_section_conversation(
+            material_key=material_key,
+            material_fingerprint=material_fingerprint,
+            section_id=section_id,
+        )
+
+    def list_conversation_messages(self, conversation_id: str) -> list[ConversationMessage]:
+        """按会话 ID 读取按顺序排列的消息流。"""
+
+        explicit_messages = [
+            item
+            for item in self._read_jsonl(self.conversation_messages_path, ConversationMessage)
+            if item.conversation_id == conversation_id
+        ]
+        if explicit_messages:
+            return sorted(explicit_messages, key=lambda item: item.message_order)
+        return self._build_legacy_messages(conversation_id)
+
+    def get_conversation_detail(self, conversation_id: str) -> ConversationDetail | None:
+        """读取完整会话详情。"""
+
+        conversation = self.get_conversation(conversation_id)
+        if conversation is None:
+            return None
+        return ConversationDetail(
+            conversation=conversation,
+            messages=self.list_conversation_messages(conversation_id),
+        )
 
     def get_analysis_for_question(self, question_id: str) -> QuestionAnalysis | None:
         """读取某个问题最新的一条分析记录。"""
@@ -164,3 +239,77 @@ class SystemBFileStorage:
         """生成画像隔离键。"""
 
         return f"{material_key}::{material_fingerprint}"
+
+    def _build_legacy_conversation(self, conversation_id: str) -> ConversationRecord | None:
+        """把旧问题记录视作隐式单消息会话。"""
+
+        if not conversation_id.startswith("legacy::"):
+            return None
+        question_id = conversation_id.removeprefix("legacy::")
+        record = self.get_question(question_id)
+        if record is None:
+            return None
+        return ConversationRecord(
+            conversation_id=conversation_id,
+            created_at=record.created_at,
+            updated_at=record.created_at,
+            material_key=record.material_key,
+            material_id=record.material_id,
+            material_fingerprint=record.material_fingerprint,
+            anchor=record.anchor,
+            message_count=1,
+        )
+
+    def _build_legacy_section_conversation(
+        self,
+        *,
+        material_key: str,
+        material_fingerprint: str,
+        section_id: str,
+    ) -> ConversationRecord | None:
+        """从旧问题记录推导某个 section 的隐式单消息会话。"""
+
+        matched = [
+            item
+            for item in self.list_questions(
+                material_key=material_key,
+                material_fingerprint=material_fingerprint,
+            )
+            if item.anchor.section_id == section_id
+            and item.conversation_id is None
+        ]
+        if not matched:
+            return None
+        latest = matched[-1]
+        return ConversationRecord(
+            conversation_id=f"legacy::{latest.question_id}",
+            created_at=latest.created_at,
+            updated_at=latest.created_at,
+            material_key=latest.material_key,
+            material_id=latest.material_id,
+            material_fingerprint=latest.material_fingerprint,
+            anchor=latest.anchor,
+            message_count=1,
+        )
+
+    def _build_legacy_messages(self, conversation_id: str) -> list[ConversationMessage]:
+        """把旧问题记录回放成单条用户消息。"""
+
+        legacy_conversation = self._build_legacy_conversation(conversation_id)
+        if legacy_conversation is None:
+            return []
+        question_id = conversation_id.removeprefix("legacy::")
+        record = self.get_question(question_id)
+        if record is None:
+            return []
+        return [
+            ConversationMessage(
+                message_id=f"legacy-message::{record.question_id}",
+                conversation_id=conversation_id,
+                question_id=record.question_id,
+                role="user",
+                message_order=1,
+                content=record.question_text,
+                created_at=record.created_at,
+            )
+        ]

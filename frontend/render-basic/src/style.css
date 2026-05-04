@@ -253,6 +253,41 @@ button {
   font-size: 0.88rem;
 }
 
+.question-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.question-message {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f5f8fc;
+}
+
+.question-message-user {
+  background: #eef4ff;
+}
+
+.question-message-assistant {
+  background: #f7fafc;
+}
+
+.question-message-role {
+  margin: 0 0 4px;
+  color: #35578c;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.question-message-content {
+  margin: 0;
+  color: #24364a;
+  white-space: pre-wrap;
+}
+
 .question-textarea {
   width: 100%;
   resize: vertical;
@@ -285,6 +320,25 @@ button {
 
 .markdown-content {
   font-size: var(--reader-font-size, 1rem);
+  line-height: var(--reader-body-line-height, 1.75);
+}
+
+.reader-body-content {
+  font-size: var(--reader-body-font-size, var(--reader-font-size, 1rem));
+  line-height: var(--reader-body-line-height, 1.75);
+}
+
+.reader-summary-content {
+  font-size: var(--reader-summary-font-size, var(--reader-body-font-size, 1rem));
+  line-height: var(--reader-summary-line-height, 1.68);
+}
+
+.reader-explanation-content {
+  font-size: var(
+    --reader-explanation-font-size,
+    var(--reader-body-font-size, var(--reader-font-size, 1rem))
+  );
+  line-height: var(--reader-explanation-line-height, 1.65);
 }
 
 .markdown-content :is(h1, h2, h3, h4) {
@@ -486,7 +540,9 @@ button {
 }
 
 .inline-cite-modal-markdown {
-  font-size: 1rem;
+  font-size: var(--reader-body-font-size, var(--reader-font-size, 1rem));
+  line-height: var(--reader-body-line-height, 1.75);
+  color: #24364a;
 }
 
 .inline-cite-modal-markdown :is(h1, h2, h3, h4) {
@@ -571,7 +627,12 @@ button {
 }
 
 .inline-cite-evidence-markdown {
-  font-size: 0.96rem;
+  font-size: var(
+    --reader-explanation-font-size,
+    var(--reader-body-font-size, var(--reader-font-size, 1rem))
+  );
+  line-height: var(--reader-explanation-line-height, 1.65);
+  color: #304156;
 }
 
 .inline-cite-evidence-markdown :is(h1, h2, h3, h4) {
@@ -843,8 +904,6 @@ button {
 .period-summary-text {
   margin: 0;
   color: #2d4058;
-  font-size: 0.92rem;
-  line-height: 1.65;
 }
 
 .slide-text-content {

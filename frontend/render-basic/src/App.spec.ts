@@ -16,26 +16,123 @@ import App from "./App.vue";
 import type { ViewerMaterial, ViewerMaterialSummary } from "./types";
 
 const {
+  fetchQuestionConversationDetailMock,
+  fetchSectionQuestionConversationMock,
   fetchMaterialSummariesMock,
   fetchViewerMaterialMock,
+  requestTextPolishingMock,
   submitQuestionMock,
   typesetElementMock,
 } = vi.hoisted(() => ({
+  fetchQuestionConversationDetailMock: vi.fn(),
+  fetchSectionQuestionConversationMock: vi.fn(),
   fetchMaterialSummariesMock: vi.fn<() => Promise<ViewerMaterialSummary[]>>(),
   fetchViewerMaterialMock: vi.fn<(materialKey: string) => Promise<ViewerMaterial>>(),
+  requestTextPolishingMock: vi.fn(),
   submitQuestionMock: vi.fn(),
   typesetElementMock: vi.fn(async () => undefined),
 }));
 
 vi.mock("./api", () => ({
+  fetchQuestionConversationDetail: fetchQuestionConversationDetailMock,
+  fetchSectionQuestionConversation: fetchSectionQuestionConversationMock,
   fetchMaterialSummaries: fetchMaterialSummariesMock,
   fetchViewerMaterial: fetchViewerMaterialMock,
+  requestTextPolishing: requestTextPolishingMock,
   submitQuestion: submitQuestionMock,
 }));
 
 vi.mock("./composables/useMathJax", () => ({
   typesetElement: typesetElementMock,
 }));
+
+type IntersectionCallback = (
+  entries: Array<Pick<IntersectionObserverEntry, "isIntersecting" | "target">>
+) => void;
+
+class MockIntersectionObserver {
+  static instances: MockIntersectionObserver[] = [];
+
+  private readonly callback: IntersectionCallback;
+
+  private readonly observedElements = new Set<Element>();
+
+  constructor(callback: IntersectionCallback) {
+    this.callback = callback;
+    MockIntersectionObserver.instances.push(this);
+  }
+
+  observe(element: Element): void {
+    this.observedElements.add(element);
+  }
+
+  unobserve(element: Element): void {
+    this.observedElements.delete(element);
+  }
+
+  disconnect(): void {
+    this.observedElements.clear();
+  }
+
+  triggerBySectionId(sectionId: string, isIntersecting: boolean): void {
+    const matchedEntry = [...this.observedElements]
+      .filter(
+        (element) =>
+          element instanceof HTMLElement && element.dataset.sectionId === sectionId
+      )
+      .map((element) => ({
+        isIntersecting,
+        target: element,
+      }));
+    if (matchedEntry.length > 0) {
+      this.callback(matchedEntry);
+    }
+  }
+}
+
+function triggerSectionVisibility(sectionId: string, isIntersecting: boolean): void {
+  for (const observer of MockIntersectionObserver.instances) {
+    observer.triggerBySectionId(sectionId, isIntersecting);
+  }
+}
+
+/**
+ * 作用：
+ *   为不同润色目标构造默认成功响应，减少各个测试对调用顺序的耦合。
+ *
+ * 调用场景：
+ *   前端 App 回归测试在需要默认成功结果时复用。
+ */
+function buildPolishingSuccessResponse(payload: {
+  target_type: string;
+  target_id: string;
+  source_hash: string;
+}): {
+  target_type: string;
+  target_id: string;
+  source_hash: string;
+  status: "success";
+  polished_text: string;
+  cache_hit: boolean;
+  error_code: null;
+  error_message: null;
+} {
+  const polishedTextByTargetType: Record<string, string> = {
+    section: "润色后的正文",
+    fragment: "润色后的引用全文",
+    period_summary: "润色后的 Period Summary 文案。",
+  };
+  return {
+    target_type: payload.target_type,
+    target_id: payload.target_id,
+    source_hash: payload.source_hash,
+    status: "success",
+    polished_text: polishedTextByTargetType[payload.target_type] ?? "润色后的正文",
+    cache_hit: false,
+    error_code: null,
+    error_message: null,
+  };
+}
 
 function buildViewerMaterial(): ViewerMaterial {
   return {
@@ -47,6 +144,8 @@ function buildViewerMaterial(): ViewerMaterial {
       question: true,
       feedback: false,
       annotation: false,
+      text_polishing: true,
+      text_polishing_min_length: 2,
     },
     before_all_sections: [],
     periods: [
@@ -180,6 +279,8 @@ function buildViewerMaterial(): ViewerMaterial {
 
 describe("App slide rendering", () => {
   beforeEach(() => {
+    MockIntersectionObserver.instances = [];
+    vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
     fetchMaterialSummariesMock.mockResolvedValue([
       {
         key: "sample-course",
@@ -190,10 +291,52 @@ describe("App slide rendering", () => {
       },
     ]);
     fetchViewerMaterialMock.mockResolvedValue(buildViewerMaterial());
+    fetchSectionQuestionConversationMock.mockReset();
+    fetchSectionQuestionConversationMock.mockResolvedValue(null);
+    fetchQuestionConversationDetailMock.mockReset();
+    fetchQuestionConversationDetailMock.mockResolvedValue({
+      conversation_id: "conversation_001",
+      material_key: "sample-course",
+      material_id: "material_test",
+      material_fingerprint: "fingerprint_001",
+      message_count: 2,
+      created_at: "2026-01-01T00:00:00+00:00",
+      updated_at: "2026-01-01T00:00:10+00:00",
+      anchor: {
+        anchor_type: "section",
+        period_id: "period_001",
+        section_id: "section_001",
+      },
+      messages: [
+        {
+          message_id: "message_001",
+          question_id: "question_001",
+          role: "user",
+          message_order: 1,
+          content: "历史问题",
+          created_at: "2026-01-01T00:00:00+00:00",
+        },
+        {
+          message_id: "message_002",
+          question_id: "question_001",
+          answer_id: "answer_001",
+          role: "assistant",
+          message_order: 2,
+          content: "历史回答",
+          answer_status: "answered",
+          created_at: "2026-01-01T00:00:01+00:00",
+        },
+      ],
+    });
+    requestTextPolishingMock.mockReset();
+    requestTextPolishingMock.mockImplementation(async (payload) =>
+      buildPolishingSuccessResponse(payload)
+    );
     typesetElementMock.mockClear();
     submitQuestionMock.mockReset();
     document.body.innerHTML = "";
     submitQuestionMock.mockResolvedValue({
+      conversation_id: "conversation_001",
       question_id: "question_001",
       answer: {
         status: "answered",
@@ -257,6 +400,21 @@ describe("App slide rendering", () => {
   });
 
   it("会在右侧信息区展示当前 period 摘要", async () => {
+    requestTextPolishingMock.mockImplementationOnce(async (payload) => {
+      if (payload.target_type === "period_summary") {
+        return {
+          target_type: "period_summary",
+          target_id: "period_001",
+          source_hash: payload.source_hash,
+          status: "error",
+          polished_text: null,
+          cache_hit: false,
+          error_code: "model_error",
+          error_message: "暂不润色摘要。",
+        };
+      }
+      return buildPolishingSuccessResponse(payload);
+    });
     const wrapper = mount(App);
 
     await flushPromises();
@@ -264,6 +422,64 @@ describe("App slide rendering", () => {
     const summaryBlock = wrapper.find(".period-summary-block");
     expect(summaryBlock.exists()).toBe(true);
     expect(summaryBlock.text()).toContain("当前 period 的阅读目标");
+  });
+
+  it("会自动润色 Period Summary，并允许在原文和润色版之间切换", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    expect(requestTextPolishingMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target_type: "period_summary",
+        target_id: "period_001",
+        source_text:
+          "这一段先说明当前 period 的阅读目标，再概括本段如何通过正文和引用来源帮助用户建立整体理解。",
+      })
+    );
+    expect(wrapper.text()).toContain("润色后的 Period Summary 文案。");
+
+    const polishButton = wrapper.get("[data-testid='period-summary-polish-button']");
+    expect(polishButton.text()).toContain("看原文");
+
+    await polishButton.trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("当前 period 的阅读目标");
+
+    await wrapper.get("[data-testid='period-summary-polish-button']").trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("润色后的 Period Summary 文案。");
+  });
+
+  it("会在根容器暴露阅读字号语义变量，并让 period 摘要接入摘要阅读区 class", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    const appShell = wrapper.get(".app-shell");
+    expect(appShell.attributes("style")).toContain("--reader-font-size:");
+    expect(appShell.attributes("style")).toContain("--reader-summary-font-size:");
+    expect(appShell.attributes("style")).toContain("--reader-explanation-font-size:");
+
+    const summaryText = wrapper.get(".period-summary-text");
+    expect(summaryText.classes()).toContain("reader-summary-content");
+  });
+
+  it("会把阅读字号语义变量同步到文档根节点，供 Teleport 弹层继承", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    const fontInput = wrapper.get("input[type='number']");
+    await fontInput.setValue("28");
+    await fontInput.trigger("change");
+    await flushPromises();
+
+    const rootStyle = document.documentElement.style;
+    expect(rootStyle.getPropertyValue("--reader-font-size")).toBe("28px");
+    expect(rootStyle.getPropertyValue("--reader-body-font-size")).toBe("28px");
+    expect(rootStyle.getPropertyValue("--reader-summary-font-size")).toBe("26px");
+    expect(rootStyle.getPropertyValue("--reader-explanation-font-size")).toBe("27px");
   });
 
   it("会让 slide 预览遮罩层级高于 cite 弹层", () => {
@@ -287,6 +503,7 @@ describe("App slide rendering", () => {
     await flushPromises();
 
     await wrapper.find("[data-testid='section-question-button']").trigger("click");
+    await flushPromises();
     await wrapper.find("[data-testid='question-textarea']").setValue("这里为什么这样定义？");
     await wrapper.find("[data-testid='question-submit-button']").trigger("click");
     await flushPromises();
@@ -294,6 +511,7 @@ describe("App slide rendering", () => {
     expect(submitQuestionMock).toHaveBeenCalledWith({
       material_key: "sample-course",
       question_text: "这里为什么这样定义？",
+      conversation_id: null,
       anchor: {
         anchor_type: "section",
         period_id: "period_001",
@@ -326,6 +544,7 @@ describe("App slide rendering", () => {
     expect(submitQuestionMock).toHaveBeenCalledWith({
       material_key: "sample-course",
       question_text: "这个来源是什么意思？",
+      conversation_id: null,
       anchor: {
         anchor_type: "fragment",
         period_id: "period_001",
@@ -336,5 +555,297 @@ describe("App slide rendering", () => {
       selected_text: null,
       context_excerpt: "引用全文",
     });
+  });
+
+  it("会在 section 旁打开历史会话并展示消息流", async () => {
+    fetchSectionQuestionConversationMock.mockResolvedValueOnce({
+      conversation_id: "conversation_001",
+      material_key: "sample-course",
+      material_id: "material_test",
+      material_fingerprint: "fingerprint_001",
+      message_count: 2,
+      created_at: "2026-01-01T00:00:00+00:00",
+      updated_at: "2026-01-01T00:00:10+00:00",
+      anchor: {
+        anchor_type: "section",
+        period_id: "period_001",
+        section_id: "section_001",
+      },
+    });
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    await wrapper.find("[data-testid='section-conversation-button']").trigger("click");
+    await flushPromises();
+
+    expect(fetchSectionQuestionConversationMock).toHaveBeenCalledWith(
+      "sample-course",
+      "section_001"
+    );
+    expect(fetchQuestionConversationDetailMock).toHaveBeenCalledWith("conversation_001");
+    expect(wrapper.text()).toContain("历史问题");
+    expect(wrapper.text()).toContain("历史回答");
+  });
+
+  it("继续追问时会携带 conversation_id 并把新回答追加到消息流", async () => {
+    fetchSectionQuestionConversationMock.mockResolvedValueOnce({
+      conversation_id: "conversation_001",
+      material_key: "sample-course",
+      material_id: "material_test",
+      material_fingerprint: "fingerprint_001",
+      message_count: 2,
+      created_at: "2026-01-01T00:00:00+00:00",
+      updated_at: "2026-01-01T00:00:10+00:00",
+      anchor: {
+        anchor_type: "section",
+        period_id: "period_001",
+        section_id: "section_001",
+      },
+    });
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    await wrapper.find("[data-testid='section-conversation-button']").trigger("click");
+    await flushPromises();
+    await wrapper.find("[data-testid='question-textarea']").setValue("继续问一个例子");
+    await wrapper.find("[data-testid='question-submit-button']").trigger("click");
+    await flushPromises();
+
+    expect(submitQuestionMock).toHaveBeenLastCalledWith({
+      material_key: "sample-course",
+      question_text: "继续问一个例子",
+      conversation_id: "conversation_001",
+      anchor: {
+        anchor_type: "section",
+        period_id: "period_001",
+        section_id: "section_001",
+      },
+      selected_text: null,
+      context_excerpt: "正文",
+    });
+    expect(wrapper.text()).toContain("继续问一个例子");
+    expect(wrapper.text()).toContain("这是本次问题的回答。");
+  });
+
+  it("会为 section 提供润色入口，并允许在原文和润色版之间切换", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+    triggerSectionVisibility("section_001", true);
+    await flushPromises();
+
+    const polishButton = wrapper.get("[data-testid='section-polish-button']");
+    expect(requestTextPolishingMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target_type: "section",
+        target_id: "section_001",
+        source_text: "正文[cite:F0001]",
+      })
+    );
+    expect(wrapper.text()).toContain("润色后的正文");
+
+    await polishButton.trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("正文");
+
+    await wrapper.get("[data-testid='section-polish-button']").trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("润色后的正文");
+  });
+
+  it("会在润色失败时保留原文并展示轻量错误提示", async () => {
+    requestTextPolishingMock.mockImplementation((payload) => {
+      if (payload.target_type === "section" && payload.target_id === "section_001") {
+        return Promise.resolve({
+          target_type: "section",
+          target_id: "section_001",
+          source_hash: payload.source_hash,
+          status: "error",
+          polished_text: null,
+          cache_hit: false,
+          error_code: "model_error",
+          error_message: "上游模型暂时不可用。",
+        });
+      }
+      return Promise.resolve(buildPolishingSuccessResponse(payload));
+    });
+    const wrapper = mount(App);
+
+    await flushPromises();
+    triggerSectionVisibility("section_001", true);
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("正文");
+    expect(wrapper.text()).toContain("上游模型暂时不可用。");
+    expect(wrapper.findAll("[data-testid='section-polish-button']")).toHaveLength(0);
+  });
+
+  it("会在 section 进入视口后自动润色，并允许局部切换显示版本", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    const globalToggle = wrapper.get("[data-testid='global-polish-toggle']");
+    expect(globalToggle.text()).toContain("自动润色");
+    requestTextPolishingMock.mockClear();
+
+    triggerSectionVisibility("section_001", true);
+    await flushPromises();
+
+    expect(requestTextPolishingMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target_type: "section",
+        target_id: "section_001",
+      })
+    );
+    expect(wrapper.text()).toContain("润色后的正文");
+    expect(wrapper.get("[data-testid='section-polish-button']").text()).toContain("看原文");
+
+    await wrapper.get("[data-testid='section-polish-button']").trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("正文");
+
+    await wrapper.get("[data-testid='section-polish-button']").trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("润色后的正文");
+  });
+
+  it("会在 cite 详情打开后自动润色 fragment/source 文本", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+    await wrapper.get("[data-cite-token='true']").trigger("click");
+    await flushPromises();
+
+    expect(requestTextPolishingMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target_type: "fragment",
+        target_id: "F0001",
+        source_text: "引用全文",
+      })
+    );
+    expect(document.body.textContent).toContain("润色后的引用全文");
+  });
+
+  it("关闭自动润色后，不会再为新可见 section 或新打开来源自动请求", async () => {
+    fetchViewerMaterialMock.mockResolvedValueOnce({
+      ...buildViewerMaterial(),
+      periods: [
+        {
+          ...buildViewerMaterial().periods[0],
+          sections: [
+            {
+              ...buildViewerMaterial().periods[0].sections[0],
+              section_id: "section_001",
+            },
+            {
+              ...buildViewerMaterial().periods[0].sections[0],
+              section_id: "section_002",
+              content: "这是第二段同样足够长的正文内容。",
+              content_with_cite: "这是第二段同样足够长的正文内容。[cite:F0001]",
+              interaction_context: {
+                ...buildViewerMaterial().periods[0].sections[0].interaction_context,
+                section_id: "section_002",
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const wrapper = mount(App);
+
+    await flushPromises();
+    triggerSectionVisibility("section_001", true);
+    await flushPromises();
+
+    expect(requestTextPolishingMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target_type: "section",
+        target_id: "section_001",
+      })
+    );
+
+    await wrapper.get("[data-testid='global-polish-toggle']").trigger("click");
+    await flushPromises();
+
+    const callCountAfterDisabling = requestTextPolishingMock.mock.calls.length;
+    triggerSectionVisibility("section_002", true);
+    await flushPromises();
+
+    await wrapper.get("[data-cite-token='true']").trigger("click");
+    await flushPromises();
+
+    expect(requestTextPolishingMock.mock.calls.length).toBe(callCountAfterDisabling);
+  });
+
+  it("section 已有成功结果后重新进入视口，不会重复请求，也不会误切换回原文", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+    triggerSectionVisibility("section_001", true);
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("润色后的正文");
+    await wrapper.get("[data-testid='section-polish-button']").trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("正文");
+
+    triggerSectionVisibility("section_001", false);
+    triggerSectionVisibility("section_001", true);
+    await flushPromises();
+
+    expect(
+      requestTextPolishingMock.mock.calls.filter(
+        ([payload]) =>
+          payload.target_type === "section" && payload.target_id === "section_001"
+      )
+    ).toHaveLength(1);
+    expect(wrapper.text()).toContain("正文");
+    expect(wrapper.get("[data-testid='section-polish-button']").text()).toContain("看润色版");
+  });
+
+  it("error 目标不会因重新进入视口或局部按钮而无限自动重试", async () => {
+    requestTextPolishingMock.mockImplementation((payload) => {
+      if (payload.target_type === "section" && payload.target_id === "section_001") {
+        return Promise.resolve({
+          target_type: "section",
+          target_id: "section_001",
+          source_hash: payload.source_hash,
+          status: "error",
+          polished_text: null,
+          cache_hit: false,
+          error_code: "model_error",
+          error_message: "上游模型暂时不可用。",
+        });
+      }
+      return Promise.resolve(buildPolishingSuccessResponse(payload));
+    });
+    const wrapper = mount(App);
+
+    await flushPromises();
+    triggerSectionVisibility("section_001", true);
+    await flushPromises();
+
+    expect(
+      requestTextPolishingMock.mock.calls.filter(
+        ([payload]) =>
+          payload.target_type === "section" && payload.target_id === "section_001"
+      )
+    ).toHaveLength(1);
+    expect(wrapper.text()).toContain("上游模型暂时不可用。");
+    expect(wrapper.findAll("[data-testid='section-polish-button']")).toHaveLength(0);
+
+    triggerSectionVisibility("section_001", false);
+    triggerSectionVisibility("section_001", true);
+    await flushPromises();
+
+    expect(
+      requestTextPolishingMock.mock.calls.filter(
+        ([payload]) =>
+          payload.target_type === "section" && payload.target_id === "section_001"
+      )
+    ).toHaveLength(1);
   });
 });

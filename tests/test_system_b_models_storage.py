@@ -15,6 +15,9 @@ import pytest
 from pydantic import ValidationError
 
 from study_content_opt.system_b.models import (
+    ConversationDetail,
+    ConversationMessage,
+    ConversationRecord,
     LearnerProfile,
     QuestionAnchor,
     QuestionAnalysis,
@@ -173,3 +176,98 @@ def test_file_storage_round_trips_questions_analyses_and_profiles(tmp_path: Path
         material_key="sample_course",
         material_fingerprint="abc123",
     ) == profile
+
+
+def test_file_storage_round_trips_conversations_and_messages(tmp_path: Path) -> None:
+    """文件存储应支持显式会话元数据和消息流的写入与回读。"""
+
+    storage = SystemBFileStorage(tmp_path / "system_b")
+    snapshot = _build_snapshot()
+    conversation = ConversationRecord(
+        conversation_id="conversation_001",
+        material_key=snapshot.material_key,
+        material_id=snapshot.material_id,
+        material_fingerprint=snapshot.material_fingerprint,
+        anchor=QuestionAnchor(
+            anchor_type="section",
+            period_id="period_001",
+            section_id="section_001",
+        ),
+        message_count=4,
+    )
+    user_message = ConversationMessage(
+        message_id="message_001",
+        conversation_id="conversation_001",
+        question_id="q1",
+        role="user",
+        message_order=1,
+        content="什么是自由度？",
+    )
+    assistant_message = ConversationMessage(
+        message_id="message_002",
+        conversation_id="conversation_001",
+        question_id="q1",
+        answer_id="a1",
+        role="assistant",
+        message_order=2,
+        content="自由度表示描述系统状态所需的独立变量个数。",
+        answer_status="answered",
+    )
+
+    storage.append_conversation(conversation)
+    storage.append_conversation_message(user_message)
+    storage.append_conversation_message(assistant_message)
+
+    assert storage.get_conversation("conversation_001") == conversation
+    assert (
+        storage.get_section_conversation(
+            material_key="sample_course",
+            material_fingerprint="abc123",
+            section_id="section_001",
+        )
+        == conversation
+    )
+    assert storage.list_conversation_messages("conversation_001") == [
+        user_message,
+        assistant_message,
+    ]
+    assert storage.get_conversation_detail("conversation_001") == ConversationDetail(
+        conversation=conversation,
+        messages=[user_message, assistant_message],
+    )
+
+
+def test_file_storage_builds_implicit_legacy_section_conversation(tmp_path: Path) -> None:
+    """旧问题记录没有显式会话时，仍应能按 section 回读隐式单消息会话。"""
+
+    storage = SystemBFileStorage(tmp_path / "system_b")
+    snapshot = _build_snapshot()
+    legacy_record = QuestionRecord(
+        question_id="legacy_q1",
+        material_key=snapshot.material_key,
+        material_id=snapshot.material_id,
+        material_fingerprint=snapshot.material_fingerprint,
+        question_text="旧问题还能看到吗？",
+        anchor=QuestionAnchor(
+            anchor_type="section",
+            period_id="period_001",
+            section_id="section_001",
+        ),
+        context_snapshot=snapshot,
+    )
+    storage.append_question(legacy_record)
+
+    implicit_conversation = storage.get_section_conversation(
+        material_key="sample_course",
+        material_fingerprint="abc123",
+        section_id="section_001",
+    )
+    assert implicit_conversation is not None
+    assert implicit_conversation.conversation_id == "legacy::legacy_q1"
+    assert implicit_conversation.message_count == 1
+
+    detail = storage.get_conversation_detail("legacy::legacy_q1")
+    assert detail is not None
+    assert detail.conversation == implicit_conversation
+    assert [message.role for message in detail.messages] == ["user"]
+    assert detail.messages[0].content == "旧问题还能看到吗？"

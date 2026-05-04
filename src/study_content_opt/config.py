@@ -29,6 +29,7 @@ class LLMOperationOverride(BaseModel):
     model: str | None = None
     base_url: str | None = None
     credential_source: str | None = None
+    use_responses_api: bool | None = None
 
 
 class AppSettings(BaseSettings):
@@ -70,6 +71,13 @@ class AppSettings(BaseSettings):
     llm_cache_model_equivalence_groups: dict[str, list[str]] = Field(default_factory=dict)
     llm_cache_compatible_match_operations: dict[str, list[str]] = Field(default_factory=dict)
     llm_writing_style_prompt: str = ""
+    viewer_text_polishing_enabled: bool = False
+    viewer_text_polishing_prompt_version: str = "v1"
+    viewer_text_polishing_min_length: int = Field(default=40, ge=1)
+    viewer_text_polishing_cache_subdir: str = "viewer_text_polishing"
+    viewer_text_polishing_style_prompt: str = ""
+    viewer_text_polishing_api_key: str | None = None
+    viewer_text_polishing_base_url: str | None = None
     llm_openai_use_responses_api: bool = True
     llm_openai_output_version: str | None = "responses/v1"
     llm_openai_use_previous_response_id: bool = False

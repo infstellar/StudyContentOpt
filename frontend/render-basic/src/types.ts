@@ -187,6 +187,8 @@ export interface ViewerMaterial {
     question: boolean;
     feedback: boolean;
     annotation: boolean;
+    text_polishing: boolean;
+    text_polishing_min_length: number;
   };
   course_overview?: ViewerCourseOverview | null;
   before_all_sections: ViewerSection[];
@@ -199,6 +201,7 @@ export interface ViewerMaterial {
 export interface SubmitQuestionPayload {
   material_key: string;
   question_text: string;
+  conversation_id?: string | null;
   anchor: {
     anchor_type: "material" | "section" | "fragment" | "cite" | "slide" | "interactive_block";
     period_id?: string | null;
@@ -214,10 +217,55 @@ export interface SubmitQuestionPayload {
 }
 
 export interface SubmitQuestionResponse {
+  conversation_id: string;
   question_id: string;
   answer: {
     status: "answered" | "failed";
     content: string;
     error_message?: string | null;
   };
+}
+
+export interface QuestionConversationSummary {
+  conversation_id: string;
+  material_key: string;
+  material_id: string;
+  material_fingerprint: string;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+  anchor: SubmitQuestionPayload["anchor"];
+}
+
+export interface QuestionConversationMessage {
+  message_id: string;
+  question_id: string;
+  answer_id?: string | null;
+  role: "user" | "assistant";
+  message_order: number;
+  content: string;
+  answer_status?: "answered" | "failed" | null;
+  created_at: string;
+}
+
+export interface QuestionConversationDetail extends QuestionConversationSummary {
+  messages: QuestionConversationMessage[];
+}
+
+export interface ViewerTextPolishingRequest {
+  target_type: "section" | "fragment" | "period_summary";
+  target_id: string;
+  source_text: string;
+  source_hash: string;
+}
+
+export interface ViewerTextPolishingResponse {
+  target_type: "section" | "fragment" | "period_summary";
+  target_id: string;
+  source_hash: string;
+  status: "success" | "error";
+  polished_text?: string | null;
+  cache_hit: boolean;
+  error_code?: "disabled" | "empty_text" | "text_too_short" | "model_error" | null;
+  error_message?: string | null;
 }
