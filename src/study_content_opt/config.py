@@ -88,6 +88,7 @@ class AppSettings(BaseSettings):
     openai_base_url: str | None = None
     openai_fallback_api_key: str | None = None
     openai_fallback_base_url: str | None = None
+    drawing_explanation_image_model: str = "gpt-image-2-packy"
     google_api_key: str | None = None
     google_base_url: str | None = None
 

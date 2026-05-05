@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
@@ -19,6 +20,14 @@ AnchorType = Literal["material", "section", "fragment", "cite", "slide", "intera
 AnswerStatus = Literal["answered", "failed"]
 AnalysisStatus = Literal["pending", "completed", "failed"]
 ConversationMessageRole = Literal["user", "assistant"]
+ManualStrategyErrorCode = Literal[
+    "unsupported_strategy",
+    "invalid_anchor",
+    "stale_context",
+    "configuration_error",
+    "model_error",
+    "unsupported_image_generation",
+]
 
 
 def _now_iso() -> str:
@@ -217,6 +226,45 @@ class QuestionSubmissionRequest(BaseModel):
         return stripped
 
 
+class ManualStrategyInvocationRequest(BaseModel):
+    """主动调用策略请求。
+
+    作用：
+        表示前端或未来 system_b 主动触发的按需策略请求，
+        由 webapp 作为 HTTP 入口转交给 system_b 服务。
+
+    调用场景：
+        `POST /api/manual-strategy-invocations` 请求体使用该对象。
+    """
+
+    material_key: str
+    material_fingerprint: str
+    strategy_name: str
+    anchor: QuestionAnchor = Field(default_factory=lambda: QuestionAnchor(anchor_type="material"))
+    selected_text: str | None = None
+    drawing_instructions: str | None = None
+
+    @field_validator("material_key", "material_fingerprint", "strategy_name")
+    @classmethod
+    def require_non_blank_request_identity(cls, value: str) -> str:
+        """校验主动调用请求的身份字段必须非空。"""
+
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("required manual strategy field must not be blank.")
+        return stripped
+
+    @field_validator("selected_text", "drawing_instructions")
+    @classmethod
+    def normalize_optional_request_text(cls, value: str | None) -> str | None:
+        """把可选文本统一去掉首尾空白，空串视为缺失。"""
+
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+
 class QuestionAnswer(BaseModel):
     """单次问题即时解答。
 
@@ -318,6 +366,107 @@ class ConversationDetail(BaseModel):
 
     conversation: ConversationRecord
     messages: list[ConversationMessage] = Field(default_factory=list)
+
+
+class DrawingExplanationContext(BaseModel):
+    """绘图解释上下文快照。
+
+    作用：
+        把某个阅读锚点周围的课程信息、正文和用户附加说明整理成稳定 prompt 输入。
+
+    调用场景：
+        system_b 的主动调用策略服务在真正调用图像模型前构造该对象。
+    """
+
+    material_key: str
+    material_id: str
+    material_fingerprint: str
+    strategy_name: str = "drawing_explanation"
+    anchor: QuestionAnchor
+    anchor_summary: str
+    primary_excerpt: str
+    supporting_context: str
+    title: str
+    period_id: str | None = None
+    period_title: str | None = None
+    period_teaching_goal: str | None = None
+    period_summary: str | None = None
+    selected_text: str | None = None
+    drawing_instructions: str | None = None
+
+
+class DrawingExplanationPayload(BaseModel):
+    """绘图解释结果载荷。
+
+    作用：
+        保存一张绘图解释图片的渲染信息、来源锚点和持久化路径，
+        让 webapp 可以直接返回给前端渲染。
+
+    调用场景：
+        主动调用策略成功后由 system_b 返回，并作为 webapp 响应 payload。
+    """
+
+    kind: Literal["drawing_explanation"] = "drawing_explanation"
+    strategy_name: Literal["drawing_explanation"] = "drawing_explanation"
+    material_key: str = ""
+    material_id: str = ""
+    material_fingerprint: str = ""
+    anchor: QuestionAnchor = Field(default_factory=lambda: QuestionAnchor(anchor_type="material"))
+    title: str = "绘图解释"
+    prompt_summary: str = ""
+    image_url: str = ""
+    artifact_path: Path = Field(default_factory=Path)
+    model_name: str = "gpt-image-2"
+    selected_text: str | None = None
+    drawing_instructions: str | None = None
+    created_at: str = Field(default_factory=_now_iso)
+
+    @classmethod
+    def build_generated_artifact(
+        cls,
+        *,
+        image_url: str,
+        artifact_path: Path,
+        model_name: str,
+    ) -> DrawingExplanationPayload:
+        """构造最小可持久化绘图结果对象。
+
+        作用：
+            供图像 provider 在只知道文件路径与可访问 URL 的情况下，
+            先生成一个最小结果，再由 system_b 填充上下文信息。
+
+        调用场景：
+            `generate_drawing_explanation_image()` 成功后调用。
+        """
+
+        return cls(
+            image_url=image_url,
+            artifact_path=artifact_path,
+            model_name=model_name,
+        )
+
+
+class ManualStrategyInvocationResponse(BaseModel):
+    """主动调用策略响应。
+
+    作用：
+        统一返回成功或失败状态、缓存命中情况和策略结果载荷，
+        让 webapp 直接透传给前端。
+
+    调用场景：
+        `LearnerProfileService.invoke_manual_strategy()` 的返回值。
+    """
+
+    strategy_name: str
+    material_key: str
+    material_fingerprint: str
+    anchor: QuestionAnchor
+    status: Literal["success", "error"]
+    cache_hit: bool = False
+    result: DrawingExplanationPayload | None = None
+    error_code: ManualStrategyErrorCode | None = None
+    error_message: str | None = None
+    created_at: str = Field(default_factory=_now_iso)
 
 
 class QuestionAnalysis(BaseModel):

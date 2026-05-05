@@ -18,6 +18,7 @@ from urllib.parse import quote
 from fastapi import HTTPException, status
 
 from study_content_opt.config import AppSettings
+from study_content_opt.system_b.service import compute_material_fingerprint
 from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
     sanitize_markdown_text,
 )
@@ -166,6 +167,8 @@ class ArtifactMaterialService:
 
         material_path = self._resolve_material_json_path(material_key)
         learning_material = self._load_learning_material(material_path)
+        raw_material = json.loads(material_path.read_text(encoding="utf-8"))
+        material_fingerprint = compute_material_fingerprint(raw_material)
         fragment_lookup = {
             fragment.cite_id: fragment
             for fragment in learning_material.fragments
@@ -242,6 +245,7 @@ class ArtifactMaterialService:
         return ViewerMaterial(
             material_key=material_key,
             material_id=learning_material.material_id,
+            material_fingerprint=material_fingerprint,
             title=learning_material.title,
             capabilities={
                 "question": True,
@@ -249,6 +253,8 @@ class ArtifactMaterialService:
                 "annotation": False,
                 "text_polishing": self.settings.viewer_text_polishing_enabled,
                 "text_polishing_min_length": self.settings.viewer_text_polishing_min_length,
+                "manual_strategy_invocation": True,
+                "available_manual_strategies": ["drawing_explanation"],
             },
             course_overview=(
                 ViewerCourseOverview.model_validate(

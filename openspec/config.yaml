@@ -2,6 +2,13 @@ schema: spec-driven
 context: |
   语言：中文（简体）
   所有产出物必须用简体中文撰写。
+rules:
+  design:
+    - 若变更涉及前端页面、交互、样式、路由、可视化或用户操作流程，design 中必须说明浏览器验证范围，包括需要覆盖的页面、关键主流程和必要的边界场景。
+  tasks:
+    - 若变更涉及前端页面、交互、样式、路由、可视化或用户操作流程，tasks 中必须包含单独的浏览器验证任务，不能只写笼统的“自行测试”。
+    - 每次执行浏览器验证前，必须先运行 `./run_dev_stack_in_tmux.sh --no-attach` 重启前后端联调环境。
+    - 若验证依赖 artifacts，任务中必须提醒使用当前最新一次有效运行生成的 artifacts，不得直接复用旧产物。
 # Project context (optional)
 # This is shown to AI when creating artifacts.
 # Add your tech stack, conventions, style guides, domain knowledge, etc.

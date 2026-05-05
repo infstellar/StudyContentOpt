@@ -17,3 +17,4 @@ frontend/render-basic/dist/
 err.log
 error.log
 .playwright-mcp/
+.agents/

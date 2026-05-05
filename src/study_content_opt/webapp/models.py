@@ -31,6 +31,8 @@ class ViewerCapabilities(BaseModel):
     annotation: bool = False
     text_polishing: bool = False
     text_polishing_min_length: int = 0
+    manual_strategy_invocation: bool = False
+    available_manual_strategies: list[str] = Field(default_factory=list)
 
 
 class InteractionContext(BaseModel):
@@ -391,6 +393,7 @@ class ViewerMaterial(BaseModel):
     api_version: str = "v1"
     material_key: str
     material_id: str
+    material_fingerprint: str
     title: str
     capabilities: ViewerCapabilities = Field(default_factory=ViewerCapabilities)
     course_overview: ViewerCourseOverview | None = None
@@ -469,6 +472,83 @@ class SubmitQuestionResponse(BaseModel):
     conversation_id: str
     question_id: str
     answer: QuestionAnswerResponse
+
+
+class ManualStrategyInvocationRequestDTO(BaseModel):
+    """主动调用策略请求 DTO。
+
+    作用：
+        接收前端提交的策略名、材料指纹、锚点和绘图附加说明，
+        并在路由层转换为 system_b 请求对象。
+
+    调用场景：
+        `POST /api/manual-strategy-invocations` 请求体使用该对象。
+    """
+
+    material_key: str
+    material_fingerprint: str
+    strategy_name: str
+    anchor: QuestionAnchorDTO = Field(
+        default_factory=lambda: QuestionAnchorDTO(anchor_type="material")
+    )
+    selected_text: str | None = None
+    drawing_instructions: str | None = None
+
+
+class DrawingExplanationResultPayloadDTO(BaseModel):
+    """绘图解释结果 DTO。
+
+    作用：
+        为前端提供可直接渲染的图片结果、来源锚点和调试元信息，
+        无需解析 Markdown 或 provider 原始返回。
+
+    调用场景：
+        主动调用策略成功响应中的 `result` 字段使用该对象。
+    """
+
+    kind: Literal["drawing_explanation"]
+    strategy_name: Literal["drawing_explanation"]
+    material_key: str
+    material_id: str
+    material_fingerprint: str
+    anchor: QuestionAnchorDTO
+    title: str
+    prompt_summary: str
+    image_url: str
+    artifact_path: str
+    model_name: str
+    selected_text: str | None = None
+    drawing_instructions: str | None = None
+    created_at: str
+
+
+class ManualStrategyInvocationResponseDTO(BaseModel):
+    """主动调用策略响应 DTO。
+
+    作用：
+        统一对前端返回成功/失败状态、缓存命中标记与稳定错误码。
+
+    调用场景：
+        `POST /api/manual-strategy-invocations` 的响应体使用该对象。
+    """
+
+    strategy_name: str
+    material_key: str
+    material_fingerprint: str
+    anchor: QuestionAnchorDTO
+    status: Literal["success", "error"]
+    cache_hit: bool = False
+    result: DrawingExplanationResultPayloadDTO | None = None
+    error_code: Literal[
+        "unsupported_strategy",
+        "invalid_anchor",
+        "stale_context",
+        "configuration_error",
+        "model_error",
+        "unsupported_image_generation",
+    ] | None = None
+    error_message: str | None = None
+    created_at: str
 
 
 class ConversationMessageResponse(BaseModel):

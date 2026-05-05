@@ -1,6 +1,8 @@
 import type {
   QuestionConversationDetail,
   QuestionConversationSummary,
+  ManualStrategyInvocationRequest,
+  ManualStrategyInvocationResponse,
   SubmitQuestionPayload,
   SubmitQuestionResponse,
   ViewerMaterial,
@@ -40,7 +42,23 @@ async function postJson<T>(path: string, payload: unknown): Promise<T> {
     body: JSON.stringify(payload),
   });
   if (!response.ok) {
-    throw new Error(`Request failed: ${response.status} ${response.statusText}`);
+    const detail = await response.json().catch(() => null);
+    let errorMessage = `${response.status} ${response.statusText}`;
+    if (detail && typeof detail === "object" && "detail" in detail) {
+      if (typeof detail.detail === "string") {
+        errorMessage = detail.detail;
+      } else if (
+        detail.detail &&
+        typeof detail.detail === "object" &&
+        "error_message" in detail.detail &&
+        typeof detail.detail.error_message === "string"
+      ) {
+        errorMessage = detail.detail.error_message;
+      } else {
+        errorMessage = JSON.stringify(detail.detail);
+      }
+    }
+    throw new Error(errorMessage);
   }
   return (await response.json()) as T;
 }
@@ -122,4 +140,17 @@ export function requestTextPolishing(
   payload: ViewerTextPolishingRequest
 ): Promise<ViewerTextPolishingResponse> {
   return postJson<ViewerTextPolishingResponse>("/api/text-polish", payload);
+}
+
+/**
+ * 作用：
+ *   主动调用一次手动策略，目前第一版只支持绘图解释。
+ *
+ * 调用场景：
+ *   section 工具栏中的“主动调用策略”入口提交时调用。
+ */
+export function invokeManualStrategy(
+  payload: ManualStrategyInvocationRequest
+): Promise<ManualStrategyInvocationResponse> {
+  return postJson<ManualStrategyInvocationResponse>("/api/manual-strategy-invocations", payload);
 }

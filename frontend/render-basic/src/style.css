@@ -901,6 +901,57 @@ button {
   gap: 8px;
 }
 
+.drawing-explanation-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.drawing-explanation-composer,
+.drawing-explanation-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid rgba(35, 82, 160, 0.12);
+  border-radius: 10px;
+  background: #f9fbff;
+}
+
+.drawing-explanation-textarea {
+  min-height: 84px;
+}
+
+.drawing-explanation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.drawing-explanation-title,
+.drawing-explanation-caption {
+  margin: 0;
+}
+
+.drawing-explanation-title {
+  color: #17355e;
+  font-weight: 700;
+}
+
+.drawing-explanation-caption {
+  color: #50627f;
+  font-size: 0.88rem;
+}
+
+.drawing-explanation-image {
+  width: min(100%, 560px);
+  border: 1px solid rgba(24, 65, 129, 0.12);
+  border-radius: 10px;
+  background: #fff;
+  object-fit: contain;
+}
+
 .period-summary-text {
   margin: 0;
   color: #2d4058;

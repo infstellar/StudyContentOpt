@@ -52,6 +52,21 @@ Drawing explanation image files MUST be persisted under the same artifacts direc
 - **THEN** drawing explanation image files stored for that material move with the material artifacts
 - **AND** cache-only storage is not the sole copy of the generated image
 
+### Requirement: Drawing explanation MUST reuse cached results for identical requests
+
+The system MUST use `material_fingerprint`, anchor, selected text, and drawing instructions to derive a stable cache key for drawing explanation requests. When the cache key matches an existing successful result, the backend MUST return the persisted image and metadata without calling `gpt-image-2` again.
+
+#### Scenario: Identical drawing explanation request hits cache
+- **WHEN** the same material version, anchor, selected text, and drawing instructions are requested again
+- **THEN** the backend returns the existing drawing explanation result
+- **AND** no new `gpt-image-2` request is made
+- **AND** the response indicates that the result came from cache
+
+#### Scenario: Different drawing instructions miss cache
+- **WHEN** the material version and anchor are the same but drawing instructions differ
+- **THEN** the backend treats the request as a distinct drawing explanation request
+- **AND** the system may generate and persist a separate image result
+
 ### Requirement: Drawing explanation results MUST be typed viewer payloads
 
 The drawing explanation result MUST be returned as a typed payload that the viewer can render without parsing Markdown. The payload MUST include an image URL or equivalent retrievable image reference, persisted artifact path or identifier, title, prompt summary, anchor metadata, and generation metadata.
@@ -88,7 +103,7 @@ The `drawing_explanation` result MUST be treated as an on-demand viewer interact
 
 ### Requirement: Drawing explanation frontend MUST render image results in context
 
-The frontend MUST render drawing explanation results near the triggering section. The rendering MUST include loading, success, error, and retry states, and MUST keep the generated image as the visual focus.
+The frontend MUST render drawing explanation results below the triggering section body and before the next section. The rendering MUST include loading, success, error, and retry states, and MUST keep the generated image as the visual focus.
 
 #### Scenario: Drawing explanation is pending
 - **WHEN** the user triggers drawing explanation and the request is still running
@@ -97,8 +112,14 @@ The frontend MUST render drawing explanation results near the triggering section
 
 #### Scenario: Drawing explanation succeeds
 - **WHEN** the drawing explanation response succeeds
-- **THEN** the frontend renders the generated image near the triggering section
+- **THEN** the frontend renders the generated image below the triggering section body
 - **AND** the frontend shows a concise label, source section information, and any submitted drawing instructions when useful
+
+#### Scenario: Multiple drawing explanations stack under one section
+- **WHEN** the user generates multiple drawing explanations for the same section
+- **THEN** the frontend preserves previous successful drawing explanation results
+- **AND** newly generated or cache-returned results are appended to that section's drawing explanation area
+- **AND** no previous image is replaced unless the user explicitly removes it in a future capability
 
 #### Scenario: Drawing explanation can be retried
 - **WHEN** drawing explanation generation fails

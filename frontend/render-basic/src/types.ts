@@ -182,6 +182,7 @@ export interface ViewerMaterial {
   api_version: string;
   material_key: string;
   material_id: string;
+  material_fingerprint: string;
   title: string;
   capabilities: {
     question: boolean;
@@ -189,6 +190,8 @@ export interface ViewerMaterial {
     annotation: boolean;
     text_polishing: boolean;
     text_polishing_min_length: number;
+    manual_strategy_invocation: boolean;
+    available_manual_strategies: string[];
   };
   course_overview?: ViewerCourseOverview | null;
   before_all_sections: ViewerSection[];
@@ -268,4 +271,61 @@ export interface ViewerTextPolishingResponse {
   cache_hit: boolean;
   error_code?: "disabled" | "empty_text" | "text_too_short" | "model_error" | null;
   error_message?: string | null;
+}
+
+export interface ManualStrategyAnchor {
+  anchor_type: "material" | "section" | "fragment" | "cite" | "slide" | "interactive_block";
+  period_id?: string | null;
+  section_id?: string | null;
+  cite_id?: string | null;
+  fragment_source_id?: string | null;
+  slide_instance_id?: string | null;
+  slide_id?: string | null;
+  interactive_block_id?: string | null;
+}
+
+export interface ManualStrategyInvocationRequest {
+  material_key: string;
+  material_fingerprint: string;
+  strategy_name: "drawing_explanation";
+  anchor: ManualStrategyAnchor;
+  selected_text?: string | null;
+  drawing_instructions?: string | null;
+}
+
+export interface DrawingExplanationResultPayload {
+  kind: "drawing_explanation";
+  strategy_name: "drawing_explanation";
+  material_key: string;
+  material_id: string;
+  material_fingerprint: string;
+  anchor: ManualStrategyAnchor;
+  title: string;
+  prompt_summary: string;
+  image_url: string;
+  artifact_path: string;
+  model_name: string;
+  selected_text?: string | null;
+  drawing_instructions?: string | null;
+  created_at: string;
+}
+
+export interface ManualStrategyInvocationResponse {
+  strategy_name: "drawing_explanation";
+  material_key: string;
+  material_fingerprint: string;
+  anchor: ManualStrategyAnchor;
+  status: "success" | "error";
+  cache_hit: boolean;
+  result?: DrawingExplanationResultPayload | null;
+  error_code?:
+    | "unsupported_strategy"
+    | "invalid_anchor"
+    | "stale_context"
+    | "configuration_error"
+    | "model_error"
+    | "unsupported_image_generation"
+    | null;
+  error_message?: string | null;
+  created_at: string;
 }

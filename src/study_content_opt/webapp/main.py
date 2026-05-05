@@ -23,7 +23,10 @@ from study_content_opt.webapp.models import (
     ConversationDetailResponse,
     ConversationMessageResponse,
     ConversationSummaryResponse,
+    DrawingExplanationResultPayloadDTO,
     LearnerProfileResponse,
+    ManualStrategyInvocationRequestDTO,
+    ManualStrategyInvocationResponseDTO,
     QuestionAnswerResponse,
     QuestionAnchorDTO,
     SubmitQuestionRequest,
@@ -295,6 +298,75 @@ def create_webapp(
         """
 
         return material_service.load_viewer_material(material_key)
+
+    @app.post(
+        "/api/manual-strategy-invocations",
+        response_model=ManualStrategyInvocationResponseDTO,
+    )
+    def invoke_manual_strategy(
+        request: ManualStrategyInvocationRequestDTO,
+    ) -> ManualStrategyInvocationResponseDTO:
+        """执行一次主动调用策略。
+
+        作用：
+            接收前端显式触发的策略请求，校验材料上下文后转交给 system_b，
+            并把统一结果转换为前端可直接渲染的响应 DTO。
+
+        调用场景：
+            section 工具栏中的“主动调用策略”入口点击后调用。
+        """
+
+        result = system_b_service.invoke_manual_strategy(
+            request.model_copy(
+                update={
+                    "anchor": QuestionAnchor.model_validate(request.anchor.model_dump()),
+                }
+            )
+        )
+        if result.status == "error":
+            status_code = {
+                "unsupported_strategy": 400,
+                "invalid_anchor": 400,
+                "stale_context": 409,
+                "configuration_error": 503,
+                "model_error": 502,
+                "unsupported_image_generation": 503,
+            }.get(result.error_code, 500)
+            raise HTTPException(
+                status_code=status_code,
+                detail={
+                    "error_code": result.error_code,
+                    "error_message": result.error_message,
+                },
+            )
+        payload = result.result
+        if payload is None:
+            raise HTTPException(status_code=500, detail="manual strategy returned no result")
+        return ManualStrategyInvocationResponseDTO(
+            strategy_name=result.strategy_name,
+            material_key=result.material_key,
+            material_fingerprint=result.material_fingerprint,
+            anchor=QuestionAnchorDTO.model_validate(result.anchor.model_dump()),
+            status=result.status,
+            cache_hit=result.cache_hit,
+            result=DrawingExplanationResultPayloadDTO(
+                kind=payload.kind,
+                strategy_name=payload.strategy_name,
+                material_key=payload.material_key,
+                material_id=payload.material_id,
+                material_fingerprint=payload.material_fingerprint,
+                anchor=QuestionAnchorDTO.model_validate(payload.anchor.model_dump()),
+                title=payload.title,
+                prompt_summary=payload.prompt_summary,
+                image_url=payload.image_url,
+                artifact_path=payload.artifact_path.as_posix(),
+                model_name=payload.model_name,
+                selected_text=payload.selected_text,
+                drawing_instructions=payload.drawing_instructions,
+                created_at=payload.created_at,
+            ),
+            created_at=result.created_at,
+        )
 
     @app.post("/api/text-polish", response_model=ViewerTextPolishingResponse)
     def polish_viewer_text(

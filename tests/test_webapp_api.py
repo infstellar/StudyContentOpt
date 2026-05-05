@@ -15,7 +15,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from study_content_opt.config import AppSettings
-from study_content_opt.system_b.models import QuestionAnalysis
+from study_content_opt.system_b.models import DrawingExplanationPayload, QuestionAnalysis
 from study_content_opt.system_b.service import LearnerProfileService
 from study_content_opt.system_b.storage import SystemBFileStorage
 from study_content_opt.webapp.main import create_webapp
@@ -393,7 +393,10 @@ def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
     assert response.status_code == 200
     payload = response.json()
     assert payload["material_key"] == "sample_course"
+    assert payload["material_fingerprint"]
     assert payload["capabilities"]["question"] is True
+    assert payload["capabilities"]["manual_strategy_invocation"] is True
+    assert payload["capabilities"]["available_manual_strategies"] == ["drawing_explanation"]
     assert payload["course_overview"]["content"].startswith("学习目标")
     assert payload["periods"][0]["period_id"] == "period_001"
     assert payload["periods"][0]["slides"][0]["slide_id"] == "slide_0001"
@@ -702,12 +705,25 @@ def _build_question_service(tmp_path: Path) -> LearnerProfileService:
 
         return "当前用户可能需要更多自由度例子。"
 
+    def _drawing_provider(*, settings, prompt, output_dir, output_stem, asset_url_builder):
+        """返回固定绘图解释结果，避免 API 测试依赖真实模型。"""
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        artifact_path = output_dir / f"{output_stem}.png"
+        artifact_path.write_bytes(b"fake-drawing-image")
+        return DrawingExplanationPayload.build_generated_artifact(
+            image_url=asset_url_builder(artifact_path),
+            artifact_path=artifact_path,
+            model_name="gpt-image-2",
+        )
+
     return LearnerProfileService(
         material_service=material_service,
         storage=SystemBFileStorage(tmp_path / "artifacts" / "system_b"),
         answer_generator=_answer,
         analysis_generator=_analysis,
         profile_generator=_profile,
+        drawing_explanation_provider=_drawing_provider,
     )
 
 
@@ -891,3 +907,140 @@ def test_default_system_b_service_receives_webapp_settings(tmp_path: Path) -> No
     )
 
     assert app.state.learner_profile_service.settings is settings
+
+
+def test_post_manual_strategy_invocation_returns_success_payload(tmp_path: Path) -> None:
+    """主动调用策略接口成功时应返回稳定 payload，并附带 cache_hit 信息。"""
+
+    _write_sample_material(tmp_path)
+    service = _build_question_service(tmp_path)
+    client = TestClient(
+        create_webapp(
+            artifacts_dir=tmp_path / "artifacts",
+            project_root=tmp_path,
+            learner_profile_service=service,
+        )
+    )
+    material = client.get("/api/materials/sample_course").json()
+
+    response = client.post(
+        "/api/manual-strategy-invocations",
+        json={
+            "material_key": "sample_course",
+            "material_fingerprint": material["material_fingerprint"],
+            "strategy_name": "drawing_explanation",
+            "anchor": {
+                "anchor_type": "section",
+                "period_id": "period_001",
+                "section_id": "section_period_001_001",
+            },
+            "selected_text": "测试正文",
+            "drawing_instructions": "强调概念关系",
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "success"
+    assert payload["strategy_name"] == "drawing_explanation"
+    assert payload["cache_hit"] is False
+    assert payload["result"]["kind"] == "drawing_explanation"
+    assert payload["result"]["image_url"].startswith("/api/assets?path=")
+    assert payload["result"]["drawing_instructions"] == "强调概念关系"
+
+
+def test_post_manual_strategy_invocation_rejects_unsupported_strategy(tmp_path: Path) -> None:
+    """第一版接口只允许 `drawing_explanation`。"""
+
+    _write_sample_material(tmp_path)
+    service = _build_question_service(tmp_path)
+    client = TestClient(
+        create_webapp(
+            artifacts_dir=tmp_path / "artifacts",
+            project_root=tmp_path,
+            learner_profile_service=service,
+        )
+    )
+    material = client.get("/api/materials/sample_course").json()
+
+    response = client.post(
+        "/api/manual-strategy-invocations",
+        json={
+            "material_key": "sample_course",
+            "material_fingerprint": material["material_fingerprint"],
+            "strategy_name": "unsupported_strategy",
+            "anchor": {
+                "anchor_type": "section",
+                "period_id": "period_001",
+                "section_id": "section_period_001_001",
+            },
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["error_code"] == "unsupported_strategy"
+
+
+def test_post_manual_strategy_invocation_rejects_invalid_anchor(tmp_path: Path) -> None:
+    """锚点无法解析时不应调用模型。"""
+
+    _write_sample_material(tmp_path)
+    service = _build_question_service(tmp_path)
+    client = TestClient(
+        create_webapp(
+            artifacts_dir=tmp_path / "artifacts",
+            project_root=tmp_path,
+            learner_profile_service=service,
+        )
+    )
+    material = client.get("/api/materials/sample_course").json()
+
+    response = client.post(
+        "/api/manual-strategy-invocations",
+        json={
+            "material_key": "sample_course",
+            "material_fingerprint": material["material_fingerprint"],
+            "strategy_name": "drawing_explanation",
+            "anchor": {
+                "anchor_type": "section",
+                "period_id": "period_001",
+                "section_id": "missing_section",
+            },
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["error_code"] == "invalid_anchor"
+
+
+def test_post_manual_strategy_invocation_rejects_stale_material_fingerprint(
+    tmp_path: Path,
+) -> None:
+    """前端传来的材料指纹过期时，应返回稳定 stale_context 错误。"""
+
+    _write_sample_material(tmp_path)
+    service = _build_question_service(tmp_path)
+    client = TestClient(
+        create_webapp(
+            artifacts_dir=tmp_path / "artifacts",
+            project_root=tmp_path,
+            learner_profile_service=service,
+        )
+    )
+
+    response = client.post(
+        "/api/manual-strategy-invocations",
+        json={
+            "material_key": "sample_course",
+            "material_fingerprint": "stale_fingerprint",
+            "strategy_name": "drawing_explanation",
+            "anchor": {
+                "anchor_type": "section",
+                "period_id": "period_001",
+                "section_id": "section_period_001_001",
+            },
+        },
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["error_code"] == "stale_context"

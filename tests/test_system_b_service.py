@@ -16,7 +16,9 @@ import pytest
 
 from study_content_opt.system_b.models import (
     ConversationDetail,
+    DrawingExplanationPayload,
     LearnerProfile,
+    ManualStrategyInvocationRequest,
     QuestionAnalysis,
     QuestionAnchor,
     QuestionSubmissionRequest,
@@ -30,7 +32,9 @@ from study_content_opt.webapp.models import (
     ViewerCourseOverview,
     ViewerMaterial,
     ViewerPeriod,
+    ViewerQuizStructuredPayload,
     ViewerSection,
+    ViewerSlide,
 )
 
 
@@ -97,8 +101,13 @@ def _build_viewer_material(*, title: str, section_content: str) -> ViewerMateria
     return ViewerMaterial(
         material_key="sample_course",
         material_id="material_test",
+        material_fingerprint=compute_material_fingerprint({"title": title, "sections": [section_content]}),
         title=title,
-        capabilities=ViewerCapabilities(question=True),
+        capabilities=ViewerCapabilities(
+            question=True,
+            manual_strategy_invocation=True,
+            available_manual_strategies=["drawing_explanation"],
+        ),
         course_overview=ViewerCourseOverview(
             content="学习目标：理解自由度。",
             source_period_ids=["period_001"],
@@ -111,7 +120,45 @@ def _build_viewer_material(*, title: str, section_content: str) -> ViewerMateria
                 teaching_goal="理解自由度。",
                 topic_tags=["自由度"],
                 sections=[section],
-                slides=[],
+                interactive_blocks=[
+                    {
+                        "kind": "quiz",
+                        "block_id": "interactive_period_001_001",
+                        "period_id": "period_001",
+                        "cite_id": "F0001",
+                        "title": "检查自由度理解",
+                        "structured_payload": ViewerQuizStructuredPayload(
+                            kind="quiz",
+                            title="检查自由度理解",
+                            purpose="确认学生理解概念。",
+                            questions=[],
+                        ),
+                        "citation_source": citation,
+                    }
+                ],
+                slides=[
+                    ViewerSlide(
+                        slide_instance_id="period_001:slide_001:0",
+                        period_id="period_001",
+                        slide_id="slide_001",
+                        page_index=1,
+                        image_url="/api/assets?path=.cache/slide_001.png",
+                        source_file_url="/api/assets?path=courses/sample.pdf",
+                        slide_type="summary",
+                        visual_content_type="text_only",
+                        extracted_text="slide 提取文本：自由度定义",
+                        vlm_summary="slide 摘要：本页解释自由度的直观含义。",
+                        visual_entities=["自由度"],
+                        formula_notes=[],
+                        interaction_context=InteractionContext(
+                            material_id="material_test",
+                            period_id="period_001",
+                            slide_instance_id="period_001:slide_001:0",
+                            slide_id="slide_001",
+                            anchor_type="slide",
+                        ),
+                    )
+                ],
             )
         ],
         source_coverage={},
@@ -417,3 +464,125 @@ def test_answer_failure_still_preserves_question_record(tmp_path: Path) -> None:
     assert result.answer.status == "failed"
     assert service.storage.get_question(result.question_id) is not None
     assert service.get_conversation_detail(result.conversation_id) is not None
+
+
+def test_build_drawing_explanation_context_supports_section_slide_and_interactive_block(
+    tmp_path: Path,
+) -> None:
+    """绘图解释上下文应能覆盖 section、slide 和 interactive block 三类锚点。"""
+
+    material_service = _MutableMaterialService()
+    service = _build_service(tmp_path, material_service)
+    material_fingerprint = compute_material_fingerprint(material_service.raw_material)
+
+    section_context = service.build_drawing_explanation_context(
+        ManualStrategyInvocationRequest(
+            material_key="sample_course",
+            material_fingerprint=material_fingerprint,
+            strategy_name="drawing_explanation",
+            anchor=QuestionAnchor(
+                anchor_type="section",
+                period_id="period_001",
+                section_id="section_001",
+            ),
+        )
+    )
+    slide_context = service.build_drawing_explanation_context(
+        ManualStrategyInvocationRequest(
+            material_key="sample_course",
+            material_fingerprint=material_fingerprint,
+            strategy_name="drawing_explanation",
+            anchor=QuestionAnchor(
+                anchor_type="slide",
+                period_id="period_001",
+                slide_id="slide_001",
+                slide_instance_id="period_001:slide_001:0",
+            ),
+        )
+    )
+    block_context = service.build_drawing_explanation_context(
+        ManualStrategyInvocationRequest(
+            material_key="sample_course",
+            material_fingerprint=material_fingerprint,
+            strategy_name="drawing_explanation",
+            anchor=QuestionAnchor(
+                anchor_type="interactive_block",
+                period_id="period_001",
+                interactive_block_id="interactive_period_001_001",
+            ),
+        )
+    )
+
+    assert section_context.anchor_summary == "section: section_001"
+    assert section_context.primary_excerpt == "旧正文"
+    assert "slide 摘要" in slide_context.supporting_context
+    assert block_context.primary_excerpt == "引用全文：自由度表示独立变量个数。"
+
+
+def test_invoke_manual_strategy_generates_and_caches_drawing_explanation(
+    tmp_path: Path,
+) -> None:
+    """相同绘图解释请求再次触发时应命中缓存，不重复调用 provider。"""
+
+    material_service = _MutableMaterialService()
+    provider_prompts: list[str] = []
+    project_root = tmp_path
+
+    def _fake_drawing_provider(*, settings, prompt, output_dir, output_stem, asset_url_builder):
+        """写入测试图片并记录 prompt，模拟真实 provider 行为。"""
+
+        provider_prompts.append(prompt)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        artifact_path = output_dir / f"{output_stem}.png"
+        artifact_path.write_bytes(b"fake-image")
+        return DrawingExplanationPayload.build_generated_artifact(
+            image_url=asset_url_builder(artifact_path),
+            artifact_path=artifact_path,
+            model_name="gpt-image-2",
+        )
+
+    service = LearnerProfileService(
+        material_service=material_service,
+        storage=SystemBFileStorage(tmp_path / "system_b"),
+        drawing_explanation_provider=_fake_drawing_provider,
+    )
+
+    first = service.invoke_manual_strategy(
+        ManualStrategyInvocationRequest(
+            material_key="sample_course",
+            material_fingerprint=compute_material_fingerprint(material_service.raw_material),
+            strategy_name="drawing_explanation",
+            anchor=QuestionAnchor(
+                anchor_type="section",
+                period_id="period_001",
+                section_id="section_001",
+            ),
+            selected_text="自由度",
+            drawing_instructions="画成流程图",
+        )
+    )
+    second = service.invoke_manual_strategy(
+        ManualStrategyInvocationRequest(
+            material_key="sample_course",
+            material_fingerprint=compute_material_fingerprint(material_service.raw_material),
+            strategy_name="drawing_explanation",
+            anchor=QuestionAnchor(
+                anchor_type="section",
+                period_id="period_001",
+                section_id="section_001",
+            ),
+            selected_text="自由度",
+            drawing_instructions="画成流程图",
+        )
+    )
+
+    assert first.status == "success"
+    assert first.cache_hit is False
+    assert second.status == "success"
+    assert second.cache_hit is True
+    assert first.result.kind == "drawing_explanation"
+    assert first.result.image_url.startswith("/api/assets?path=")
+    assert first.result.artifact_path.suffix == ".png"
+    assert len(provider_prompts) == 1
+    assert "自由度" in provider_prompts[0]
+    assert "画成流程图" in provider_prompts[0]

@@ -19,12 +19,20 @@ from typing import Any, Protocol
 from loguru import logger
 
 from study_content_opt.config import AppSettings
+from study_content_opt.providers.image_generation import (
+    ImageGenerationProviderError,
+    generate_drawing_explanation_image,
+)
 from study_content_opt.providers.llm import build_text_model
 from study_content_opt.system_b.models import (
     ConversationDetail,
     ConversationMessage,
     ConversationRecord,
+    DrawingExplanationContext,
+    DrawingExplanationPayload,
     LearnerProfile,
+    ManualStrategyInvocationRequest,
+    ManualStrategyInvocationResponse,
     QuestionAnalysis,
     QuestionAnswer,
     QuestionAnchor,
@@ -43,9 +51,11 @@ from study_content_opt.system_b.prompts import (
 from study_content_opt.system_b.storage import SystemBFileStorage
 from study_content_opt.webapp.models import (
     ViewerCitationSource,
+    ViewerInteractiveBlock,
     ViewerMaterial,
     ViewerPeriod,
     ViewerSection,
+    ViewerSlide,
 )
 
 AnswerGenerator = Callable[
@@ -54,6 +64,7 @@ AnswerGenerator = Callable[
 ]
 AnalysisGenerator = Callable[[QuestionRecord, QuestionContextSnapshot], str | QuestionAnalysis]
 ProfileGenerator = Callable[[list[QuestionAnalysis]], str | LearnerProfile]
+DrawingExplanationProvider = Callable[..., DrawingExplanationPayload]
 
 
 class MaterialServiceProtocol(Protocol):
@@ -117,6 +128,7 @@ class LearnerProfileService:
         answer_generator: AnswerGenerator | None = None,
         analysis_generator: AnalysisGenerator | None = None,
         profile_generator: ProfileGenerator | None = None,
+        drawing_explanation_provider: DrawingExplanationProvider | None = None,
     ) -> None:
         """初始化画像服务。"""
 
@@ -126,6 +138,7 @@ class LearnerProfileService:
         self.answer_generator = answer_generator
         self.analysis_generator = analysis_generator
         self.profile_generator = profile_generator
+        self.drawing_explanation_provider = drawing_explanation_provider
 
     @classmethod
     def create_default(
@@ -353,6 +366,145 @@ class LearnerProfileService:
 
         return self.storage.get_conversation_detail(conversation_id)
 
+    def build_drawing_explanation_context(
+        self,
+        request: ManualStrategyInvocationRequest,
+    ) -> DrawingExplanationContext:
+        """为绘图解释构造冻结上下文。
+
+        作用：
+            基于 section、slide、cite 或 interactive block 锚点收集最相关的课程片段，
+            让后续图片 prompt 既忠于材料又足够简洁。
+        """
+
+        viewer_material = self.material_service.load_viewer_material(request.material_key)
+        raw_material = self.material_service.load_raw_material(request.material_key)
+        actual_fingerprint = compute_material_fingerprint(raw_material)
+        if actual_fingerprint != request.material_fingerprint:
+            raise ValueError("stale_context")
+
+        period = self._resolve_period(viewer_material, request.anchor)
+        question_section = self._resolve_question_section(viewer_material, request.anchor)
+        citation_source = self._resolve_citation_source(
+            viewer_material=viewer_material,
+            anchor=request.anchor,
+            question_section=question_section,
+        )
+        slide = self._resolve_slide(viewer_material, request.anchor)
+        interactive_block = self._resolve_interactive_block(viewer_material, request.anchor)
+        primary_excerpt, supporting_context, anchor_summary = self._build_drawing_focus(
+            anchor=request.anchor,
+            question_section=question_section,
+            citation_source=citation_source,
+            slide=slide,
+            interactive_block=interactive_block,
+        )
+        return DrawingExplanationContext(
+            material_key=request.material_key,
+            material_id=viewer_material.material_id,
+            material_fingerprint=actual_fingerprint,
+            anchor=request.anchor,
+            anchor_summary=anchor_summary,
+            primary_excerpt=primary_excerpt,
+            supporting_context=supporting_context,
+            title=viewer_material.title,
+            period_id=period.period_id if period is not None else request.anchor.period_id,
+            period_title=period.title if period is not None else None,
+            period_teaching_goal=period.teaching_goal if period is not None else None,
+            period_summary=period.period_summary if period is not None else None,
+            selected_text=request.selected_text,
+            drawing_instructions=request.drawing_instructions,
+        )
+
+    def invoke_manual_strategy(
+        self,
+        request: ManualStrategyInvocationRequest,
+    ) -> ManualStrategyInvocationResponse:
+        """执行一次主动调用策略。
+
+        作用：
+            第一版仅支持 `drawing_explanation`，负责锚点校验、缓存命中和图片结果持久化。
+        """
+
+        if request.strategy_name != "drawing_explanation":
+            return ManualStrategyInvocationResponse(
+                strategy_name=request.strategy_name,
+                material_key=request.material_key,
+                material_fingerprint=request.material_fingerprint,
+                anchor=request.anchor,
+                status="error",
+                error_code="unsupported_strategy",
+                error_message="Unsupported manual strategy.",
+            )
+        try:
+            context = self.build_drawing_explanation_context(request)
+        except ValueError as error:
+            error_code = "stale_context" if str(error) == "stale_context" else "invalid_anchor"
+            return ManualStrategyInvocationResponse(
+                strategy_name=request.strategy_name,
+                material_key=request.material_key,
+                material_fingerprint=request.material_fingerprint,
+                anchor=request.anchor,
+                status="error",
+                error_code=error_code,
+                error_message="Invalid anchor or stale material context.",
+            )
+
+        cache_key = self._build_drawing_cache_key(request, context.material_fingerprint)
+        artifact_dir = self._resolve_drawing_artifact_dir(request.material_key)
+        artifact_path = artifact_dir / f"{cache_key}.png"
+        if artifact_path.is_file():
+            payload = self._build_cached_drawing_payload(
+                request=request,
+                context=context,
+                artifact_path=artifact_path,
+            )
+            return ManualStrategyInvocationResponse(
+                strategy_name=request.strategy_name,
+                material_key=request.material_key,
+                material_fingerprint=context.material_fingerprint,
+                anchor=request.anchor,
+                status="success",
+                cache_hit=True,
+                result=payload,
+            )
+
+        prompt = self._build_drawing_explanation_prompt(context)
+        provider = self.drawing_explanation_provider or self._default_drawing_explanation_provider
+        try:
+            generated_payload = provider(
+                settings=self.settings,
+                prompt=prompt,
+                output_dir=artifact_dir,
+                output_stem=cache_key,
+                asset_url_builder=self._build_asset_url_for_artifact,
+            )
+        except ImageGenerationProviderError as error:
+            return ManualStrategyInvocationResponse(
+                strategy_name=request.strategy_name,
+                material_key=request.material_key,
+                material_fingerprint=context.material_fingerprint,
+                anchor=request.anchor,
+                status="error",
+                error_code=error.error_code,  # type: ignore[arg-type]
+                error_message=str(error),
+            )
+        payload = self._finalize_generated_drawing_payload(
+            request=request,
+            context=context,
+            prompt=prompt,
+            generated_payload=generated_payload,
+        )
+        return ManualStrategyInvocationResponse(
+            strategy_name=request.strategy_name,
+            material_key=request.material_key,
+            material_fingerprint=context.material_fingerprint,
+            anchor=request.anchor,
+            status="success",
+            cache_hit=False,
+            result=payload,
+        )
+
     def _generate_answer(
         self,
         record: QuestionRecord,
@@ -564,3 +716,242 @@ class LearnerProfileService:
             preview_text=source.preview_text,
             full_text=source.full_text,
         )
+
+    def _resolve_slide(
+        self,
+        viewer_material: ViewerMaterial,
+        anchor: QuestionAnchor,
+    ) -> ViewerSlide | None:
+        """根据锚点定位 slide。"""
+
+        for period in viewer_material.periods:
+            for slide in period.slides:
+                if anchor.slide_instance_id and slide.slide_instance_id == anchor.slide_instance_id:
+                    return slide
+                if anchor.slide_id and slide.slide_id == anchor.slide_id:
+                    return slide
+        return None
+
+    def _resolve_interactive_block(
+        self,
+        viewer_material: ViewerMaterial,
+        anchor: QuestionAnchor,
+    ) -> ViewerInteractiveBlock | None:
+        """根据锚点定位 interactive block。"""
+
+        for period in viewer_material.periods:
+            for block in period.interactive_blocks or []:
+                if anchor.interactive_block_id and block.block_id == anchor.interactive_block_id:
+                    return block
+                if anchor.cite_id and block.cite_id == anchor.cite_id:
+                    return block
+        return None
+
+    def _build_drawing_focus(
+        self,
+        *,
+        anchor: QuestionAnchor,
+        question_section: ViewerSection | None,
+        citation_source: ViewerCitationSource | None,
+        slide: ViewerSlide | None,
+        interactive_block: ViewerInteractiveBlock | None,
+    ) -> tuple[str, str, str]:
+        """根据锚点提取绘图解释主焦点和补充上下文。"""
+
+        if anchor.anchor_type == "section" and question_section is not None:
+            return (
+                question_section.content,
+                self._join_non_empty_lines(
+                    [
+                        f"section_id: {question_section.section_id}",
+                        f"content_type: {question_section.content_type or 'none'}",
+                    ]
+                ),
+                f"section: {question_section.section_id}",
+            )
+        if anchor.anchor_type == "slide" and slide is not None:
+            return (
+                slide.extracted_text or slide.vlm_summary,
+                self._join_non_empty_lines(
+                    [
+                        f"slide_id: {slide.slide_id}",
+                        slide.vlm_summary,
+                    ]
+                ),
+                f"slide: {slide.slide_id}",
+            )
+        if anchor.anchor_type == "interactive_block" and interactive_block is not None:
+            return (
+                interactive_block.citation_source.full_text,
+                self._join_non_empty_lines(
+                    [
+                        f"interactive_block_id: {interactive_block.block_id}",
+                        interactive_block.title,
+                    ]
+                ),
+                f"interactive_block: {interactive_block.block_id}",
+            )
+        if citation_source is not None:
+            return (
+                citation_source.full_text,
+                self._join_non_empty_lines(
+                    [
+                        f"cite_id: {citation_source.cite_id}",
+                        citation_source.preview_text,
+                    ]
+                ),
+                f"cite: {citation_source.cite_id}",
+            )
+        raise ValueError("invalid_anchor")
+
+    def _build_drawing_explanation_prompt(
+        self,
+        context: DrawingExplanationContext,
+    ) -> str:
+        """构造绘图解释 prompt。"""
+
+        selected_text_block = (
+            f"\n重点关注用户选中的文本：{context.selected_text}"
+            if context.selected_text
+            else ""
+        )
+        instruction_block = (
+            f"\n用户希望图示风格或侧重点：{context.drawing_instructions}"
+            if context.drawing_instructions
+            else ""
+        )
+        return (
+            "请为当前学习材料生成一张教学解释图。"
+            "图片必须服务于理解，不要画成装饰性插画、海报或营销海报。"
+            "请忠实于给定锚点上下文，只解释材料中已经出现的概念和关系。"
+            "优先使用流程、结构、对比、分层、箭头或标注等教学图示语言。\n\n"
+            f"课程标题：{context.title}\n"
+            f"锚点：{context.anchor_summary}\n"
+            f"Period 标题：{context.period_title or 'none'}\n"
+            f"Period 教学目标：{context.period_teaching_goal or 'none'}\n"
+            f"Period 摘要：{context.period_summary or 'none'}\n"
+            f"当前需要解释的核心内容：{context.primary_excerpt}\n"
+            f"补充上下文：{context.supporting_context or 'none'}"
+            f"{selected_text_block}"
+            f"{instruction_block}\n\n"
+            "输出一张清晰、克制、面向学习理解的讲解图。"
+        )
+
+    def _build_drawing_cache_key(
+        self,
+        request: ManualStrategyInvocationRequest,
+        material_fingerprint: str,
+    ) -> str:
+        """根据材料版本、锚点和用户附加说明构造稳定缓存键。"""
+
+        identity = json.dumps(
+            {
+                "material_fingerprint": material_fingerprint,
+                "anchor": request.anchor.model_dump(mode="json"),
+                "selected_text": request.selected_text or "",
+                "drawing_instructions": request.drawing_instructions or "",
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+
+    def _resolve_drawing_artifact_dir(self, material_key: str) -> Path:
+        """解析当前材料同级的绘图解释 artifacts 目录。"""
+
+        material_service = self.material_service
+        artifacts_dir = getattr(material_service, "artifacts_dir", None)
+        if artifacts_dir is None:
+            artifacts_dir = self.storage.data_dir.parent
+        return Path(artifacts_dir) / material_key / "drawing_explanations"
+
+    def _build_asset_url_for_artifact(self, artifact_path: Path) -> str:
+        """把 artifact 路径转换为 viewer 可访问 URL。"""
+
+        material_service = self.material_service
+        project_root = getattr(material_service, "project_root", None)
+        if project_root is None:
+            project_root = self.storage.data_dir.parent
+        relative_path = artifact_path.resolve().relative_to(Path(project_root).resolve())
+        return f"/api/assets?path={relative_path.as_posix()}"
+
+    def _build_cached_drawing_payload(
+        self,
+        *,
+        request: ManualStrategyInvocationRequest,
+        context: DrawingExplanationContext,
+        artifact_path: Path,
+    ) -> DrawingExplanationPayload:
+        """根据已存在的 artifact 构造缓存命中 payload。"""
+
+        return DrawingExplanationPayload(
+            material_key=request.material_key,
+            material_id=context.material_id,
+            material_fingerprint=context.material_fingerprint,
+            anchor=request.anchor,
+            title="绘图解释",
+            prompt_summary=context.primary_excerpt[:120],
+            image_url=self._build_asset_url_for_artifact(artifact_path),
+            artifact_path=artifact_path,
+            model_name="gpt-image-2",
+            selected_text=request.selected_text,
+            drawing_instructions=request.drawing_instructions,
+        )
+
+    def _finalize_generated_drawing_payload(
+        self,
+        *,
+        request: ManualStrategyInvocationRequest,
+        context: DrawingExplanationContext,
+        prompt: str,
+        generated_payload: DrawingExplanationPayload,
+    ) -> DrawingExplanationPayload:
+        """把 provider 最小结果补全为业务完整 payload。"""
+
+        return generated_payload.model_copy(
+            update={
+                "material_key": request.material_key,
+                "material_id": context.material_id,
+                "material_fingerprint": context.material_fingerprint,
+                "anchor": request.anchor,
+                "title": "绘图解释",
+                "prompt_summary": prompt[:200],
+                "selected_text": request.selected_text,
+                "drawing_instructions": request.drawing_instructions,
+            }
+        )
+
+    def _default_drawing_explanation_provider(
+        self,
+        *,
+        settings: AppSettings | None,
+        prompt: str,
+        output_dir: Path,
+        output_stem: str,
+        asset_url_builder: Callable[[Path], str],
+    ) -> DrawingExplanationPayload:
+        """默认绘图解释 provider 适配器。"""
+
+        if settings is None:
+            raise ImageGenerationProviderError(
+                "configuration_error",
+                "LLM settings are not configured for drawing explanation image generation.",
+            )
+        artifact = generate_drawing_explanation_image(
+            settings=settings,
+            prompt=prompt,
+            output_dir=output_dir,
+            output_stem=output_stem,
+            asset_url_builder=asset_url_builder,
+        )
+        return DrawingExplanationPayload.build_generated_artifact(
+            image_url=artifact.image_url,
+            artifact_path=artifact.artifact_path,
+            model_name=artifact.model_name,
+        )
+
+    def _join_non_empty_lines(self, values: list[str | None]) -> str:
+        """把非空文本拼接成多行上下文。"""
+
+        return "\n".join(value for value in values if value)

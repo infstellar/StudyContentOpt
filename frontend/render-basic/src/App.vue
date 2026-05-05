@@ -14,6 +14,7 @@ import {
   fetchSectionQuestionConversation,
   fetchMaterialSummaries,
   fetchViewerMaterial,
+  invokeManualStrategy,
   requestTextPolishing,
   submitQuestion,
 } from "./api";
@@ -21,6 +22,8 @@ import MarkdownContent from "./components/MarkdownContent.vue";
 import QuizInteractiveBlock from "./components/QuizInteractiveBlock.vue";
 import SlideTextContent from "./components/SlideTextContent.vue";
 import type {
+  DrawingExplanationResultPayload,
+  ManualStrategyInvocationRequest,
   QuestionConversationDetail,
   QuestionConversationMessage,
   SubmitQuestionPayload,
@@ -55,6 +58,28 @@ interface TextPolishingOverlayState {
   showPolished: boolean;
 }
 
+type DrawingExplanationEntryStatus = "loading" | "success" | "error";
+
+interface DrawingExplanationEntry {
+  entryId: string;
+  status: DrawingExplanationEntryStatus;
+  drawingInstructions: string;
+  selectedText: string | null;
+  cacheHit: boolean;
+  result: DrawingExplanationResultPayload | null;
+  errorMessage: string | null;
+  createdAt: string;
+}
+
+interface DrawingExplanationComposerState {
+  anchor: ManualStrategyInvocationRequest["anchor"];
+  drawingInstructions: string;
+  selectedText: string | null;
+  submitting: boolean;
+  errorMessage: string;
+  currentDraftEntryId: string | null;
+}
+
 const materials = ref<ViewerMaterialSummary[]>([]);
 const currentMaterial = ref<ViewerMaterial | null>(null);
 const selectedMaterialKey = ref<string>("");
@@ -82,6 +107,10 @@ const questionAnswer = ref("");
 const autoTextPolishingEnabled = ref(true);
 const textPolishingStateByKey = ref<Record<string, TextPolishingOverlayState>>({});
 const visibleSectionIds = ref<Record<string, boolean>>({});
+const drawingExplanationComposerBySectionId = ref<
+  Record<string, DrawingExplanationComposerState | null>
+>({});
+const drawingExplanationEntriesBySectionId = ref<Record<string, DrawingExplanationEntry[]>>({});
 
 const sectionCardElementMap = new Map<string, HTMLElement>();
 const textPolishingTaskQueue: TextPolishingTask[] = [];
@@ -117,6 +146,12 @@ const readerTypographyVariables = computed<Record<string, string>>(() => {
 });
 const textPolishingEnabled = computed(
   () => currentMaterial.value?.capabilities.text_polishing ?? false
+);
+const manualStrategyEnabled = computed(
+  () => currentMaterial.value?.capabilities.manual_strategy_invocation ?? false
+);
+const availableManualStrategies = computed(
+  () => currentMaterial.value?.capabilities.available_manual_strategies ?? []
 );
 const textPolishingMinLength = computed(
   () => currentMaterial.value?.capabilities.text_polishing_min_length ?? 0
@@ -204,6 +239,7 @@ async function loadMaterial(materialKey: string): Promise<void> {
     const material = await fetchViewerMaterial(materialKey);
     currentMaterial.value = material;
     resetTextPolishingRuntimeState();
+    resetDrawingExplanationRuntimeState();
     closeQuestionComposer();
     selectedMaterialKey.value = materialKey;
     activePeriodId.value = material.periods[0]?.period_id ?? "";
@@ -340,6 +376,134 @@ function openSectionQuestion(section: ViewerSection): void {
   questionText.value = "";
   questionStatusMessage.value = "";
   questionAnswer.value = "";
+}
+
+/**
+ * 作用：
+ *   判断当前材料是否开放了绘图解释这类手动策略入口。
+ *
+ * 调用场景：
+ *   section 工具栏渲染“绘图解释”按钮前调用。
+ */
+function canInvokeDrawingExplanation(): boolean {
+  return manualStrategyEnabled.value && availableManualStrategies.value.includes("drawing_explanation");
+}
+
+/**
+ * 作用：
+ *   打开某个 section 的绘图解释输入区，并冻结当前锚点和选中文本。
+ *
+ * 调用场景：
+ *   用户点击 section 工具栏里的“绘图解释”按钮时调用。
+ */
+function openSectionDrawingExplanation(section: ViewerSection): void {
+  drawingExplanationComposerBySectionId.value = {
+    [section.section_id]: {
+      anchor: {
+        anchor_type: "section",
+        period_id: section.interaction_context.period_id,
+        section_id: section.interaction_context.section_id,
+      },
+      drawingInstructions: "",
+      selectedText: getSelectedText(),
+      submitting: false,
+      errorMessage: "",
+      currentDraftEntryId: null,
+    },
+  };
+}
+
+/**
+ * 作用：
+ *   关闭某个 section 的绘图解释输入区，不影响已经生成的结果列表。
+ *
+ * 调用场景：
+ *   用户点击收起按钮时调用。
+ */
+function closeSectionDrawingExplanation(sectionId: string): void {
+  drawingExplanationComposerBySectionId.value = {
+    ...drawingExplanationComposerBySectionId.value,
+    [sectionId]: null,
+  };
+}
+
+/**
+ * 作用：
+ *   读取 section 当前的绘图解释输入状态。
+ *
+ * 调用场景：
+ *   section 下方输入区渲染时调用。
+ */
+function getSectionDrawingExplanationComposer(
+  sectionId: string
+): DrawingExplanationComposerState | null {
+  return drawingExplanationComposerBySectionId.value[sectionId] ?? null;
+}
+
+/**
+ * 作用：
+ *   读取 section 下方已经累积的绘图解释结果列表。
+ *
+ * 调用场景：
+ *   section 下方渲染结果块时调用。
+ */
+function getSectionDrawingExplanationEntries(sectionId: string): DrawingExplanationEntry[] {
+  return drawingExplanationEntriesBySectionId.value[sectionId] ?? [];
+}
+
+/**
+ * 作用：
+ *   在切换材料时清理绘图解释的前端运行时状态。
+ *
+ * 调用场景：
+ *   `loadMaterial()` 成功切换材料后调用。
+ */
+function resetDrawingExplanationRuntimeState(): void {
+  drawingExplanationComposerBySectionId.value = {};
+  drawingExplanationEntriesBySectionId.value = {};
+}
+
+/**
+ * 作用：
+ *   把新的绘图解释条目追加到 section 结果列表末尾，保持时间顺序叠加。
+ *
+ * 调用场景：
+ *   首次提交请求时先插入 loading 条目，随后再更新为 success 或 error。
+ */
+function appendSectionDrawingExplanationEntry(
+  sectionId: string,
+  entry: DrawingExplanationEntry
+): void {
+  const currentEntries = drawingExplanationEntriesBySectionId.value[sectionId] ?? [];
+  drawingExplanationEntriesBySectionId.value = {
+    ...drawingExplanationEntriesBySectionId.value,
+    [sectionId]: [...currentEntries, entry],
+  };
+}
+
+/**
+ * 作用：
+ *   按 entryId 更新 section 中某条绘图解释结果的状态和内容。
+ *
+ * 调用场景：
+ *   手动策略请求返回成功或失败后调用。
+ */
+function updateSectionDrawingExplanationEntry(
+  sectionId: string,
+  entryId: string,
+  patch: Partial<DrawingExplanationEntry>
+): void {
+  drawingExplanationEntriesBySectionId.value = {
+    ...drawingExplanationEntriesBySectionId.value,
+    [sectionId]: (drawingExplanationEntriesBySectionId.value[sectionId] ?? []).map((entry) =>
+      entry.entryId === entryId
+        ? {
+            ...entry,
+            ...patch,
+          }
+        : entry
+    ),
+  };
 }
 
 /**
@@ -1117,6 +1281,128 @@ function closeQuestionComposer(): void {
 
 /**
  * 作用：
+ *   提交某个 section 的绘图解释请求，并把状态回写到 section 下方的结果列表。
+ *
+ * 调用场景：
+ *   绘图解释输入区点击提交按钮，或失败结果点击重试按钮时调用。
+ */
+async function submitSectionDrawingExplanation(section: ViewerSection): Promise<void> {
+  if (!currentMaterial.value) {
+    return;
+  }
+  const composer = getSectionDrawingExplanationComposer(section.section_id);
+  if (!composer) {
+    return;
+  }
+  const trimmedInstructions = composer.drawingInstructions.trim();
+  if (!trimmedInstructions) {
+    drawingExplanationComposerBySectionId.value = {
+      ...drawingExplanationComposerBySectionId.value,
+      [section.section_id]: {
+        ...composer,
+        errorMessage: "请输入绘制说明。",
+      },
+    };
+    return;
+  }
+  const entryId = `drawing:${section.section_id}:${Date.now()}:${Math.random().toString(16).slice(2, 8)}`;
+  drawingExplanationComposerBySectionId.value = {
+    ...drawingExplanationComposerBySectionId.value,
+    [section.section_id]: {
+      ...composer,
+      drawingInstructions: trimmedInstructions,
+      submitting: true,
+      errorMessage: "",
+      currentDraftEntryId: entryId,
+    },
+  };
+  appendSectionDrawingExplanationEntry(section.section_id, {
+    entryId,
+    status: "loading",
+    drawingInstructions: trimmedInstructions,
+    selectedText: composer.selectedText,
+    cacheHit: false,
+    result: null,
+    errorMessage: null,
+    createdAt: new Date().toISOString(),
+  });
+  try {
+    const response = await invokeManualStrategy({
+      material_key: currentMaterial.value.material_key,
+      material_fingerprint: currentMaterial.value.material_fingerprint,
+      strategy_name: "drawing_explanation",
+      anchor: composer.anchor,
+      selected_text: composer.selectedText,
+      drawing_instructions: trimmedInstructions,
+    });
+    updateSectionDrawingExplanationEntry(section.section_id, entryId, {
+      status: "success",
+      cacheHit: response.cache_hit,
+      result: response.result ?? null,
+      errorMessage: null,
+    });
+    drawingExplanationComposerBySectionId.value = {
+      ...drawingExplanationComposerBySectionId.value,
+      [section.section_id]: {
+        ...composer,
+        drawingInstructions: "",
+        submitting: false,
+        errorMessage: "",
+        currentDraftEntryId: null,
+      },
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "绘图解释失败。";
+    updateSectionDrawingExplanationEntry(section.section_id, entryId, {
+      status: "error",
+      cacheHit: false,
+      result: null,
+      errorMessage: message,
+    });
+    drawingExplanationComposerBySectionId.value = {
+      ...drawingExplanationComposerBySectionId.value,
+      [section.section_id]: {
+        ...composer,
+        drawingInstructions: trimmedInstructions,
+        submitting: false,
+        errorMessage: message,
+        currentDraftEntryId: null,
+      },
+    };
+  }
+}
+
+/**
+ * 作用：
+ *   复用失败条目的参数重新发起一次绘图解释请求。
+ *
+ * 调用场景：
+ *   section 下方某条 error 结果点击“重试”时调用。
+ */
+async function retrySectionDrawingExplanation(
+  section: ViewerSection,
+  entry: DrawingExplanationEntry
+): Promise<void> {
+  drawingExplanationComposerBySectionId.value = {
+    ...drawingExplanationComposerBySectionId.value,
+    [section.section_id]: {
+      anchor: {
+        anchor_type: "section",
+        period_id: section.interaction_context.period_id,
+        section_id: section.interaction_context.section_id,
+      },
+      drawingInstructions: entry.drawingInstructions,
+      selectedText: entry.selectedText,
+      submitting: false,
+      errorMessage: "",
+      currentDraftEntryId: null,
+    },
+  };
+  await submitSectionDrawingExplanation(section);
+}
+
+/**
+ * 作用：
  *   提交当前提问面板中的问题，并显示本次同步解答状态。
  *
  * 调用场景：
@@ -1541,6 +1827,15 @@ watch(
                 历史会话
               </button>
               <button
+                v-if="canInvokeDrawingExplanation()"
+                type="button"
+                class="section-question-button"
+                data-testid="section-drawing-button"
+                @click="openSectionDrawingExplanation(section)"
+              >
+                绘图解释
+              </button>
+              <button
                 v-if="currentMaterial.capabilities.question"
                 type="button"
                 class="section-question-button"
@@ -1572,6 +1867,92 @@ watch(
             >
               {{ getSectionTextPolishingErrorMessage(section) }}
             </p>
+            <div
+              v-if="
+                getSectionDrawingExplanationComposer(section.section_id) ||
+                getSectionDrawingExplanationEntries(section.section_id).length > 0
+              "
+              class="drawing-explanation-stack"
+            >
+              <div
+                v-if="getSectionDrawingExplanationComposer(section.section_id)"
+                class="drawing-explanation-composer"
+              >
+                <textarea
+                  :value="getSectionDrawingExplanationComposer(section.section_id)?.drawingInstructions"
+                  class="question-textarea drawing-explanation-textarea"
+                  data-testid="drawing-instructions-input"
+                  rows="3"
+                  @input="
+                    drawingExplanationComposerBySectionId[section.section_id] &&
+                      (drawingExplanationComposerBySectionId[section.section_id] = {
+                        ...getSectionDrawingExplanationComposer(section.section_id)!,
+                        drawingInstructions: ($event.target as HTMLTextAreaElement).value,
+                        errorMessage: '',
+                      })
+                  "
+                ></textarea>
+                <div class="drawing-explanation-actions">
+                  <button
+                    type="button"
+                    class="section-question-button"
+                    data-testid="drawing-submit-button"
+                    :disabled="getSectionDrawingExplanationComposer(section.section_id)?.submitting"
+                    @click="submitSectionDrawingExplanation(section)"
+                  >
+                    {{
+                      getSectionDrawingExplanationComposer(section.section_id)?.submitting
+                        ? "生成中"
+                        : "生成解释图"
+                    }}
+                  </button>
+                  <button
+                    type="button"
+                    class="section-question-button"
+                    @click="closeSectionDrawingExplanation(section.section_id)"
+                  >
+                    收起
+                  </button>
+                </div>
+                <p
+                  v-if="getSectionDrawingExplanationComposer(section.section_id)?.errorMessage"
+                  class="meta-note"
+                >
+                  {{ getSectionDrawingExplanationComposer(section.section_id)?.errorMessage }}
+                </p>
+              </div>
+              <article
+                v-for="entry in getSectionDrawingExplanationEntries(section.section_id)"
+                :key="entry.entryId"
+                class="drawing-explanation-card"
+                :data-testid="`drawing-result-${section.section_id}`"
+              >
+                <p class="drawing-explanation-title">绘图解释</p>
+                <p v-if="entry.drawingInstructions" class="drawing-explanation-caption">
+                  {{ entry.drawingInstructions }}
+                </p>
+                <p v-if="entry.status === 'loading'" class="meta-note">正在生成解释图…</p>
+                <template v-else-if="entry.status === 'success' && entry.result">
+                  <img
+                    :src="entry.result.image_url"
+                    :alt="entry.result.title"
+                    class="drawing-explanation-image"
+                  />
+                  <p v-if="entry.cacheHit" class="meta-note">已复用缓存</p>
+                </template>
+                <template v-else>
+                  <p class="meta-note">{{ entry.errorMessage || "绘图解释失败。" }}</p>
+                  <button
+                    type="button"
+                    class="section-question-button"
+                    data-testid="drawing-retry-button"
+                    @click="retrySectionDrawingExplanation(section, entry)"
+                  >
+                    重试
+                  </button>
+                </template>
+              </article>
+            </div>
           </div>
         </section>
 
@@ -1639,6 +2020,15 @@ watch(
                     历史会话
                   </button>
                   <button
+                    v-if="canInvokeDrawingExplanation()"
+                    type="button"
+                    class="section-question-button"
+                    data-testid="section-drawing-button"
+                    @click.prevent="openSectionDrawingExplanation(section)"
+                  >
+                    绘图解释
+                  </button>
+                  <button
                     v-if="currentMaterial.capabilities.question"
                     type="button"
                     class="section-question-button"
@@ -1671,6 +2061,92 @@ watch(
               >
                 {{ getSectionTextPolishingErrorMessage(section) }}
               </p>
+              <div
+                v-if="
+                  getSectionDrawingExplanationComposer(section.section_id) ||
+                  getSectionDrawingExplanationEntries(section.section_id).length > 0
+                "
+                class="drawing-explanation-stack"
+              >
+                <div
+                  v-if="getSectionDrawingExplanationComposer(section.section_id)"
+                  class="drawing-explanation-composer"
+                >
+                  <textarea
+                    :value="getSectionDrawingExplanationComposer(section.section_id)?.drawingInstructions"
+                    class="question-textarea drawing-explanation-textarea"
+                    data-testid="drawing-instructions-input"
+                    rows="3"
+                    @input="
+                      drawingExplanationComposerBySectionId[section.section_id] &&
+                        (drawingExplanationComposerBySectionId[section.section_id] = {
+                          ...getSectionDrawingExplanationComposer(section.section_id)!,
+                          drawingInstructions: ($event.target as HTMLTextAreaElement).value,
+                          errorMessage: '',
+                        })
+                    "
+                  ></textarea>
+                  <div class="drawing-explanation-actions">
+                    <button
+                      type="button"
+                      class="section-question-button"
+                      data-testid="drawing-submit-button"
+                      :disabled="getSectionDrawingExplanationComposer(section.section_id)?.submitting"
+                      @click="submitSectionDrawingExplanation(section)"
+                    >
+                      {{
+                        getSectionDrawingExplanationComposer(section.section_id)?.submitting
+                          ? "生成中"
+                          : "生成解释图"
+                      }}
+                    </button>
+                    <button
+                      type="button"
+                      class="section-question-button"
+                      @click="closeSectionDrawingExplanation(section.section_id)"
+                    >
+                      收起
+                    </button>
+                  </div>
+                  <p
+                    v-if="getSectionDrawingExplanationComposer(section.section_id)?.errorMessage"
+                    class="meta-note"
+                  >
+                    {{ getSectionDrawingExplanationComposer(section.section_id)?.errorMessage }}
+                  </p>
+                </div>
+                <article
+                  v-for="entry in getSectionDrawingExplanationEntries(section.section_id)"
+                  :key="entry.entryId"
+                  class="drawing-explanation-card"
+                  :data-testid="`drawing-result-${section.section_id}`"
+                >
+                  <p class="drawing-explanation-title">绘图解释</p>
+                  <p v-if="entry.drawingInstructions" class="drawing-explanation-caption">
+                    {{ entry.drawingInstructions }}
+                  </p>
+                  <p v-if="entry.status === 'loading'" class="meta-note">正在生成解释图…</p>
+                  <template v-else-if="entry.status === 'success' && entry.result">
+                    <img
+                      :src="entry.result.image_url"
+                      :alt="entry.result.title"
+                      class="drawing-explanation-image"
+                    />
+                    <p v-if="entry.cacheHit" class="meta-note">已复用缓存</p>
+                  </template>
+                  <template v-else>
+                    <p class="meta-note">{{ entry.errorMessage || "绘图解释失败。" }}</p>
+                    <button
+                      type="button"
+                      class="section-question-button"
+                      data-testid="drawing-retry-button"
+                      @click="retrySectionDrawingExplanation(section, entry)"
+                    >
+                      重试
+                    </button>
+                  </template>
+                </article>
+              </div>
             </details>
           </div>
           <QuizInteractiveBlock
@@ -1721,6 +2197,15 @@ watch(
                 历史会话
               </button>
               <button
+                v-if="canInvokeDrawingExplanation()"
+                type="button"
+                class="section-question-button"
+                data-testid="section-drawing-button"
+                @click="openSectionDrawingExplanation(section)"
+              >
+                绘图解释
+              </button>
+              <button
                 v-if="currentMaterial.capabilities.question"
                 type="button"
                 class="section-question-button"
@@ -1752,6 +2237,92 @@ watch(
             >
               {{ getSectionTextPolishingErrorMessage(section) }}
             </p>
+            <div
+              v-if="
+                getSectionDrawingExplanationComposer(section.section_id) ||
+                getSectionDrawingExplanationEntries(section.section_id).length > 0
+              "
+              class="drawing-explanation-stack"
+            >
+              <div
+                v-if="getSectionDrawingExplanationComposer(section.section_id)"
+                class="drawing-explanation-composer"
+              >
+                <textarea
+                  :value="getSectionDrawingExplanationComposer(section.section_id)?.drawingInstructions"
+                  class="question-textarea drawing-explanation-textarea"
+                  data-testid="drawing-instructions-input"
+                  rows="3"
+                  @input="
+                    drawingExplanationComposerBySectionId[section.section_id] &&
+                      (drawingExplanationComposerBySectionId[section.section_id] = {
+                        ...getSectionDrawingExplanationComposer(section.section_id)!,
+                        drawingInstructions: ($event.target as HTMLTextAreaElement).value,
+                        errorMessage: '',
+                      })
+                  "
+                ></textarea>
+                <div class="drawing-explanation-actions">
+                  <button
+                    type="button"
+                    class="section-question-button"
+                    data-testid="drawing-submit-button"
+                    :disabled="getSectionDrawingExplanationComposer(section.section_id)?.submitting"
+                    @click="submitSectionDrawingExplanation(section)"
+                  >
+                    {{
+                      getSectionDrawingExplanationComposer(section.section_id)?.submitting
+                        ? "生成中"
+                        : "生成解释图"
+                    }}
+                  </button>
+                  <button
+                    type="button"
+                    class="section-question-button"
+                    @click="closeSectionDrawingExplanation(section.section_id)"
+                  >
+                    收起
+                  </button>
+                </div>
+                <p
+                  v-if="getSectionDrawingExplanationComposer(section.section_id)?.errorMessage"
+                  class="meta-note"
+                >
+                  {{ getSectionDrawingExplanationComposer(section.section_id)?.errorMessage }}
+                </p>
+              </div>
+              <article
+                v-for="entry in getSectionDrawingExplanationEntries(section.section_id)"
+                :key="entry.entryId"
+                class="drawing-explanation-card"
+                :data-testid="`drawing-result-${section.section_id}`"
+              >
+                <p class="drawing-explanation-title">绘图解释</p>
+                <p v-if="entry.drawingInstructions" class="drawing-explanation-caption">
+                  {{ entry.drawingInstructions }}
+                </p>
+                <p v-if="entry.status === 'loading'" class="meta-note">正在生成解释图…</p>
+                <template v-else-if="entry.status === 'success' && entry.result">
+                  <img
+                    :src="entry.result.image_url"
+                    :alt="entry.result.title"
+                    class="drawing-explanation-image"
+                  />
+                  <p v-if="entry.cacheHit" class="meta-note">已复用缓存</p>
+                </template>
+                <template v-else>
+                  <p class="meta-note">{{ entry.errorMessage || "绘图解释失败。" }}</p>
+                  <button
+                    type="button"
+                    class="section-question-button"
+                    data-testid="drawing-retry-button"
+                    @click="retrySectionDrawingExplanation(section, entry)"
+                  >
+                    重试
+                  </button>
+                </template>
+              </article>
+            </div>
           </div>
         </section>
       </template>

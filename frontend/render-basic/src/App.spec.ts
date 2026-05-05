@@ -20,6 +20,7 @@ const {
   fetchSectionQuestionConversationMock,
   fetchMaterialSummariesMock,
   fetchViewerMaterialMock,
+  invokeManualStrategyMock,
   requestTextPolishingMock,
   submitQuestionMock,
   typesetElementMock,
@@ -28,6 +29,7 @@ const {
   fetchSectionQuestionConversationMock: vi.fn(),
   fetchMaterialSummariesMock: vi.fn<() => Promise<ViewerMaterialSummary[]>>(),
   fetchViewerMaterialMock: vi.fn<(materialKey: string) => Promise<ViewerMaterial>>(),
+  invokeManualStrategyMock: vi.fn(),
   requestTextPolishingMock: vi.fn(),
   submitQuestionMock: vi.fn(),
   typesetElementMock: vi.fn(async () => undefined),
@@ -38,6 +40,7 @@ vi.mock("./api", () => ({
   fetchSectionQuestionConversation: fetchSectionQuestionConversationMock,
   fetchMaterialSummaries: fetchMaterialSummariesMock,
   fetchViewerMaterial: fetchViewerMaterialMock,
+  invokeManualStrategy: invokeManualStrategyMock,
   requestTextPolishing: requestTextPolishingMock,
   submitQuestion: submitQuestionMock,
 }));
@@ -139,6 +142,7 @@ function buildViewerMaterial(): ViewerMaterial {
     api_version: "test",
     material_key: "sample-course",
     material_id: "material_test",
+    material_fingerprint: "fingerprint_001",
     title: "Sample Material",
     capabilities: {
       question: true,
@@ -146,6 +150,8 @@ function buildViewerMaterial(): ViewerMaterial {
       annotation: false,
       text_polishing: true,
       text_polishing_min_length: 2,
+      manual_strategy_invocation: true,
+      available_manual_strategies: ["drawing_explanation"],
     },
     before_all_sections: [],
     periods: [
@@ -274,6 +280,97 @@ function buildViewerMaterial(): ViewerMaterial {
     after_all_sections: [],
     source_coverage: {},
     generation_metadata: {},
+  } as ViewerMaterial;
+}
+
+/**
+ * 作用：
+ *   构造绘图解释策略成功响应，避免各个前端测试重复维护返回体结构。
+ *
+ * 调用场景：
+ *   section 工具栏主动策略入口相关测试需要模拟成功、缓存命中和叠加展示时复用。
+ */
+function buildDrawingExplanationResponse(payload: {
+  material_key: string;
+  material_fingerprint: string;
+  section_id: string;
+  drawing_instructions?: string | null;
+  selected_text?: string | null;
+  cache_hit?: boolean;
+  image_url?: string;
+  created_at?: string;
+}): {
+  strategy_name: "drawing_explanation";
+  material_key: string;
+  material_fingerprint: string;
+  anchor: {
+    anchor_type: "section";
+    period_id: string;
+    section_id: string;
+  };
+  status: "success";
+  cache_hit: boolean;
+  result: {
+    kind: "drawing_explanation";
+    strategy_name: "drawing_explanation";
+    material_key: string;
+    material_id: string;
+    material_fingerprint: string;
+    anchor: {
+      anchor_type: "section";
+      period_id: string;
+      section_id: string;
+    };
+    title: string;
+    prompt_summary: string;
+    image_url: string;
+    artifact_path: string;
+    model_name: string;
+    selected_text: string | null;
+    drawing_instructions: string | null;
+    created_at: string;
+  };
+  error_code: null;
+  error_message: null;
+  created_at: string;
+} {
+  const createdAt = payload.created_at ?? "2026-01-01T00:00:20+00:00";
+  return {
+    strategy_name: "drawing_explanation",
+    material_key: payload.material_key,
+    material_fingerprint: payload.material_fingerprint,
+    anchor: {
+      anchor_type: "section",
+      period_id: "period_001",
+      section_id: payload.section_id,
+    },
+    status: "success",
+    cache_hit: payload.cache_hit ?? false,
+    result: {
+      kind: "drawing_explanation",
+      strategy_name: "drawing_explanation",
+      material_key: payload.material_key,
+      material_id: "material_test",
+      material_fingerprint: payload.material_fingerprint,
+      anchor: {
+        anchor_type: "section",
+        period_id: "period_001",
+        section_id: payload.section_id,
+      },
+      title: "绘图解释",
+      prompt_summary: "把当前段落画成学习解释图。",
+      image_url:
+        payload.image_url ??
+        `/api/assets?path=artifacts/drawing-${payload.section_id}-${encodeURIComponent(createdAt)}.png`,
+      artifact_path: `artifacts/drawing-${payload.section_id}.png`,
+      model_name: "gpt-image-2",
+      selected_text: payload.selected_text ?? null,
+      drawing_instructions: payload.drawing_instructions ?? null,
+      created_at: createdAt,
+    },
+    error_code: null,
+    error_message: null,
+    created_at: createdAt,
   };
 }
 
@@ -331,6 +428,14 @@ describe("App slide rendering", () => {
     requestTextPolishingMock.mockReset();
     requestTextPolishingMock.mockImplementation(async (payload) =>
       buildPolishingSuccessResponse(payload)
+    );
+    invokeManualStrategyMock.mockReset();
+    invokeManualStrategyMock.mockResolvedValue(
+      buildDrawingExplanationResponse({
+        material_key: "sample-course",
+        material_fingerprint: "fingerprint_001",
+        section_id: "section_001",
+      })
     );
     typesetElementMock.mockClear();
     submitQuestionMock.mockReset();
@@ -847,5 +952,198 @@ describe("App slide rendering", () => {
           payload.target_type === "section" && payload.target_id === "section_001"
       )
     ).toHaveLength(1);
+  });
+
+  it("能力关闭时不会显示绘图解释入口", async () => {
+    fetchViewerMaterialMock.mockResolvedValueOnce({
+      ...buildViewerMaterial(),
+      capabilities: {
+        ...buildViewerMaterial().capabilities,
+        manual_strategy_invocation: false,
+        available_manual_strategies: [],
+      },
+    } as ViewerMaterial);
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    expect(wrapper.findAll("[data-testid='section-drawing-button']")).toHaveLength(0);
+  });
+
+  it("会提交附加说明并把成功结果内联展示在对应 section 下方", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    await wrapper.get("[data-testid='section-drawing-button']").trigger("click");
+    await flushPromises();
+    await wrapper
+      .get("[data-testid='drawing-instructions-input']")
+      .setValue("画成流程图，突出前后关系");
+    await wrapper.get("[data-testid='drawing-submit-button']").trigger("click");
+    await flushPromises();
+
+    expect(invokeManualStrategyMock).toHaveBeenCalledWith({
+      material_key: "sample-course",
+      material_fingerprint: "fingerprint_001",
+      strategy_name: "drawing_explanation",
+      anchor: {
+        anchor_type: "section",
+        period_id: "period_001",
+        section_id: "section_001",
+      },
+      selected_text: null,
+      drawing_instructions: "画成流程图，突出前后关系",
+    });
+
+    const drawingBlock = wrapper.get("[data-testid='drawing-result-section_001']");
+    expect(drawingBlock.text()).toContain("绘图解释");
+    expect(drawingBlock.text()).toContain("画成流程图，突出前后关系");
+    expect(drawingBlock.find("img").attributes("src")).toContain("drawing-section_001");
+  });
+
+  it("同一 section 的绘图解释结果会继续叠加展示，并标记缓存命中", async () => {
+    invokeManualStrategyMock
+      .mockResolvedValueOnce(
+        buildDrawingExplanationResponse({
+          material_key: "sample-course",
+          material_fingerprint: "fingerprint_001",
+          section_id: "section_001",
+          drawing_instructions: "先画结构图",
+          created_at: "2026-01-01T00:00:20+00:00",
+        })
+      )
+      .mockResolvedValueOnce(
+        buildDrawingExplanationResponse({
+          material_key: "sample-course",
+          material_fingerprint: "fingerprint_001",
+          section_id: "section_001",
+          drawing_instructions: "再强调变量关系",
+          cache_hit: true,
+          created_at: "2026-01-01T00:01:20+00:00",
+        })
+      );
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    await wrapper.get("[data-testid='section-drawing-button']").trigger("click");
+    await wrapper.get("[data-testid='drawing-instructions-input']").setValue("先画结构图");
+    await wrapper.get("[data-testid='drawing-submit-button']").trigger("click");
+    await flushPromises();
+
+    await wrapper.get("[data-testid='section-drawing-button']").trigger("click");
+    await wrapper.get("[data-testid='drawing-instructions-input']").setValue("再强调变量关系");
+    await wrapper.get("[data-testid='drawing-submit-button']").trigger("click");
+    await flushPromises();
+
+    const drawings = wrapper.findAll("[data-testid='drawing-result-section_001']");
+    expect(drawings).toHaveLength(2);
+    expect(drawings[0].text()).toContain("先画结构图");
+    expect(drawings[1].text()).toContain("再强调变量关系");
+    expect(drawings[1].text()).toContain("已复用缓存");
+  });
+
+  it("绘图解释失败后允许按原参数重试", async () => {
+    invokeManualStrategyMock
+      .mockRejectedValueOnce(new Error("上游图片接口暂时不可用。"))
+      .mockResolvedValueOnce(
+        buildDrawingExplanationResponse({
+          material_key: "sample-course",
+          material_fingerprint: "fingerprint_001",
+          section_id: "section_001",
+          drawing_instructions: "强调变量关系",
+        })
+      );
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    await wrapper.get("[data-testid='section-drawing-button']").trigger("click");
+    await wrapper
+      .get("[data-testid='drawing-instructions-input']")
+      .setValue("强调变量关系");
+    await wrapper.get("[data-testid='drawing-submit-button']").trigger("click");
+    await flushPromises();
+
+    const failedBlock = wrapper.get("[data-testid='drawing-result-section_001']");
+    expect(failedBlock.text()).toContain("上游图片接口暂时不可用。");
+
+    await failedBlock.get("[data-testid='drawing-retry-button']").trigger("click");
+    await flushPromises();
+
+    expect(invokeManualStrategyMock).toHaveBeenNthCalledWith(2, {
+      material_key: "sample-course",
+      material_fingerprint: "fingerprint_001",
+      strategy_name: "drawing_explanation",
+      anchor: {
+        anchor_type: "section",
+        period_id: "period_001",
+        section_id: "section_001",
+      },
+      selected_text: null,
+      drawing_instructions: "强调变量关系",
+    });
+    expect(wrapper.findAll("[data-testid='drawing-result-section_001']")).toHaveLength(2);
+  });
+
+  it("不同 section 的绘图解释状态彼此独立", async () => {
+    fetchViewerMaterialMock.mockResolvedValueOnce({
+      ...buildViewerMaterial(),
+      periods: [
+        {
+          ...buildViewerMaterial().periods[0],
+          sections: [
+            buildViewerMaterial().periods[0].sections[0],
+            {
+              ...buildViewerMaterial().periods[0].sections[0],
+              section_id: "section_002",
+              content: "第二段正文",
+              content_with_cite: "第二段正文[cite:F0001]",
+              interaction_context: {
+                ...buildViewerMaterial().periods[0].sections[0].interaction_context,
+                section_id: "section_002",
+              },
+            },
+          ],
+        },
+      ],
+    } as ViewerMaterial);
+    invokeManualStrategyMock
+      .mockResolvedValueOnce(
+        buildDrawingExplanationResponse({
+          material_key: "sample-course",
+          material_fingerprint: "fingerprint_001",
+          section_id: "section_001",
+          drawing_instructions: "第一段",
+        })
+      )
+      .mockResolvedValueOnce(
+        buildDrawingExplanationResponse({
+          material_key: "sample-course",
+          material_fingerprint: "fingerprint_001",
+          section_id: "section_002",
+          drawing_instructions: "第二段",
+        })
+      );
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    const drawingButtons = wrapper.findAll("[data-testid='section-drawing-button']");
+    await drawingButtons[0].trigger("click");
+    await wrapper.get("[data-testid='drawing-instructions-input']").setValue("第一段");
+    await wrapper.get("[data-testid='drawing-submit-button']").trigger("click");
+    await flushPromises();
+
+    await drawingButtons[1].trigger("click");
+    await wrapper.get("[data-testid='drawing-instructions-input']").setValue("第二段");
+    await wrapper.get("[data-testid='drawing-submit-button']").trigger("click");
+    await flushPromises();
+
+    expect(wrapper.findAll("[data-testid='drawing-result-section_001']")).toHaveLength(1);
+    expect(wrapper.findAll("[data-testid='drawing-result-section_002']")).toHaveLength(1);
+    expect(wrapper.text()).toContain("第一段");
+    expect(wrapper.text()).toContain("第二段");
   });
 });
