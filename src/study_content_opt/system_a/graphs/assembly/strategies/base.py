@@ -162,11 +162,16 @@ class BaseLLMTeachingStrategy(ABC):
         requested_slide_image_count = 0
         eligible_slide_image_count = 0
         available_slide_image_count = 0
+        skipped_other_slide_units: list[str] = []
         skipped_text_only_slide_units: list[str] = []
         missing_slide_image_units: list[str] = []
         if isinstance(context, SinglePeriodStrategyContext) and context.include_slide_images:
             requested_slide_image_count = len(context.period.slide_units)
             for unit in context.period.slide_units:
+                if unit.slide_type.strip().lower() == "other":
+                    # `other` 通常是桌面、转场或录屏杂页，传入视觉策略会显著放大请求体。
+                    skipped_other_slide_units.append(unit.slide_id)
+                    continue
                 if unit.visual_content_type != SlideVisualContentType.GRAPHIC_RICH:
                     skipped_text_only_slide_units.append(unit.slide_id)
                     continue
@@ -197,6 +202,8 @@ class BaseLLMTeachingStrategy(ABC):
             requested_slide_image_count=requested_slide_image_count,
             eligible_slide_image_count=eligible_slide_image_count,
             available_slide_image_count=available_slide_image_count,
+            skipped_other_slide_count=len(skipped_other_slide_units),
+            skipped_other_slide_units=skipped_other_slide_units[:10],
             skipped_text_only_slide_count=len(skipped_text_only_slide_units),
             skipped_text_only_slide_units=skipped_text_only_slide_units[:10],
             missing_slide_image_count=len(missing_slide_image_units),

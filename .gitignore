@@ -18,3 +18,4 @@ err.log
 error.log
 .playwright-mcp/
 .agents/
+docs/system_a_langgraph_expanded.png

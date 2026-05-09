@@ -58,6 +58,7 @@ class GraphState(TypedDict, total=False):
     composed_sections: list[ComposedSection]
     composition_failed: bool
     learning_material: LearningMaterial
+    generation_warnings: list[str]
     validation_issues: list[str]
     artifact_paths: list[str]
 

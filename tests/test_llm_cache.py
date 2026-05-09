@@ -17,6 +17,7 @@ import httpx
 import pytest
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import HumanMessage
+from loguru import logger
 from openai import APITimeoutError, InternalServerError
 
 from study_content_opt.config import AppSettings
@@ -29,13 +30,17 @@ from study_content_opt.domain.models import (
     SubtitleUnit,
 )
 from study_content_opt.providers.llm import (
+    OPENAI_COMPATIBLE_USER_AGENT,
     build_openai_client,
     build_text_model,
     resolve_model_name,
     resolve_model_route,
     resolve_model_routes,
 )
-from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
+from study_content_opt.providers.llm_cache import (
+    _is_recoverable_upstream_error,
+    invoke_structured_output_with_cache,
+)
 from study_content_opt.system_a.graphs.assembly.composition import (
     compose_within_period_fragments_with_llm,
 )
@@ -258,6 +263,46 @@ def _build_openai_timeout_error() -> APITimeoutError:
     return APITimeoutError(request=request)
 
 
+def _build_openai_rate_limit_error() -> Exception:
+    """构造最小的 OpenAI 429 异常对象。"""
+
+    from openai import RateLimitError
+
+    request = httpx.Request("POST", "https://fallback-gateway.example/v1/responses")
+    response = httpx.Response(429, request=request)
+    return RateLimitError(
+        "rate limit",
+        response=response,
+        body={
+            "type": "bad_response_status_code",
+            "code": "bad_response_status_code",
+            "message": "您的套餐已不足，请重置",
+            "param": "",
+        },
+    )
+
+
+def _build_openai_proxy_read_timeout_error() -> InternalServerError:
+    """构造最小的 OpenAI 524 代理读超时异常对象。"""
+
+    request = httpx.Request("POST", "https://primary-gateway.example/v1/responses")
+    response = httpx.Response(524, request=request)
+    return InternalServerError(
+        "proxy read timeout",
+        response=response,
+        body={
+            "type": "bad_response_status_code",
+            "code": "bad_response_status_code",
+            "message": (
+                "The origin web server did not return a complete response within the "
+                "120-second Proxy Read Timeout window. The connection was established, "
+                "but the origin took too long to respond."
+            ),
+            "param": "",
+        },
+    )
+
+
 def _list_debug_trace_files(settings: AppSettings, operation_name: str) -> list[Path]:
     """返回指定操作名对应的调试 trace 文件列表。"""
 
@@ -271,6 +316,28 @@ def _read_debug_trace(path: Path) -> dict[str, object]:
     """读取单个调试 trace JSON 文件。"""
 
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _capture_warning_logs() -> tuple[list[dict[str, object]], int]:
+    """收集 loguru warning 日志，便于断言结构化 extra 字段。"""
+
+    records: list[dict[str, object]] = []
+    sink_id = logger.add(
+        lambda message: records.append(message.record),
+        level="WARNING",
+    )
+    return records, sink_id
+
+
+def _capture_info_logs() -> tuple[list[dict[str, object]], int]:
+    """收集 loguru info 日志，便于断言请求侧观测字段。"""
+
+    records: list[dict[str, object]] = []
+    sink_id = logger.add(
+        lambda message: records.append(message.record),
+        level="INFO",
+    )
+    return records, sink_id
 
 
 def test_debug_recording_defaults_to_enabled_with_llm_debug_subdir() -> None:
@@ -325,6 +392,125 @@ def test_structured_output_invocation_writes_single_debug_trace(tmp_path: Path) 
     assert trace_payload["events"][0]["raw_response_payload"]["sections"][0]["content"].startswith(
         "缓存命中文本结果"
     )
+
+
+def test_structured_output_request_log_includes_image_count_and_payload_size(
+    tmp_path: Path,
+) -> None:
+    """真实请求开始日志应包含图片数量和估算请求体大小。"""
+
+    fake_model = _FakeVisionModel()
+    settings = AppSettings(
+        llm_model="test-model",
+        cache_dir=tmp_path / ".cache",
+        llm_cache_enabled=False,
+        llm_openai_structured_output_strategy="native",
+        _env_file=None,
+    )
+    invoke_input = [
+        HumanMessage(
+            content=[
+                {"type": "text", "text": "请分析这些图片。"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AAAA"},
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,BBBB"},
+                },
+            ]
+        )
+    ]
+    info_records, sink_id = _capture_info_logs()
+    try:
+        invoke_structured_output_with_cache(
+            settings=settings,
+            schema=LLMStrategyFragmentResponse,
+            model_factory=lambda settings, operation_name=None, route_override=None: fake_model,
+            invoke_input=invoke_input,
+            operation_name="strategy_execution_vision_test",
+            model_role="vision",
+            cache_input_payload={
+                "prompt": "请分析这些图片。",
+                "slide_images": [b"image-a", b"image-b"],
+            },
+        )
+    finally:
+        logger.remove(sink_id)
+
+    request_records = [
+        record
+        for record in info_records
+        if record["message"] == "Starting structured model provider request"
+    ]
+    assert len(request_records) == 1
+    request_extra = request_records[0]["extra"]
+    assert request_extra["image_count"] == 2
+    assert request_extra["request_payload_size_bytes"] > 0
+    assert request_extra["request_payload_size_mb"] > 0
+
+
+def test_semantic_validation_failure_log_includes_debug_trace_path(tmp_path: Path) -> None:
+    """业务语义校验失败时日志应指出原始请求 trace JSON 位置。"""
+
+    class _EmptyCompositionModel:
+        """模拟模型返回 schema 合法但业务不可用的空 composition。"""
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt: str) -> LLMComposedSectionResponse:
+            """返回空 sections，用于触发业务语义校验失败。"""
+
+            return LLMComposedSectionResponse(sections=[])
+
+    settings = AppSettings(
+        llm_model="test-model",
+        cache_dir=tmp_path / ".cache",
+        _env_file=None,
+    )
+    warning_records, sink_id = _capture_warning_logs()
+    try:
+        with pytest.raises(ValueError, match="空 composition 响应"):
+            invoke_structured_output_with_cache(
+                settings=settings,
+                schema=LLMComposedSectionResponse,
+                model_factory=lambda settings, operation_name=None, route_override=None: (
+                    _EmptyCompositionModel()
+                ),
+                invoke_input="请输出结构化 section",
+                operation_name="within_period_composition",
+                model_role="text",
+                cache_input_payload={
+                    "period_id": "period_001",
+                    "prompt": "请输出结构化 section",
+                },
+                response_validator=lambda result: (
+                    None
+                    if any(item.content.strip() for item in result.sections)
+                    else (_ for _ in ()).throw(ValueError("空 composition 响应"))
+                ),
+            )
+    finally:
+        logger.remove(sink_id)
+
+    trace_files = _list_debug_trace_files(settings, "within_period_composition")
+    assert len(trace_files) == 1
+    trace_path = str(trace_files[0])
+    semantic_failure_records = [
+        record
+        for record in warning_records
+        if record["message"] == "Structured response failed semantic validation"
+    ]
+    assert semantic_failure_records
+    assert semantic_failure_records[0]["extra"]["debug_trace_path"] == trace_path
+
+    trace_payload = _read_debug_trace(trace_files[0])
+    assert trace_payload["events"][0]["request_payload"] == "请输出结构化 section"
+    assert trace_payload["events"][0]["raw_response_payload"]["sections"] == []
 
 
 def test_cache_hit_does_not_generate_additional_debug_trace(tmp_path: Path) -> None:
@@ -446,28 +632,32 @@ def test_fallback_route_attempts_are_recorded_in_single_debug_trace(tmp_path: Pa
             return fallback_model
         return primary_model
 
-    result = invoke_structured_output_with_cache(
-        settings=settings,
-        schema=LLMStrategyFragmentResponse,
-        model_factory=_factory,
-        invoke_input=[
-            HumanMessage(
-                content=[
-                    {"type": "text", "text": "请根据图片生成 FAQ。"},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": "data:image/png;base64,ZmFrZS1pbWFnZQ=="},
-                    },
-                ]
-            )
-        ],
-        operation_name="strategy_execution_vision_faq",
-        model_role="vision",
-        cache_input_payload={
-            "prompt": "请根据图片生成 FAQ。",
-            "slide_images": [b"same-image"],
-        },
-    )
+    warning_records, sink_id = _capture_warning_logs()
+    try:
+        result = invoke_structured_output_with_cache(
+            settings=settings,
+            schema=LLMStrategyFragmentResponse,
+            model_factory=_factory,
+            invoke_input=[
+                HumanMessage(
+                    content=[
+                        {"type": "text", "text": "请根据图片生成 FAQ。"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,ZmFrZS1pbWFnZQ=="},
+                        },
+                    ]
+                )
+            ],
+            operation_name="strategy_execution_vision_faq",
+            model_role="vision",
+            cache_input_payload={
+                "prompt": "请根据图片生成 FAQ。",
+                "slide_images": [b"same-image"],
+            },
+        )
+    finally:
+        logger.remove(sink_id)
 
     assert result.fragments[0].content == "fallback 路由成功返回的视觉结果。"
 
@@ -479,6 +669,501 @@ def test_fallback_route_attempts_are_recorded_in_single_debug_trace(tmp_path: Pa
     assert trace_payload["final_outcome"]["used_fallback"] is True
     assert [item["status"] for item in trace_payload["events"]] == ["error", "success"]
     assert [item["route_index"] for item in trace_payload["events"]] == [1, 2]
+    route_failure_records = [
+        record for record in warning_records if record["message"] == "Structured model route failed"
+    ]
+    assert route_failure_records
+    assert route_failure_records[0]["extra"]["debug_trace_path"] == str(trace_files[0])
+
+
+def test_route_failure_log_includes_error_message_and_writes_trace_snapshot(
+    tmp_path: Path,
+) -> None:
+    """路由失败日志应直接包含错误原因，并让 trace 路径立即可读。"""
+
+    class _PrimaryFailingVisionModel:
+        """模拟主路由上游故障，并在日志阶段检查 trace 文件。"""
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt):
+            """抛出网关 5xx 错误。"""
+
+            raise _build_openai_internal_server_error()
+
+    class _FallbackFailingVisionModel:
+        """模拟 fallback 触发配额类 429 错误。"""
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt):
+            """抛出包含中文原因的限流错误。"""
+
+            raise _build_openai_rate_limit_error()
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        llm_operation_route_chains={
+            "strategy_execution_vision_faq": [
+                {"provider": "openai", "model": "gpt-5.4"},
+                {
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "credential_source": "fallback",
+                },
+            ]
+        },
+        _env_file=None,
+    )
+
+    def _factory(settings, operation_name=None, route_override=None):
+        """按凭证身份返回主/备失败模型桩。"""
+
+        if route_override is not None and route_override.credential_source == "fallback":
+            return _FallbackFailingVisionModel()
+        return _PrimaryFailingVisionModel()
+
+    warning_records: list[dict[str, object]] = []
+    trace_exists_at_log: list[bool] = []
+
+    def _capture_route_failure(message):
+        """在 warning 写出当场检查 trace 路径是否已经可读。"""
+
+        record = message.record
+        warning_records.append(record)
+        if record["message"] != "Structured model route failed":
+            return
+        trace_path_value = record["extra"].get("debug_trace_path")
+        trace_exists_at_log.append(bool(trace_path_value and Path(trace_path_value).exists()))
+
+    sink_id = logger.add(_capture_route_failure, level="WARNING")
+    try:
+        with pytest.raises(Exception):
+            invoke_structured_output_with_cache(
+                settings=settings,
+                schema=LLMStrategyFragmentResponse,
+                model_factory=_factory,
+                invoke_input=[
+                    HumanMessage(
+                        content=[
+                            {"type": "text", "text": "请根据图片生成 FAQ。"},
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "data:image/png;base64,ZmFrZS1pbWFnZQ=="
+                                },
+                            },
+                        ]
+                    )
+                ],
+                operation_name="strategy_execution_vision_faq",
+                model_role="vision",
+                cache_input_payload={
+                    "prompt": "请根据图片生成 FAQ。",
+                    "slide_images": [b"same-image"],
+                },
+            )
+    finally:
+        logger.remove(sink_id)
+
+    route_failure_records = [
+        record for record in warning_records if record["message"] == "Structured model route failed"
+    ]
+    assert len(route_failure_records) == 2
+    assert trace_exists_at_log == [True, True]
+    for record in route_failure_records:
+        trace_path = Path(record["extra"]["debug_trace_path"])
+        assert trace_path.exists()
+        assert record["extra"]["error_message"]
+    assert "您的套餐已不足，请重置" in route_failure_records[-1]["extra"]["error_message"]
+
+
+def test_route_failure_log_keeps_long_error_message_readable(tmp_path: Path) -> None:
+    """长上游错误原因不应在日志中被压缩成 `str(len=...)`。"""
+
+    class _FailingVisionModel:
+        """模拟上游返回 524 代理读超时。"""
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt):
+            """抛出长文本错误原因。"""
+
+            raise _build_openai_proxy_read_timeout_error()
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        _env_file=None,
+    )
+    warning_records, sink_id = _capture_warning_logs()
+    try:
+        with pytest.raises(InternalServerError):
+            invoke_structured_output_with_cache(
+                settings=settings,
+                schema=LLMStrategyFragmentResponse,
+                model_factory=lambda settings, operation_name=None, route_override=None: (
+                    _FailingVisionModel()
+                ),
+                invoke_input=[
+                    HumanMessage(
+                        content=[
+                            {"type": "text", "text": "请根据图片生成 FAQ。"},
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "data:image/png;base64,ZmFrZS1pbWFnZQ=="
+                                },
+                            },
+                        ]
+                    )
+                ],
+                operation_name="strategy_execution_vision_faq",
+                model_role="vision",
+                cache_input_payload={
+                    "prompt": "请根据图片生成 FAQ。",
+                    "slide_images": [b"same-image"],
+                },
+            )
+    finally:
+        logger.remove(sink_id)
+
+    route_failure_record = next(
+        record for record in warning_records if record["message"] == "Structured model route failed"
+    )
+    assert route_failure_record["extra"]["error_message"] == "Proxy Read Timeout"
+    assert "120-second Proxy Read Timeout" in route_failure_record["extra"]["error_detail"]
+
+
+def test_incomplete_chunked_read_is_recoverable_upstream_error() -> None:
+    """chunked 响应体中途断开时，应视为可切换路由或恢复的上游传输故障。"""
+
+    error = httpx.RemoteProtocolError(
+        "peer closed connection without sending complete message body "
+        "(incomplete chunked read)"
+    )
+
+    assert _is_recoverable_upstream_error(error) is True
+
+
+def test_openai_streaming_fallback_retries_524_proxy_timeout(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """OpenAI 原生 structured 遇到 524 时应继续尝试 streaming fallback。"""
+
+    class _OpenAIStructuredModel:
+        """模拟原生 structured 调用先返回代理超时错误。"""
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt: str):
+            """抛出需要触发 streaming fallback 的 524 错误。"""
+
+            raise _build_openai_proxy_read_timeout_error()
+
+    class _FakeEvent:
+        """模拟 OpenAI Responses API 流事件。"""
+
+        def __init__(self, event_type: str, *, delta: str | None = None, text: str | None = None):
+            """保存事件字段。"""
+
+            self.type = event_type
+            self.delta = delta
+            self.text = text
+
+    class _FakeResponses:
+        """模拟 OpenAI SDK 的 responses.create 接口。"""
+
+        def create(self, **kwargs):
+            """返回最小流式事件序列。"""
+
+            return [
+                _FakeEvent(
+                    "response.output_text.delta",
+                    delta='{"fragments":[{"content":"524 fallback 恢复的结果。","content_type":"总结"}]}',
+                ),
+            ]
+
+    class _FakeOpenAIClient:
+        """模拟最小 OpenAI client。"""
+
+        def __init__(self) -> None:
+            """挂载 responses 子对象。"""
+
+            self.responses = _FakeResponses()
+
+    monkeypatch.setattr(
+        "study_content_opt.providers.llm_cache.build_openai_client",
+        lambda settings, operation_name=None, route_override=None: _FakeOpenAIClient(),
+    )
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache-openai",
+        openai_api_key="test-openai-key",
+        _env_file=None,
+    )
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: (
+            _OpenAIStructuredModel()
+        ),
+        invoke_input="请输出结构化片段",
+        operation_name="strategy_execution_text_overview",
+        model_role="text",
+        cache_input_payload={
+            "prompt": "请输出结构化片段",
+        },
+    )
+
+    assert result.fragments[0].content == "524 fallback 恢复的结果。"
+
+
+def test_openai_streaming_structured_invoke_retries_incomplete_chunked_read(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """OpenAI 流式 structured 读 chunk 中途断开时，应按请求重试预算重新发起请求。"""
+
+    class _FakeEvent:
+        """模拟 OpenAI Responses API 流事件。"""
+
+        def __init__(self, event_type: str, *, delta: str | None = None):
+            """保存事件字段。"""
+
+            self.type = event_type
+            self.delta = delta
+
+    class _BrokenStream:
+        """模拟已经开始迭代后才发生 chunked 断流的响应。"""
+
+        def __iter__(self):
+            """在流式消费阶段抛出协议错误。"""
+
+            yield _FakeEvent(
+                "response.output_text.delta",
+                delta='{"fragments":[',
+            )
+            raise httpx.RemoteProtocolError(
+                "peer closed connection without sending complete message body "
+                "(incomplete chunked read)"
+            )
+
+    class _FakeResponses:
+        """模拟第一次流式读取失败、第二次成功的 OpenAI responses 接口。"""
+
+        def __init__(self) -> None:
+            """初始化请求次数。"""
+
+            self.create_calls = 0
+
+        def create(self, **kwargs):
+            """按调用次数返回断流或成功流。"""
+
+            self.create_calls += 1
+            if self.create_calls == 1:
+                return _BrokenStream()
+            return [
+                _FakeEvent(
+                    "response.output_text.delta",
+                    delta='{"fragments":[{"content":"重试后恢复。","content_type":"总结"}]}',
+                ),
+            ]
+
+    class _FakeOpenAIClient:
+        """模拟最小 OpenAI client。"""
+
+        def __init__(self) -> None:
+            """挂载可统计调用次数的 responses 对象。"""
+
+            self.responses = _FakeResponses()
+
+    fake_client = _FakeOpenAIClient()
+    monkeypatch.setattr(
+        "study_content_opt.providers.llm_cache.build_openai_client",
+        lambda settings, operation_name=None, route_override=None: fake_client,
+    )
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache-openai",
+        llm_openai_structured_output_strategy="streaming",
+        llm_max_retries=1,
+        openai_api_key="test-openai-key",
+        _env_file=None,
+    )
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: pytest.fail(
+            "streaming 策略不应构造 LangChain 模型"
+        ),
+        invoke_input="请输出结构化片段",
+        operation_name="strategy_execution_text_overview",
+        model_role="text",
+        cache_input_payload={"prompt": "请输出结构化片段"},
+    )
+
+    assert result.fragments[0].content == "重试后恢复。"
+    assert fake_client.responses.create_calls == 2
+
+
+def test_fallback_cache_hit_after_route_failure_writes_debug_trace(tmp_path: Path) -> None:
+    """主路由失败后若 fallback 命中缓存，也应落盘前序失败 trace。"""
+
+    class _PrimaryFailingVisionModel:
+        """模拟主路由上游故障。"""
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt):
+            """抛出网关 5xx 错误。"""
+
+            raise _build_openai_internal_server_error()
+
+    class _FallbackShouldNotRunModel:
+        """缓存命中时 fallback 不应真实调用。"""
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt):
+            """若被调用说明没有命中缓存。"""
+
+            raise AssertionError("fallback 命中缓存时不应真实请求模型")
+
+    class _CacheSeedVisionModel:
+        """用于预置 fallback 缓存的成功模型桩。"""
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt) -> LLMStrategyFragmentResponse:
+            """返回固定结果用于写入缓存。"""
+
+            return LLMStrategyFragmentResponse(
+                fragments=[
+                    {
+                        "content_type": "讲解",
+                        "content": "fallback 缓存中的视觉结果。",
+                    }
+                ]
+            )
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        llm_operation_route_chains={
+            "strategy_execution_vision_faq": [
+                {"provider": "openai", "model": "gpt-5.4"},
+                {
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "credential_source": "fallback",
+                },
+            ]
+        },
+        _env_file=None,
+    )
+
+    invoke_input = [
+        HumanMessage(
+            content=[
+                {"type": "text", "text": "请根据图片生成 FAQ。"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,ZmFrZS1pbWFnZQ=="},
+                },
+            ]
+        )
+    ]
+    cache_payload = {
+        "prompt": "请根据图片生成 FAQ。",
+        "slide_images": [b"same-image"],
+    }
+    seed_settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        llm_operation_route_chains={
+            "strategy_execution_vision_faq": [
+                {
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "credential_source": "fallback",
+                }
+            ]
+        },
+        llm_debug_recording_enabled=False,
+        _env_file=None,
+    )
+    cached_result = invoke_structured_output_with_cache(
+        settings=seed_settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: (
+            _CacheSeedVisionModel()
+        ),
+        invoke_input=invoke_input,
+        operation_name="strategy_execution_vision_faq",
+        model_role="vision",
+        cache_input_payload=cache_payload,
+    )
+    assert cached_result.fragments[0].content
+
+    def _factory(settings, operation_name=None, route_override=None):
+        """按凭证身份返回主路由失败桩或 fallback 桩。"""
+
+        if route_override is not None and route_override.credential_source == "fallback":
+            return _FallbackShouldNotRunModel()
+        return _PrimaryFailingVisionModel()
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=_factory,
+        invoke_input=invoke_input,
+        operation_name="strategy_execution_vision_faq",
+        model_role="vision",
+        cache_input_payload=cache_payload,
+    )
+
+    assert result.fragments[0].content == cached_result.fragments[0].content
+    trace_files = _list_debug_trace_files(settings, "strategy_execution_vision_faq")
+    assert len(trace_files) == 1
+    trace_payload = _read_debug_trace(trace_files[0])
+    assert trace_payload["final_outcome"]["status"] == "success"
+    assert trace_payload["final_outcome"]["used_cache"] is True
+    assert trace_payload["final_outcome"]["repair_strategy"] == "cache_after_route_failure"
+    assert [item["status"] for item in trace_payload["events"]] == ["error"]
 
 
 def test_streaming_fallback_and_google_raw_repair_write_debug_events(
@@ -958,6 +1643,7 @@ def test_build_text_model_prefers_responses_api_by_default(monkeypatch) -> None:
     assert captured_kwargs["use_responses_api"] is True
     assert captured_kwargs["output_version"] == "responses/v1"
     assert captured_kwargs["use_previous_response_id"] is False
+    assert captured_kwargs["default_headers"]["User-Agent"] == OPENAI_COMPATIBLE_USER_AGENT
 
 
 def test_build_text_model_allows_disabling_responses_api(monkeypatch) -> None:
@@ -1068,8 +1754,10 @@ def test_resolve_model_routes_assigns_fallback_credentials_and_base_url(monkeypa
     assert isinstance(client, _CapturedOpenAI)
     assert captured_chat_kwargs["api_key"] == "fallback-key"
     assert captured_chat_kwargs["base_url"] == "https://fallback-gateway.example/v1"
+    assert captured_chat_kwargs["default_headers"]["User-Agent"] == OPENAI_COMPATIBLE_USER_AGENT
     assert captured_client_kwargs["api_key"] == "fallback-key"
     assert captured_client_kwargs["base_url"] == "https://fallback-gateway.example/v1"
+    assert captured_client_kwargs["default_headers"]["User-Agent"] == OPENAI_COMPATIBLE_USER_AGENT
 
 
 def test_resolve_model_route_supports_viewer_text_polishing_dedicated_credentials(
@@ -1130,6 +1818,234 @@ def test_resolve_model_route_supports_viewer_text_polishing_dedicated_credential
     assert captured_chat_kwargs["base_url"] == "https://deepseek.example/v1"
     assert captured_chat_kwargs["use_responses_api"] is False
     assert "output_version" not in captured_chat_kwargs
+
+
+def test_resolve_model_route_disables_responses_api_for_deepseek_route_by_default(
+    monkeypatch,
+) -> None:
+    """DeepSeek OpenAI-compatible 路由默认不应继承 Responses API。"""
+
+    captured_chat_kwargs: dict[str, object] = {}
+
+    class _CapturedChatOpenAI:
+        """记录 ChatOpenAI 初始化参数。"""
+
+        def __init__(self, **kwargs) -> None:
+            """保存参数供断言使用。"""
+
+            captured_chat_kwargs.update(kwargs)
+
+    monkeypatch.setattr("study_content_opt.providers.llm.ChatOpenAI", _CapturedChatOpenAI)
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        openai_api_key="primary-key",
+        openai_base_url="https://primary-gateway.example/v1",
+        llm_operation_route_chains={
+            "strategy_execution_text_overview": [
+                {
+                    "provider": "openai",
+                    "model": "deepseek-v4-pro",
+                }
+            ]
+        },
+        _env_file=None,
+    )
+
+    route = resolve_model_route(
+        settings,
+        model_role="text",
+        operation_name="strategy_execution_text_overview",
+    )
+
+    assert route.model == "deepseek-v4-pro"
+    assert route.use_responses_api is False
+
+    model = build_text_model(
+        settings,
+        operation_name="strategy_execution_text_overview",
+        route_override=route,
+    )
+
+    assert isinstance(model, _CapturedChatOpenAI)
+    assert captured_chat_kwargs["use_responses_api"] is False
+    assert "output_version" not in captured_chat_kwargs
+
+
+def test_resolve_model_route_maps_gpt54_high_alias_to_base_model_with_reasoning(
+    monkeypatch,
+) -> None:
+    """`gpt-5.4-high` 应回退为基础模型名，并注入对应 reasoning 配置。"""
+
+    captured_chat_kwargs: dict[str, object] = {}
+
+    class _CapturedChatOpenAI:
+        """记录 ChatOpenAI 初始化参数。"""
+
+        def __init__(self, **kwargs) -> None:
+            """保存参数供断言使用。"""
+
+            captured_chat_kwargs.update(kwargs)
+
+    monkeypatch.setattr("study_content_opt.providers.llm.ChatOpenAI", _CapturedChatOpenAI)
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4-high",
+        openai_api_key="primary-key",
+        openai_base_url="https://primary-gateway.example/v1",
+        _env_file=None,
+    )
+
+    route = resolve_model_route(
+        settings,
+        model_role="text",
+    )
+
+    assert route.model == "gpt-5.4"
+    assert route.reasoning == {"effort": "high"}
+
+    model = build_text_model(
+        settings,
+        route_override=route,
+    )
+
+    assert isinstance(model, _CapturedChatOpenAI)
+    assert captured_chat_kwargs["model"] == "gpt-5.4"
+    assert captured_chat_kwargs["reasoning"] == {"effort": "high"}
+
+
+def test_openai_streaming_fallback_carries_reasoning_payload_for_alias(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """OpenAI streaming fallback 也应携带 alias 展开的 reasoning 请求参数。"""
+
+    invoke_stream = invoke_structured_output_with_cache.__globals__[
+        "_invoke_openai_structured_output_via_stream"
+    ]
+    captured_create_kwargs: dict[str, object] = {}
+
+    class _FakeEvent:
+        """模拟 OpenAI Responses API 流事件。"""
+
+        def __init__(self, event_type: str, *, delta: str | None = None) -> None:
+            """保存事件字段。"""
+
+            self.type = event_type
+            self.delta = delta
+
+    class _FakeResponses:
+        """模拟 OpenAI SDK 的 responses.create 接口。"""
+
+        def create(self, **kwargs):
+            """记录请求参数并返回最小流式事件序列。"""
+
+            captured_create_kwargs.update(kwargs)
+            return [
+                _FakeEvent(
+                    "response.output_text.delta",
+                    delta='{"fragments":[{"content":"alias fallback 结果。","content_type":"总结"}]}',
+                ),
+            ]
+
+    class _FakeOpenAIClient:
+        """模拟最小 OpenAI client。"""
+
+        def __init__(self) -> None:
+            """挂载 responses 子对象。"""
+
+            self.responses = _FakeResponses()
+
+    monkeypatch.setattr(
+        "study_content_opt.providers.llm_cache.build_openai_client",
+        lambda settings, operation_name=None, route_override=None: _FakeOpenAIClient(),
+    )
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4-high",
+        cache_dir=tmp_path / ".cache-openai",
+        openai_api_key="test-openai-key",
+        _env_file=None,
+    )
+    route = resolve_model_route(
+        settings,
+        model_role="text",
+    )
+
+    result, raw_text = invoke_stream(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        invoke_input="请输出结构化片段",
+        operation_name="strategy_execution_text_overview",
+        route=route,
+    )
+
+    assert result.fragments[0].content == "alias fallback 结果。"
+    assert raw_text == '{"fragments":[{"content":"alias fallback 结果。","content_type":"总结"}]}'
+    assert captured_create_kwargs["model"] == "gpt-5.4"
+    assert captured_create_kwargs["reasoning"] == {"effort": "high"}
+
+
+def test_deepseek_structured_output_uses_function_calling_method(tmp_path: Path) -> None:
+    """DeepSeek 结构化调用应显式走 function calling，而不是默认 json_schema。"""
+
+    captured_kwargs: dict[str, object] = {}
+
+    class _StructuredInvoker:
+        """模拟 LangChain 结构化包装后的可调用对象。"""
+
+        def invoke(self, prompt: str) -> LLMStrategyFragmentResponse:
+            """返回最小合法结构化结果。"""
+
+            return LLMStrategyFragmentResponse(
+                fragments=[
+                    {
+                        "content": "DeepSeek function calling 返回的结果。",
+                        "content_type": "总结",
+                    }
+                ]
+            )
+
+    class _DeepSeekModel:
+        """记录 `with_structured_output()` 入参，验证兼容策略是否生效。"""
+
+        def with_structured_output(self, schema, **kwargs):
+            """保存 structured output 参数，并返回可调用桩。"""
+
+            captured_kwargs.update(kwargs)
+            return _StructuredInvoker()
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        llm_operation_route_chains={
+            "strategy_execution_text_overview": [
+                {
+                    "provider": "openai",
+                    "model": "deepseek-v4-pro",
+                    "use_responses_api": False,
+                }
+            ]
+        },
+        _env_file=None,
+    )
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: _DeepSeekModel(),
+        invoke_input="请输出结构化片段",
+        operation_name="strategy_execution_text_overview",
+        model_role="text",
+        cache_input_payload={"prompt": "请输出结构化片段"},
+    )
+
+    assert result.fragments[0].content == "DeepSeek function calling 返回的结果。"
+    assert captured_kwargs["method"] == "function_calling"
 
 
 def test_request_bucket_identity_ignores_model_and_provider(tmp_path: Path) -> None:
@@ -1251,6 +2167,74 @@ def test_request_bucket_keeps_distinct_model_candidates_by_default(tmp_path: Pat
     assert [entry["model"] for entry in bucket_payload["entries"]] == [
         "gpt-5.4",
         "gpt-5.5",
+    ]
+
+
+def test_request_bucket_keeps_distinct_reasoning_candidates_by_default(tmp_path: Path) -> None:
+    """同一基础模型的不同 reasoning 档位默认不应互相复用。"""
+
+    first_model = _TextModelWithContent("gpt-5.4 默认档正文。[cite:F0001]")
+    second_model = _TextModelWithContent("gpt-5.4 high 档正文。[cite:F0001]")
+    cache_payload = {
+        "period_id": "period_001",
+        "prompt": "请输出结构化 section",
+    }
+    first_settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        openai_base_url="https://openai-proxy.example/v1",
+        _env_file=None,
+    )
+    second_settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4-high",
+        cache_dir=tmp_path / ".cache",
+        openai_base_url="https://openai-proxy.example/v1",
+        _env_file=None,
+    )
+
+    first_result = invoke_structured_output_with_cache(
+        settings=first_settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: first_model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload=cache_payload,
+    )
+    second_result = invoke_structured_output_with_cache(
+        settings=second_settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: second_model,
+        invoke_input="请输出结构化 section",
+        operation_name="within_period_composition",
+        model_role="text",
+        cache_input_payload=cache_payload,
+    )
+
+    assert first_result.sections[0].content == "gpt-5.4 默认档正文。[cite:F0001]"
+    assert second_result.sections[0].content == "gpt-5.4 high 档正文。[cite:F0001]"
+    assert first_model.invoke_calls == 1
+    assert second_model.invoke_calls == 1
+
+    bucket_files = sorted(
+        (
+            tmp_path
+            / ".cache"
+            / first_settings.llm_cache_subdir
+            / "within_period_composition"
+        ).rglob("*.json")
+    )
+    assert len(bucket_files) == 1
+    bucket_payload = json.loads(bucket_files[0].read_text(encoding="utf-8"))
+    assert [entry["model"] for entry in bucket_payload["entries"]] == [
+        "gpt-5.4",
+        "gpt-5.4",
+    ]
+    assert [entry.get("reasoning") for entry in bucket_payload["entries"]] == [
+        None,
+        {"effort": "high"},
     ]
 
 

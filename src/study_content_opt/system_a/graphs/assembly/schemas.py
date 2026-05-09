@@ -58,7 +58,7 @@ class LLMStrategyFragmentItem(BaseModel):
 class LLMStrategyFragmentResponse(BaseModel):
     """单个策略执行结果。"""
 
-    fragments: list[LLMStrategyFragmentItem] = Field(default_factory=list)
+    fragments: list[LLMStrategyFragmentItem] = Field(default_factory=list, max_length=3)
 
 
 class LLMFAQStrategyFragmentItem(BaseModel):
@@ -74,7 +74,7 @@ class LLMFAQStrategyFragmentItem(BaseModel):
 class LLMFAQStrategyFragmentResponse(BaseModel):
     """FAQ 策略执行结果。"""
 
-    fragments: list[LLMFAQStrategyFragmentItem] = Field(default_factory=list)
+    fragments: list[LLMFAQStrategyFragmentItem] = Field(default_factory=list, max_length=3)
 
 
 class LLMQuizOptionItem(BaseModel):

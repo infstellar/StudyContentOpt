@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from study_content_opt.config import AppSettings
+from study_content_opt.domain.models import SlideVisualContentType
 from study_content_opt.providers.llm import build_text_model
 from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
 from study_content_opt.providers.parallel import run_parallel
@@ -77,6 +78,7 @@ _CJK_CHARACTER_PATTERN = re.compile(r"[\u4e00-\u9fff]")
 _LATIN_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)*")
 _PERIOD_TEXT_COUNT_METHOD = "plain_text_mixed_units_v1"
 _PERIOD_DURATION_ESTIMATION_METHOD = "fixed_rate_plain_text_mixed_units_v1"
+_CORE_PERIOD_STRATEGY_NAMES = frozenset({"statement"})
 
 
 @dataclass(frozen=True)
@@ -132,6 +134,7 @@ class _PeriodStrategyTaskResult:
     strategy_name: str
     fragments: list[StrategyFragment]
     issues: list[str]
+    warnings: list[str] | None = None
 
 
 def build_content_core(state: GraphState, _: AppSettings) -> GraphState:
@@ -378,6 +381,7 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
 
     fragments = []
     issues = list(state.get("validation_issues", []))
+    generation_warnings = list(state.get("generation_warnings", []))
     for strategy_name in strategy_plan.global_strategy_names:
         strategy = registry.get(strategy_name)
         logger.info(
@@ -506,6 +510,9 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
     for result in ordered_period_results:
         fragments.extend(result.fragments)
         issues.extend(result.issues)
+        if result.warnings:
+            generation_warnings.extend(result.warnings)
+            issues.extend(result.warnings)
         logger.info(
             "Executed period strategy",
             period_id=result.period_id,
@@ -525,6 +532,7 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
     return {
         "strategy_fragments": _assign_fragment_cite_ids(fragments),
         "validation_issues": issues,
+        "generation_warnings": generation_warnings,
     }
 
 
@@ -542,7 +550,29 @@ def _execute_single_period_strategy_task(
     调用场景：
         `execute_strategies()` 在 single-period 策略阶段并行执行任务时调用。
     """
-    produced_fragments = spec.strategy.run(spec.context)
+    try:
+        produced_fragments = spec.strategy.run(spec.context)
+    except Exception as error:
+        if not _should_skip_failed_period_strategy(spec):
+            raise
+        issue = _build_skipped_period_strategy_warning(spec=spec, error=error)
+        logger.warning(
+            "Skipping failed non-core multi-image strategy",
+            period_id=spec.period_id,
+            strategy_name=spec.strategy_name,
+            error_type=type(error).__name__,
+            error_message=str(error),
+            image_candidate_count=_count_potential_strategy_slide_images(spec.context),
+        )
+        return _PeriodStrategyTaskResult(
+            period_index=spec.period_index,
+            strategy_index=spec.strategy_index,
+            period_id=spec.period_id,
+            strategy_name=spec.strategy_name,
+            fragments=[],
+            issues=[],
+            warnings=[issue],
+        )
     normalized_fragments, issues = _normalize_period_strategy_fragments(
         fragments=produced_fragments,
         context=spec.context,
@@ -554,6 +584,75 @@ def _execute_single_period_strategy_task(
         strategy_name=spec.strategy_name,
         fragments=normalized_fragments,
         issues=issues,
+        warnings=[],
+    )
+
+
+def _should_skip_failed_period_strategy(spec: _PeriodStrategyTaskSpec) -> bool:
+    """判断单 period 策略失败是否允许降级为跳过。
+
+    作用：
+        只允许非核心、声明需要图片且本次确实开启图片上下文的策略失败后继续。
+
+    关键输入输出：
+        输入为策略任务规格；输出为布尔值，表示是否记录 warning 并跳过。
+
+    调用场景：
+        `_execute_single_period_strategy_task()` 捕获策略异常后调用。
+    """
+
+    return (
+        spec.strategy_name not in _CORE_PERIOD_STRATEGY_NAMES
+        and getattr(spec.strategy, "requires_slide_images", False)
+        and spec.context.include_slide_images
+        and _count_potential_strategy_slide_images(spec.context) > 1
+    )
+
+
+def _count_potential_strategy_slide_images(context: SinglePeriodStrategyContext) -> int:
+    """统计当前策略上下文中理论上会被附带的 slide 图片数量。
+
+    作用：
+        复用策略执行的图片过滤口径，只把非 other 且 `graphic_rich` 的 slide 计入多图判定。
+
+    关键输入输出：
+        输入为单 period 策略上下文；输出为不读取文件系统的候选图片数量。
+
+    调用场景：
+        非核心策略失败降级时判断这次是否属于多图视觉调用。
+    """
+
+    return sum(
+        1
+        for unit in context.period.slide_units
+        if unit.slide_type.strip().lower() != "other"
+        and unit.visual_content_type == SlideVisualContentType.GRAPHIC_RICH
+    )
+
+
+def _build_skipped_period_strategy_warning(
+    *,
+    spec: _PeriodStrategyTaskSpec,
+    error: Exception,
+) -> str:
+    """构造非核心多图策略跳过时写入产物的警告文本。
+
+    作用：
+        统一生成面向日志、JSON 与 Markdown 的可读说明，避免最终材料静默缺失补充策略。
+
+    关键输入输出：
+        输入为失败任务和异常对象；输出为单行 warning 字符串。
+
+    调用场景：
+        `_execute_single_period_strategy_task()` 将可跳过失败转换为结果对象时调用。
+    """
+
+    error_message = str(error).strip() or type(error).__name__
+    return (
+        "Non-core multi-image strategy skipped: "
+        f"period_id={spec.period_id}, strategy={spec.strategy_name}, "
+        f"image_candidate_count={_count_potential_strategy_slide_images(spec.context)}, "
+        f"error={error_message}"
     )
 
 
@@ -943,6 +1042,12 @@ def _render_markdown(learning_material: LearningMaterial) -> str:
         sections_by_placement[section.placement].append(section)
 
     lines = [f"# {learning_material.title}", ""]
+    if learning_material.generation_warnings:
+        lines.extend(["## 生成说明", ""])
+        for warning in learning_material.generation_warnings:
+            lines.append(f"- {warning}")
+        lines.append("")
+
     for section in sections_by_placement["before_all"]:
         lines.extend([section.content, ""])
 
@@ -1009,10 +1114,12 @@ def render_artifacts(state: GraphState, settings: AppSettings) -> GraphState:
         raw_material_explanation_layer=state.get("raw_material_explanation_layer"),
         period_metadata=_build_period_metadata(state, settings),
         source_coverage=_build_source_coverage(state),
+        generation_warnings=list(state.get("generation_warnings", [])),
         generation_metadata={
             "mode": "strategy_pipeline",
             "fragment_count": len(state.get("strategy_fragments", [])),
             "section_count": len(state.get("composed_sections", [])),
+            "generation_warning_count": len(state.get("generation_warnings", [])),
         },
     )
 

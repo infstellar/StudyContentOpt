@@ -60,6 +60,7 @@ from study_content_opt.system_a.graphs.assembly.nodes import (
 from study_content_opt.system_a.graphs.assembly.orchestration import normalize_strategy_plan
 from study_content_opt.system_a.graphs.assembly.prompts import (
     build_raw_material_explanation_prompt,
+    build_orchestration_prompt,
     build_strategy_execution_prompt,
     build_within_period_composition_prompt,
 )
@@ -74,6 +75,9 @@ from study_content_opt.system_a.graphs.assembly.schemas import (
 )
 from study_content_opt.system_a.graphs.assembly.strategies.base import BaseLLMTeachingStrategy
 from study_content_opt.system_a.graphs.assembly.strategies.faq import FAQStrategy
+from study_content_opt.system_a.graphs.assembly.strategies.intuitive_explanation import (
+    IntuitiveExplanationStrategy,
+)
 from study_content_opt.system_a.graphs.assembly.strategies.raw_material_restatement import (
     RawMaterialExplanationBuilder,
 )
@@ -261,6 +265,29 @@ class _RecordingSinglePeriodStrategy:
                 content="测试内容。",
             )
         ]
+
+
+class _FailingSinglePeriodStrategy:
+    """模拟单个 period 策略调用底层模型失败的测试桩。"""
+
+    input_scope = "single_period"
+    output_placement = "within_period"
+    source_tag = "test"
+    description = "test"
+    applicability_hint = "test"
+    integration_hint = "test"
+    requires_raw_transcript = True
+    requires_slide_images = True
+
+    def __init__(self, *, name: str) -> None:
+        """保存策略名，便于验证核心和非核心策略的不同失败处理。"""
+
+        self.name = name
+
+    def run(self, context) -> list[StrategyFragment]:
+        """抛出固定错误，模拟多图 LLM 调用失败。"""
+
+        raise RuntimeError("vision request failed")
 
 
 class _RecordingVisionModel:
@@ -661,6 +688,104 @@ def test_execute_strategies_validates_and_enriches_fragment_source_provenance(
     assert any("slide_invalid" in item for item in state["validation_issues"])
 
 
+def test_execute_strategies_skips_non_core_multi_image_strategy_failure(
+    monkeypatch,
+) -> None:
+    """非核心多图策略失败时应记录警告并跳过，不中断主材料生成。"""
+
+    strategy = _FailingSinglePeriodStrategy(name="faq")
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.build_default_strategy_registry",
+        lambda settings: StrategyRegistry([strategy]),
+    )
+
+    periods = _build_periods()[:1]
+    periods[0] = periods[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(
+                    slide_id="slide_001",
+                    page_index=1,
+                    slide_type="diagram",
+                    visual_content_type=SlideVisualContentType.GRAPHIC_RICH,
+                ),
+                SlideUnit(
+                    slide_id="slide_002",
+                    page_index=2,
+                    slide_type="diagram",
+                    visual_content_type=SlideVisualContentType.GRAPHIC_RICH,
+                ),
+            ]
+        }
+    )
+
+    state = execute_strategies(
+        {
+            "content_core": ContentCore(periods=periods, chunks=_build_chunks()[:1]),
+            "strategy_plan": StrategyPlan(
+                period_strategy_map={"period_001": ["faq"]},
+                global_strategy_names=[],
+            ),
+            "subtitle_units": _build_subtitles()[:2],
+            "validation_issues": [],
+        },
+        AppSettings(llm_model="test-model", allow_strategy_slide_images=True),
+    )
+
+    assert state["strategy_fragments"] == []
+    assert state["generation_warnings"]
+    assert state["generation_warnings"] == state["validation_issues"]
+    assert "period_001" in state["generation_warnings"][0]
+    assert "faq" in state["generation_warnings"][0]
+    assert "vision request failed" in state["generation_warnings"][0]
+
+
+def test_execute_strategies_raises_core_multi_image_strategy_failure(
+    monkeypatch,
+) -> None:
+    """核心多图策略失败仍应抛出，避免正文静默缺失。"""
+
+    strategy = _FailingSinglePeriodStrategy(name="statement")
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.build_default_strategy_registry",
+        lambda settings: StrategyRegistry([strategy]),
+    )
+
+    periods = _build_periods()[:1]
+    periods[0] = periods[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(
+                    slide_id="slide_001",
+                    page_index=1,
+                    slide_type="diagram",
+                    visual_content_type=SlideVisualContentType.GRAPHIC_RICH,
+                ),
+                SlideUnit(
+                    slide_id="slide_002",
+                    page_index=2,
+                    slide_type="diagram",
+                    visual_content_type=SlideVisualContentType.GRAPHIC_RICH,
+                ),
+            ]
+        }
+    )
+
+    with pytest.raises(RuntimeError, match="vision request failed"):
+        execute_strategies(
+            {
+                "content_core": ContentCore(periods=periods, chunks=_build_chunks()[:1]),
+                "strategy_plan": StrategyPlan(
+                    period_strategy_map={"period_001": ["statement"]},
+                    global_strategy_names=[],
+                ),
+                "subtitle_units": _build_subtitles()[:2],
+                "validation_issues": [],
+            },
+            AppSettings(llm_model="test-model", allow_strategy_slide_images=True),
+        )
+
+
 def test_execute_strategies_builds_same_context_variant_once_per_period(monkeypatch) -> None:
     """同一 period 内多个策略需要同类上下文时，只应构建一次。"""
 
@@ -718,8 +843,8 @@ def test_execute_strategies_builds_same_context_variant_once_per_period(monkeypa
     assert build_calls == [(True, True)]
 
 
-def test_base_strategy_only_attaches_graphic_rich_slide_images(monkeypatch) -> None:
-    """策略执行时只应附带图形类 slide 图片。"""
+def test_base_strategy_only_attaches_graphic_rich_non_other_slide_images(monkeypatch) -> None:
+    """策略执行时只应附带非 other 的图形类 slide 图片。"""
 
     period = _build_periods()[0].model_copy(
         update={
@@ -738,6 +863,14 @@ def test_base_strategy_only_attaches_graphic_rich_slide_images(monkeypatch) -> N
                     visual_content_type=SlideVisualContentType.GRAPHIC_RICH,
                     image_path=Path("/tmp/slide_graphic.png"),
                 ),
+                SlideUnit(
+                    slide_id="slide_other",
+                    page_index=3,
+                    vlm_summary="Other slide",
+                    slide_type="other",
+                    visual_content_type=SlideVisualContentType.GRAPHIC_RICH,
+                    image_path=Path("/tmp/slide_other.png"),
+                ),
             ]
         }
     )
@@ -754,6 +887,7 @@ def test_base_strategy_only_attaches_graphic_rich_slide_images(monkeypatch) -> N
         AppSettings(
             llm_model="test-model",
             llm_cache_enabled=False,
+            llm_openai_structured_output_strategy="native",
         )
     )
 
@@ -781,6 +915,7 @@ def test_base_strategy_only_attaches_graphic_rich_slide_images(monkeypatch) -> N
     assert len(prompt_text_blocks) == 1
     assert "Text slide" in prompt_text_blocks[0]["text"]
     assert "Graphic slide" in prompt_text_blocks[0]["text"]
+    assert "Other slide" in prompt_text_blocks[0]["text"]
 
 
 def test_render_artifacts_persists_learning_material(tmp_path: Path) -> None:
@@ -844,6 +979,53 @@ def test_render_artifacts_persists_learning_material(tmp_path: Path) -> None:
     assert (tmp_path / "learning_material.json").exists()
     assert (tmp_path / "learning_material.md").exists()
     assert "课程导读。" in (tmp_path / "learning_material.md").read_text(encoding="utf-8")
+
+
+def test_render_artifacts_marks_generation_warnings_in_outputs(tmp_path: Path) -> None:
+    """最终产物应显式标注被跳过的非核心策略。"""
+
+    warning = (
+        "Non-core multi-image strategy skipped: "
+        "period_id=period_001, strategy=faq, error=vision request failed"
+    )
+    content_core = ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1])
+
+    state = render_artifacts(
+        {
+            "output_dir": str(tmp_path),
+            "content_core": content_core,
+            "course_overview": _build_course_overview(),
+            "strategy_plan": StrategyPlan(
+                period_strategy_map={"period_001": ["statement", "faq"]},
+                global_strategy_names=[],
+            ),
+            "strategy_fragments": [],
+            "composed_sections": [
+                ComposedSection(
+                    section_id="section_period_001_001",
+                    placement="within_period",
+                    period_id="period_001",
+                    order=1,
+                    content="第一段正文。",
+                    fused=False,
+                    source_strategy="statement",
+                    source_tag="exposition",
+                    content_type="基础陈述",
+                ),
+            ],
+            "subtitle_units": _build_subtitles(),
+            "validation_issues": [warning],
+            "generation_warnings": [warning],
+        },
+        AppSettings(llm_model="test-model"),
+    )
+
+    markdown = (tmp_path / "learning_material.md").read_text(encoding="utf-8")
+    material_json = (tmp_path / "learning_material.json").read_text(encoding="utf-8")
+    assert "## 生成说明" in markdown
+    assert warning in markdown
+    assert warning in material_json
+    assert state["learning_material"].generation_warnings == [warning]
 
 
 def test_compose_fragments_collects_period_local_issues_in_order(monkeypatch) -> None:
@@ -1143,6 +1325,9 @@ def test_build_strategy_execution_prompt_includes_style_instruction() -> None:
     assert "## 文风要求" in prompt
     assert "不要分点回复，写成有层次的一段话。" in prompt
     assert "禁止把公式放进 ```markdown```、```tex``` 或其他 fenced code block" in prompt
+    assert "先提炼老师这一段真正想推进的思路" in prompt
+    assert "每一处展开都必须明确说明这是补充说明、相关背景或帮助理解，不是本节重点" in prompt
+    assert "不要把老师只是顺带提到的内容写成新的主线" in prompt
     assert "source_subtitle_ids" in prompt
     assert "source_slide_ids" in prompt
     assert "subtitle_id: sub_0001" in prompt
@@ -1210,6 +1395,72 @@ def test_faq_strategy_prompt_uses_same_provenance_contract() -> None:
     assert "slide_id: slide_001" in prompt
 
 
+def test_faq_strategy_limits_fragment_count_in_prompt_and_schema() -> None:
+    """FAQ 策略应把单次结构化输出限制在最多三个问答片段。"""
+
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    period = _build_periods()[0]
+    context = build_single_period_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+
+    prompt = FAQStrategy(AppSettings(llm_model="test-model")).build_prompt(context)
+
+    assert "生成 1 到 3 个 FAQ fragments" in prompt
+    assert "生成 1 到 8 个 FAQ fragments" not in prompt
+    with pytest.raises(ValidationError):
+        LLMFAQStrategyFragmentResponse(
+            fragments=[
+                {
+                    "content_type": "概念辨析问答",
+                    "question": f"问题 {index}",
+                    "answer": "测试答案。",
+                }
+                for index in range(4)
+            ]
+        )
+
+
+def test_default_strategy_limits_fragment_count_in_prompt_and_schema() -> None:
+    """普通教学策略应把 GPT 单次结构化输出限制在最多三个片段。"""
+
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    period = _build_periods()[0]
+    context = build_single_period_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+
+    prompt = build_strategy_execution_prompt(
+        strategy_name="statement",
+        description="测试策略",
+        applicability_hint="测试使用。",
+        source_tag="statement",
+        task_instruction="围绕当前 period 生成基础讲解。",
+        context=context,
+    )
+
+    assert "返回 1 到 3 个 fragments" in prompt
+    assert "返回 1 到 8 个 fragments" not in prompt
+    with pytest.raises(ValidationError):
+        LLMStrategyFragmentResponse(
+            fragments=[
+                {
+                    "content_type": "基础陈述",
+                    "content": f"测试正文 {index}。",
+                }
+                for index in range(4)
+            ]
+        )
+
+
 def test_build_within_period_composition_prompt_includes_style_instruction() -> None:
     """结构润色 prompt 应复用文风约束，并显式要求去重与 Markdown 分层。"""
 
@@ -1224,6 +1475,8 @@ def test_build_within_period_composition_prompt_includes_style_instruction() -> 
 
     assert "## 文风要求" in prompt
     assert "不要使用破折号，不要频繁使用双引号。" in prompt
+    assert "先提炼老师这一段真正想推进的思路" in prompt
+    assert "补充说明、相关背景或帮助理解，不是本节重点" in prompt
     assert "正文的首要任务是组织学习主线" in prompt
     assert "不必把所有补充细节都展开在正文里" in prompt
     assert "不要为了保留片段边界而生成过多只对应单个 cite 的 section" in prompt
@@ -1232,6 +1485,19 @@ def test_build_within_period_composition_prompt_includes_style_instruction() -> 
     assert "[cite:F0001]" in prompt
     assert "每个自然段至少以一个 cite 结尾" in prompt
     assert "禁止把公式放进 ```markdown```、```tex``` 或其他 fenced code block" in prompt
+
+
+def test_build_orchestration_prompt_balances_richness_with_mainline() -> None:
+    """策略编排 prompt 应保持丰富性，但不能丢掉老师主线。"""
+
+    prompt = build_orchestration_prompt(
+        period_brief_text="period_001: 导论",
+        strategy_catalog_text="statement, faq, multi_perspective",
+    )
+
+    assert "丰富和多角度" in prompt
+    assert "老师的主线" in prompt
+    assert "避免把补充内容自动升级为重点" in prompt
 
 
 def test_sanitize_markdown_text_only_converts_pure_formula_fences() -> None:
@@ -2646,3 +2912,48 @@ def test_default_strategy_registry_includes_quiz_strategy(tmp_path: Path) -> Non
     assert "quiz" in registry.names()
     assert quiz.output_placement == "within_period"
     assert quiz.input_scope == "single_period"
+
+
+def test_default_strategy_registry_includes_intuitive_explanation_strategy(
+    tmp_path: Path,
+) -> None:
+    """默认策略注册表应包含选择性直观解释策略。"""
+
+    registry = build_default_strategy_registry(
+        AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    )
+    strategy = registry.get("intuitive_explanation")
+
+    assert "intuitive_explanation" in registry.names()
+    assert strategy.output_placement == "within_period"
+    assert strategy.input_scope == "single_period"
+    assert strategy.requires_raw_transcript is True
+    assert strategy.requires_slide_images is True
+    assert "不适合纯过渡" in registry.build_catalog_for_prompt()
+
+
+def test_intuitive_explanation_prompt_requires_grounded_analogies(
+    tmp_path: Path,
+) -> None:
+    """直观解释策略 prompt 应要求类比有依据并说明边界。"""
+
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    period = _build_periods()[0]
+    context = build_single_period_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+
+    prompt = IntuitiveExplanationStrategy(
+        AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    ).build_prompt(context)
+
+    assert "- name: intuitive_explanation" in prompt
+    assert "避免只堆砌公式" in prompt
+    assert "类比必须合理、有依据" in prompt
+    assert "对应关系是什么" in prompt
+    assert "类比的边界在哪里" in prompt
+    assert "可以返回空列表" in prompt

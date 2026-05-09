@@ -264,6 +264,7 @@ def build_strategy_execution_prompt(
     return f"""
 你是一名大学课程教学内容专家。你需要用通俗易懂、全面且详尽的方式来解释和组织教学内容。
 假设学生对所有新概念一无所知，请尽可能详细地解释每一个知识点。如果涉及专业术语，请同时附上易于理解的通俗解释。
+但你的第一职责不是自由扩写，而是先提炼老师这一段真正想推进的思路；所有展开都必须围绕这条主线服务。
 
 ## 当前策略
 - name: {strategy_name}
@@ -275,8 +276,8 @@ def build_strategy_execution_prompt(
 {task_instruction}
 
 ## 输出要求
-1. 以{available_inputs}为核心素材生成内容，鼓励引入相关的补充知识、背景信息和关联概念来帮助学生更好地理解。
-2. 返回 1 到 8 个 fragments，尽可能充分地覆盖内容，不要吝惜篇幅。如果明确不适用，可以返回空列表。
+1. 以{available_inputs}为核心素材生成内容，鼓励引入相关的补充知识、背景信息和关联概念来帮助学生更好地理解，但必须始终围绕老师的主线。
+2. 返回 1 到 3 个 fragments，优先覆盖最核心的教学主线，避免一次输出过多片段。如果明确不适用，可以返回空列表。
 3. content_type 用中文短语描述当前片段形态。
 4. content 使用 Markdown，内容要详尽、有层次。
 5. 如果涉及公式，必须使用 MathJax 定界符 `\\(...\\)`、`\\[...\\]` 或 `$$...$$`；禁止把公式放进 ```markdown```、```tex``` 或其他 fenced code block。
@@ -285,6 +286,9 @@ def build_strategy_execution_prompt(
 8. 对于每个 fragment，额外返回 `source_subtitle_ids` 与 `source_slide_ids`，表示这段内容实际参考了哪些原字幕和 PPT 页。
 9. `source_subtitle_ids` 与 `source_slide_ids` 只能从下方“可引用字幕列表”和“可引用 PPT 列表”中选择，禁止编造不存在的 id。
 10. provenance 应尽量克制，只保留支撑当前 fragment 的最小必要来源；如果没有使用某类来源，可以返回空列表。
+11. 对老师没有明确强调的内容可以展开，但必须明确说明这只是补充说明、相关背景或帮助理解，不是本节重点。
+12. 不要把老师只是顺带提到的内容写成新的主线，也不要把补充解释伪装成老师的重点。
+13. 每一处展开都必须明确说明这是补充说明、相关背景或帮助理解，不是本节重点。
 
 {writing_style_block}
 
@@ -329,7 +333,7 @@ def build_faq_strategy_execution_prompt(
 {task_instruction}
 
 ## 输出要求
-1. 以{available_inputs}为核心素材生成 1 到 8 个 FAQ fragments，每个 fragment 只包含一个问题和对应答案。
+1. 以{available_inputs}为核心素材生成 1 到 3 个 FAQ fragments，每个 fragment 只包含一个问题和对应答案。
 2. `content_type` 使用中文短语描述当前问答主题，例如“概念辨析问答”“公式理解问答”。
 3. `question` 只写问题本身，不要包含 `Q1`、Markdown 标题或“问题：”前缀。
 4. `answer` 使用 Markdown，内容要详尽、有层次，可以使用列表、小标题和公式。
@@ -535,6 +539,8 @@ def build_orchestration_prompt(
     return f"""
 你是教学策略编排器。你的任务是阅读课程内容摘要，并为每个 period 充分分配教学策略，
 确保学生能从多个维度理解内容；同时判断是否需要执行全局策略。
+你要在“丰富和多角度”与“忠实老师主线”之间同时保持平衡，避免把补充内容自动升级为重点。
+始终记住老师的主线，不要让补充解释盖过主线。
 
 策略列表：
 {strategy_catalog_text}
@@ -545,6 +551,8 @@ def build_orchestration_prompt(
 3. `all_periods` 策略只能放入 global_strategy_names，且只执行一次。
 4. 鼓励为每个 period 充分分配策略，让内容尽可能丰富和多角度。优先保证核心策略（如 statement）覆盖所有 period。
 5. 只有当某个 period 的内容极度单薄（如仅含过渡语）时，才考虑减少分配。
+6. 分配策略时要优先服务老师这一段真正强调的内容；对只是补充说明、背景铺垫或延伸例子的部分，可以分配，但不要让它们盖过主线。
+7. 如果某个策略更适合展开补充说明，也要保证输出仍然服务老师的主线，而不是把补充本身写成主旨。
 
 课程摘要：
 {period_brief_text}
@@ -577,6 +585,7 @@ def build_within_period_composition_prompt(
     writing_style_block = render_writing_style_requirements(style_instruction)
     return f"""
 你是教学内容结构性润色器。你的任务是把同一个 period 下的多个策略片段整合成最终段落。
+你的目标不是把所有片段都平均摊开，而是先提炼老师这一段真正想推进的思路，再围绕这条思路组织内容。
 
 当前 period：
 - period_id: {period_id}
@@ -609,6 +618,9 @@ def build_within_period_composition_prompt(
 17. Markdown 层次要服务于阅读清晰度：先总述，再分点展开，再给必要的例子或说明。
 18. `content` 应清楚、紧凑且有层次，重点保留支撑主线理解的关键信息。
 19. 如果涉及公式，必须使用 MathJax 定界符 `\\(...\\)`、`\\[...\\]` 或 `$$...$$`；禁止把公式放进 ```markdown```、```tex``` 或其他 fenced code block。
+20. 对于补充说明、延伸例子或背景信息，要明确标示它们的从属关系，不能让它们看起来像老师这一段的唯一主旨。
+21. 如果某段内容是补充而非重点，应在语义上主动说明“这是帮助理解的补充，不是本节重点”。
+22. 每一处展开都必须明确说明这是补充说明、相关背景或帮助理解，不是本节重点。
 
 {writing_style_block}
 """.strip()

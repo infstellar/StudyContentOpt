@@ -432,4 +432,5 @@ class LearningMaterial(BaseModel):
     raw_material_explanation_layer: RawMaterialExplanationLayer | None = None
     period_metadata: list[PeriodMetadata] = Field(default_factory=list)
     source_coverage: dict[str, int | float] = Field(default_factory=dict)
+    generation_warnings: list[str] = Field(default_factory=list)
     generation_metadata: dict[str, str | int | float | bool] = Field(default_factory=dict)

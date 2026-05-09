@@ -20,6 +20,12 @@ from openai import OpenAI
 
 from study_content_opt.config import AppSettings, LLMOperationOverride
 
+OPENAI_COMPATIBLE_USER_AGENT = (
+    "codex_vscode/0.129.0-alpha.15 "
+    "(Ubuntu 22.4.0; x86_64) unknown (VS Code; 26.506.21252)"
+)
+"""OpenAI-compatible 请求统一使用的 User-Agent。"""
+
 
 @dataclass(frozen=True)
 class ResolvedModelRoute:
@@ -38,6 +44,7 @@ class ResolvedModelRoute:
     base_url: str | None = None
     credential_source: str = "primary"
     use_responses_api: bool | None = None
+    reasoning: dict[str, Any] | None = None
 
 
 def _normalize_provider_name(provider_name: str | None) -> str:
@@ -96,6 +103,81 @@ def _looks_like_gemini_model(model_name: str | None) -> bool:
     """
 
     return bool(model_name and model_name.strip().lower().startswith("gemini"))
+
+
+def _resolve_openai_reasoning_model_alias(
+    *,
+    provider: str,
+    model: str,
+) -> tuple[str, dict[str, Any] | None]:
+    """解析 OpenAI 推理强度别名模型名。
+
+    作用：
+        兼容 `gpt-5.4-high` 这类“基础模型 + reasoning 档位”简写，
+        让项目内仍然向真实模型名发请求，同时把档位转换成标准
+        `reasoning={"effort": ...}` 请求参数。
+
+    关键输入输出：
+        输入为 provider 与原始模型名；
+        输出为真实模型名和可选 reasoning 配置。
+
+    调用场景：
+        `resolve_model_routes()` 在构造 OpenAI 路由时调用。
+    """
+
+    if provider != "openai":
+        return model, None
+
+    normalized_model = model.strip()
+    lower_model = normalized_model.lower()
+    for effort in ("minimal", "low", "medium", "high", "none"):
+        suffix = f"-{effort}"
+        if not lower_model.endswith(suffix):
+            continue
+        base_model = normalized_model[: -len(suffix)].strip()
+        if not base_model.lower().startswith("gpt-5"):
+            continue
+        return base_model, {"effort": effort}
+    return normalized_model, None
+
+
+def _infer_openai_route_use_responses_api(
+    *,
+    provider: str,
+    model: str,
+    explicit_use_responses_api: bool | None,
+    reasoning: dict[str, Any] | None = None,
+) -> bool | None:
+    """推断单条 OpenAI-compatible 路由是否应启用 Responses API。
+
+    作用：
+        允许路由显式覆写 `use_responses_api`，同时为已知不兼容 Responses API
+        结构化输出的模型提供安全默认值，避免把全局开关错误套用到所有上游。
+
+    关键输入输出：
+        输入为 provider、模型名、显式配置值和可选 reasoning 配置；
+        若路由携带 reasoning 配置，则强制返回 `True`；
+        否则若调用方已显式声明则原样返回；
+        若是 `deepseek-*` 这类 OpenAI-compatible 模型且未显式声明，则返回 `False`；
+        其他情况返回 `None`，表示继续沿用全局配置。
+
+    调用场景：
+        `resolve_model_routes()` 在构造每条 `ResolvedModelRoute` 时调用。
+    """
+
+    if reasoning is not None:
+        return True
+    if explicit_use_responses_api is not None:
+        return explicit_use_responses_api
+    if provider != "openai":
+        return None
+
+    normalized_model = model.strip().lower()
+    if normalized_model.startswith("deepseek"):
+        # DeepSeek 经由当前 OpenAI-compatible 网关时，结构化 Responses API
+        # 会在请求转换阶段直接失败；这里保守回退到 Chat Completions 路径。
+        return False
+    return None
 
 
 def _resolve_default_model_name(settings: AppSettings, *, model_role: str) -> str:
@@ -168,6 +250,24 @@ def _resolve_openai_api_key(settings: AppSettings, *, route: ResolvedModelRoute)
     return settings.openai_api_key
 
 
+def _build_openai_default_headers() -> dict[str, str]:
+    """构造 OpenAI-compatible 请求的默认请求头。
+
+    作用：
+        统一覆盖 provider 层发往 OpenAI-compatible 网关的 `User-Agent`，
+        便于上游网关按稳定客户端标识做观测、兼容或限流策略。
+
+    关键输入输出：
+        无输入；
+        输出为可直接传给 LangChain `ChatOpenAI` 与原生 `OpenAI` SDK 的请求头字典。
+
+    调用场景：
+        provider 层创建 OpenAI-compatible 客户端时调用。
+    """
+
+    return {"User-Agent": OPENAI_COMPATIBLE_USER_AGENT}
+
+
 def _resolve_explicit_override(
     settings: AppSettings,
     *,
@@ -235,19 +335,29 @@ def _build_route_from_override(
     """
 
     provider = _normalize_provider_name(override.provider or default_provider)
-    model = override.model or default_model
+    model, reasoning = _resolve_openai_reasoning_model_alias(
+        provider=provider,
+        model=override.model or default_model,
+    )
     credential_source = _normalize_credential_source(override.credential_source)
     base_url = override.base_url or _resolve_default_base_url(
         settings,
         provider=provider,
         credential_source=credential_source,
     )
+    use_responses_api = _infer_openai_route_use_responses_api(
+        provider=provider,
+        model=model,
+        explicit_use_responses_api=override.use_responses_api,
+        reasoning=reasoning,
+    )
     return ResolvedModelRoute(
         provider=provider,
         model=model,
         base_url=base_url,
         credential_source=credential_source,
-        use_responses_api=override.use_responses_api,
+        use_responses_api=use_responses_api,
+        reasoning=reasoning,
     )
 
 
@@ -307,31 +417,51 @@ def resolve_model_routes(
         if _looks_like_gemini_model(legacy_override_model):
             # 兼容旧配置：当只覆写模型名且明显是 Gemini 模型时，自动切到原生 Gemini provider。
             provider = "google_genai"
+        resolved_model, reasoning = _resolve_openai_reasoning_model_alias(
+            provider=provider,
+            model=legacy_override_model,
+        )
         return [
             ResolvedModelRoute(
                 provider=provider,
-                model=legacy_override_model,
+                model=resolved_model,
                 base_url=_resolve_default_base_url(
                     settings,
                     provider=provider,
                     credential_source="primary",
                 ),
                 credential_source="primary",
-                use_responses_api=None,
+                use_responses_api=_infer_openai_route_use_responses_api(
+                    provider=provider,
+                    model=resolved_model,
+                    explicit_use_responses_api=None,
+                    reasoning=reasoning,
+                ),
+                reasoning=reasoning,
             )
         ]
 
+    resolved_default_model, reasoning = _resolve_openai_reasoning_model_alias(
+        provider=default_provider,
+        model=default_model,
+    )
     return [
         ResolvedModelRoute(
             provider=default_provider,
-            model=default_model,
+            model=resolved_default_model,
             base_url=_resolve_default_base_url(
                 settings,
                 provider=default_provider,
                 credential_source="primary",
             ),
             credential_source="primary",
-            use_responses_api=None,
+            use_responses_api=_infer_openai_route_use_responses_api(
+                provider=default_provider,
+                model=resolved_default_model,
+                explicit_use_responses_api=None,
+                reasoning=reasoning,
+            ),
+            reasoning=reasoning,
         )
     ]
 
@@ -415,9 +545,11 @@ def _build_openai_chat_model(
         model=route.model,
         api_key=_resolve_openai_api_key(settings, route=route),
         base_url=route.base_url,
+        default_headers=_build_openai_default_headers(),
         temperature=0,
         request_timeout=settings.llm_request_timeout_seconds,
         max_retries=settings.llm_max_retries,
+        **_build_openai_request_kwargs_for_route(route),
         **openai_extra_options,
     )
 
@@ -453,6 +585,7 @@ def build_openai_client(
     return OpenAI(
         api_key=_resolve_openai_api_key(settings, route=route),
         base_url=route.base_url,
+        default_headers=_build_openai_default_headers(),
         timeout=settings.llm_request_timeout_seconds,
         max_retries=settings.llm_max_retries,
     )
@@ -508,6 +641,26 @@ def _build_openai_extra_options_for_route(
     if not route.use_responses_api:
         options.pop("output_version", None)
     return options
+
+
+def _build_openai_request_kwargs_for_route(route: ResolvedModelRoute) -> dict[str, Any]:
+    """根据路由补齐 OpenAI 请求体相关字段。
+
+    作用：
+        把模型别名展开后的 request-body 参数集中封装，
+        避免 LangChain 客户端与原生 SDK fallback 各自重复维护。
+
+    关键输入输出：
+        输入为已解析路由；
+        输出为可直接合并到 OpenAI 请求参数中的字段集合。
+
+    调用场景：
+        `_build_openai_chat_model()` 与 OpenAI streaming fallback 请求都会复用。
+    """
+
+    if route.reasoning is None:
+        return {}
+    return {"reasoning": route.reasoning}
 
 
 def _build_google_genai_chat_model(
