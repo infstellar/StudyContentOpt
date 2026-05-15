@@ -1,0 +1,60 @@
+# LLM operation 路由链示例。
+# 作用：
+#   用多行结构化配置描述每个 operation 的主路由和 fallback 路由顺序。
+# 使用方式：
+#   复制为 config/llm_route_chains.yaml，并在 .env 中设置：
+#   SCO_LLM_OPERATION_ROUTE_CHAINS_FILE=config/llm_route_chains.yaml
+#
+# 注意：
+#   这里不放 API key。OpenAI、Gemini 和 fallback key 仍然通过 .env 配置。
+
+within_period_composition:
+  # 先尝试 Gemini 原生协议，失败时再切换到 OpenAI-compatible 路由。
+  - provider: google_genai
+    model: gemini-3.1-pro
+  - provider: openai
+    model: gpt-5.5
+    base_url: https://openai-proxy.example/v1
+
+strategy_execution_vision_faq:
+  # credential_source=fallback 表示使用 .env 中的 fallback URL/key 配置。
+  - provider: openai
+    model: gpt-5.5
+  - provider: openai
+    model: gpt-5.5
+    credential_source: fallback
+
+strategy_execution_vision_multi_perspective:
+  - provider: openai
+    model: gpt-5.5
+  - provider: openai
+    model: gpt-5.5
+    credential_source: fallback
+
+strategy_execution_text_overview:
+  - provider: openai
+    model: gpt-5.5
+  - provider: openai
+    model: gpt-5.5
+    credential_source: fallback
+
+system_b_answer_question:
+  - provider: openai
+    model: gpt-5.5
+  - provider: openai
+    model: gpt-5.5
+    credential_source: fallback
+
+system_b_analyze_question:
+  - provider: openai
+    model: gpt-5.5
+  - provider: openai
+    model: gpt-5.5
+    credential_source: fallback
+
+system_b_summarize_profile:
+  - provider: openai
+    model: gpt-5.5
+  - provider: openai
+    model: gpt-5.5
+    credential_source: fallback

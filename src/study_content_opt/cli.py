@@ -17,8 +17,10 @@ from rich.console import Console
 
 from study_content_opt.config import AppSettings
 from study_content_opt.course_cache import build_course_cache_key
+from study_content_opt.course_inputs import CourseInputError, resolve_course_dir_inputs
 from study_content_opt.logging import setup_logging, summarize_mapping_for_logging
 from study_content_opt.system_a.builder import build_graph
+from study_content_opt.tracing import setup_tracing
 from study_content_opt.webapp.main import create_webapp
 
 app = typer.Typer(add_completion=False)
@@ -35,41 +37,6 @@ def main() -> None:
     调用场景：
         任何 `study-content-opt ...` 命令都会先进入这里。
     """
-
-
-def _resolve_course_dir_inputs(course_dir: Path) -> tuple[Path, Path]:
-    """从课程目录中严格解析字幕与课件文件。
-
-    作用：
-        只在目录直属文件中查找输入文件，要求恰好存在 1 个 `.txt` 字幕文件
-        和 1 个 `.pdf` 课件文件；任何缺失或多文件情况都直接报错，不做兜底猜测。
-
-    关键输入输出：
-        输入为课程目录路径；输出为 `(transcript_path, slide_path)` 二元组。
-
-    调用场景：
-        `run --course-dir ...` 时，在真正构造图状态前调用。
-    """
-
-    transcript_candidates = sorted(
-        path for path in course_dir.iterdir() if path.is_file() and path.suffix.lower() == ".txt"
-    )
-    slide_candidates = sorted(
-        path for path in course_dir.iterdir() if path.is_file() and path.suffix.lower() == ".pdf"
-    )
-    if len(transcript_candidates) != 1:
-        raise typer.BadParameter(
-            "课程目录中必须且只能有 1 个字幕 txt 文件，"
-            f"当前找到 {len(transcript_candidates)} 个："
-            f"{', '.join(path.name for path in transcript_candidates) or '无'}"
-        )
-    if len(slide_candidates) != 1:
-        raise typer.BadParameter(
-            "课程目录中必须且只能有 1 个课件 pdf 文件，"
-            f"当前找到 {len(slide_candidates)} 个："
-            f"{', '.join(path.name for path in slide_candidates) or '无'}"
-        )
-    return transcript_candidates[0], slide_candidates[0]
 
 
 @app.command()
@@ -91,17 +58,28 @@ def run(
     if course_dir is not None and (transcript is not None or slides is not None):
         raise typer.BadParameter("`--course-dir` 不能和 `--transcript` / `--slides` 同时使用。")
     if course_dir is not None:
-        transcript, slides = _resolve_course_dir_inputs(course_dir)
+        try:
+            resolved_inputs = resolve_course_dir_inputs(course_dir)
+        except CourseInputError as error:
+            raise typer.BadParameter(str(error)) from error
+        transcript = resolved_inputs.transcript_path
+        slides = resolved_inputs.slide_path
     if transcript is None:
         raise typer.BadParameter("请提供 `--transcript`，或使用 `--course-dir` 自动解析输入文件。")
 
     settings = AppSettings()
+    tracing_started = setup_tracing(settings)
     chosen_output_dir = output_dir or settings.output_dir
     course_cache_key = build_course_cache_key(
         transcript_path=transcript,
         slide_path=slides,
     )
     logger = setup_logging(settings, chosen_output_dir)
+    if tracing_started:
+        logger.info(
+            "Phoenix tracing enabled",
+            phoenix_project_name=settings.phoenix_project_name,
+        )
     logger.info(
         "Starting pipeline",
         transcript=str(transcript),

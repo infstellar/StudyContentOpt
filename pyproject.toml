@@ -16,16 +16,21 @@ dependencies = [
   "loguru>=0.7.2",
   "pydantic>=2.10.0",
   "pydantic-settings>=2.7.0",
+  "pyyaml>=6.0.0",
   "pypdf>=5.1.0",
   "pymupdf>=1.25.0",
   "python-dotenv>=1.0.1",
   "rich>=13.9.0",
   "typer>=0.15.0",
   "uvicorn>=0.34.0",
+  "arize-phoenix-otel>=0.16.0",
+  "openinference-instrumentation-langchain>=0.1.63",
+  "openinference-instrumentation-openai>=0.1.46",
 ]
 
 [project.optional-dependencies]
 dev = [
+  "langgraph-cli[inmem]",
   "pytest>=8.3.0",
   "ruff>=0.9.0",
 ]

@@ -59,6 +59,8 @@ from study_content_opt.system_a.graphs.assembly.nodes import (
 )
 from study_content_opt.system_a.graphs.assembly.orchestration import normalize_strategy_plan
 from study_content_opt.system_a.graphs.assembly.prompts import (
+    build_period_summary_prompt,
+    build_quiz_strategy_execution_prompt,
     build_raw_material_explanation_prompt,
     build_orchestration_prompt,
     build_strategy_execution_prompt,
@@ -1363,6 +1365,27 @@ def test_period_summary_is_preserved_in_period_and_context() -> None:
     assert context.content_briefs.period_summary == period.period_summary
 
 
+def test_period_summary_prompt_includes_json_object_example() -> None:
+    """Period 摘要 prompt 应给出 JSON 对象示例，避免模型返回裸文本。"""
+
+    period = _build_periods()[0]
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    context = build_single_period_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+
+    prompt = build_period_summary_prompt(context)
+
+    assert '"summary"' in prompt
+    assert '{\n  "summary":' in prompt
+    assert "不要只返回裸摘要文本" in prompt
+    assert "示例只用于说明 JSON 外壳" in prompt
+
+
 def test_faq_strategy_prompt_uses_same_provenance_contract() -> None:
     """FAQ prompt 应与其他普通策略共用 provenance 输出约束。"""
 
@@ -1485,6 +1508,29 @@ def test_build_within_period_composition_prompt_includes_style_instruction() -> 
     assert "[cite:F0001]" in prompt
     assert "每个自然段至少以一个 cite 结尾" in prompt
     assert "禁止把公式放进 ```markdown```、```tex``` 或其他 fenced code block" in prompt
+
+
+def test_build_within_period_composition_prompt_preserves_intuitive_explanations() -> None:
+    """结构润色 prompt 应保护直观解释片段，避免被压缩成公式讲解。"""
+
+    prompt = build_within_period_composition_prompt(
+        period_id="period_001",
+        period_title="第一段",
+        teaching_goal="理解核心公式",
+        fragment_text=(
+            "- cite_id: F0001\n"
+            "  strategy_name: intuitive_explanation\n"
+            "  source_tag: intuitive_explanation\n"
+            "  content_type: 直观图景\n"
+            "  content:\n"
+            "想象系统像一个会回响的房间。"
+        ),
+        integration_hint_text="- 直观解释要保留为可见的心理模型。",
+    )
+
+    assert "直观解释片段不能只被压缩成公式讲解" in prompt
+    assert "至少保留一个可见的直观图景、心理模型、物理画面或合理类比" in prompt
+    assert "如果输入包含 `strategy_name: intuitive_explanation`" in prompt
 
 
 def test_build_orchestration_prompt_balances_richness_with_mainline() -> None:
@@ -2814,6 +2860,39 @@ def test_llm_quiz_schema_validates_one_card_with_single_choice_questions() -> No
         )
 
 
+def test_quiz_strategy_prompt_includes_schema_example_without_domain_reuse() -> None:
+    """Quiz prompt 应给出 schema 示例，并声明示例主题不可复用。"""
+
+    period = _build_periods()[0]
+    chunks = [item for item in _build_chunks() if item.period_id == period.period_id]
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    context = build_single_period_context(
+        period=period,
+        chunks=chunks,
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+
+    prompt = build_quiz_strategy_execution_prompt(
+        strategy_name="quiz",
+        description="生成短小、可快速完成的理解检查练习卡。",
+        applicability_hint="适合核心概念、易混点、公式条件或边界判断。",
+        source_tag="quiz",
+        task_instruction="请生成一个快速理解检查练习卡。",
+        context=context,
+    )
+
+    assert '"fragments"' in prompt
+    assert '"question_id"' in prompt
+    assert '"prompt"' in prompt
+    assert '"option_id"' in prompt
+    assert '"correct_option_id"' in prompt
+    assert '"correct_answer"' not in prompt
+    assert "微积分" in prompt
+    assert "不要沿用示例中的微积分主题" in prompt
+
+
 def test_quiz_strategy_emits_interactive_payload_without_answer_leakage(
     monkeypatch,
     tmp_path: Path,
@@ -2957,3 +3036,28 @@ def test_intuitive_explanation_prompt_requires_grounded_analogies(
     assert "对应关系是什么" in prompt
     assert "类比的边界在哪里" in prompt
     assert "可以返回空列表" in prompt
+
+
+def test_intuitive_explanation_prompt_discourages_formula_first_restatement(
+    tmp_path: Path,
+) -> None:
+    """直观解释策略 prompt 应禁止继续按公式罗列方式输出。"""
+
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    period = _build_periods()[0]
+    context = build_single_period_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+
+    prompt = IntuitiveExplanationStrategy(
+        AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    ).build_prompt(context)
+
+    assert "禁止把公式作为段落的主要骨架" in prompt
+    assert "先用不含公式的自然语言图景解释" in prompt
+    assert "最多保留 1 到 2 个必要公式" in prompt
+    assert "不要输出公式推导步骤、公式清单或变量表" in prompt

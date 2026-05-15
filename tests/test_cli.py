@@ -115,6 +115,44 @@ def test_run_accepts_course_dir_and_resolves_single_txt_and_pdf(
     assert dummy_graph.captured_state["output_dir"] == str(output_dir)
 
 
+def test_run_initializes_phoenix_tracing_before_graph_invoke(tmp_path: Path, monkeypatch) -> None:
+    """验证 `run` 命令在执行图之前会触发 Phoenix tracing 初始化。"""
+
+    transcript_path = tmp_path / "transcript.txt"
+    slide_path = tmp_path / "slides.pdf"
+    transcript_path.write_text("demo transcript", encoding="utf-8")
+    slide_path.write_bytes(b"%PDF-1.4\n")
+    dummy_graph = _patch_cli_runtime(monkeypatch)
+    setup_calls: list[object] = []
+
+    def fake_setup_tracing(settings) -> bool:
+        """记录 tracing 初始化时收到的 settings。"""
+
+        setup_calls.append(settings)
+        return True
+
+    monkeypatch.setattr("study_content_opt.cli.setup_tracing", fake_setup_tracing)
+    monkeypatch.setenv("SCO_LLM_MODEL", "test-model")
+    monkeypatch.setenv("SCO_PHOENIX_TRACING_ENABLED", "true")
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            "--transcript",
+            str(transcript_path),
+            "--slides",
+            str(slide_path),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert len(setup_calls) == 1
+    assert setup_calls[0].phoenix_tracing_enabled is True
+    assert dummy_graph.captured_state is not None
+
+
 def test_run_rejects_course_dir_with_multiple_txt_files(tmp_path: Path, monkeypatch) -> None:
     """验证目录模式遇到多个字幕文件时会直接报错，而不是自行猜测。"""
 

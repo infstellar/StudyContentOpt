@@ -35,6 +35,46 @@ def test_dev_launcher_help_mentions_ports_and_session() -> None:
     assert "study-content-opt-dev" in result.stdout
 
 
+def test_langgraph_studio_launcher_help_mentions_legacy_notice_and_phoenix() -> None:
+    """验证 LangSmith Studio 启动脚本帮助信息会提示已停用并指向 Phoenix。"""
+
+    script_path = PROJECT_ROOT / "run_langgraph_studio_in_tmux.sh"
+
+    result = subprocess.run(
+        ["bash", str(script_path), "--help"],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0
+    assert "study-content-opt-studio" in result.stdout
+    assert "已停用" in result.stdout
+    assert "Phoenix" in result.stdout
+    assert "6006" in result.stdout
+
+
+def test_course_in_studio_launcher_help_mentions_legacy_notice_and_phoenix() -> None:
+    """验证历史 Studio 课程脚本帮助信息会提示改用 Phoenix。"""
+
+    script_path = PROJECT_ROOT / "run_course_in_studio.sh"
+
+    result = subprocess.run(
+        ["bash", str(script_path), "--help"],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0
+    assert "run_course_in_studio.sh [course_id] [lesson_id]" in result.stdout
+    assert "已停用" in result.stdout
+    assert "Phoenix" in result.stdout
+    assert "127.0.0.1:6006" in result.stdout
+
+
 def test_frontend_dev_port_and_proxy_target_are_aligned() -> None:
     """验证前端开发端口与代理目标已经统一到新的本地联调约定。"""
 

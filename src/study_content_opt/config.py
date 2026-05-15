@@ -7,10 +7,15 @@
     CLI 启动、图构建、模型初始化都会读取这里的配置对象。
 """
 
+import json
 from pathlib import Path
+from typing import Any
 
-from pydantic import BaseModel, Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+import yaml
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+
+_ROUTE_CHAINS_ADAPTER = TypeAdapter(dict[str, list["LLMOperationOverride"]])
 
 
 class LLMOperationOverride(BaseModel):
@@ -32,6 +37,85 @@ class LLMOperationOverride(BaseModel):
     use_responses_api: bool | None = None
 
 
+def _parse_llm_operation_route_chains_file(path: Path) -> dict[str, list[LLMOperationOverride]]:
+    """解析 operation 路由链配置文件。
+
+    作用：
+        从 YAML 或 JSON 文件读取 operation 到候选模型路由链的映射，
+        并复用 `LLMOperationOverride` 的字段校验。
+
+    关键输入输出：
+        输入为配置文件路径；
+        输出为 `dict[str, list[LLMOperationOverride]]`。
+
+    调用场景：
+        `AppSettings.settings_customise_sources()` 在环境变量未显式配置路由链时调用。
+    """
+
+    if not path.exists():
+        raise ValueError(f"LLM operation 路由链配置文件不存在：{path}")
+    if not path.is_file():
+        raise ValueError(f"LLM operation 路由链配置路径不是文件：{path}")
+
+    raw_text = path.read_text(encoding="utf-8")
+    suffix = path.suffix.lower()
+    if suffix not in {".yaml", ".yml", ".json"}:
+        raise ValueError(
+            "LLM operation 路由链配置文件扩展名不受支持："
+            f"{path}；仅支持 .yaml、.yml 或 .json"
+        )
+
+    try:
+        if suffix in {".yaml", ".yml"}:
+            payload = yaml.safe_load(raw_text) or {}
+        else:
+            payload = json.loads(raw_text)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"解析 LLM operation 路由链配置文件失败：{path}；{exc}") from exc
+
+    if not isinstance(payload, dict):
+        raise ValueError(f"LLM operation 路由链配置结构无效：{path}；顶层必须是对象")
+
+    try:
+        return _ROUTE_CHAINS_ADAPTER.validate_python(payload)
+    except ValidationError as exc:
+        raise ValueError(f"LLM operation 路由链配置结构无效：{path}；{exc}") from exc
+
+
+def _first_configured_route_chains_file(
+    *sources: dict[str, Any],
+) -> Path | None:
+    """按配置优先级取第一个路由链文件路径。
+
+    作用：
+        从初始化参数、真实环境变量和 `.env` 解析结果中寻找
+        `llm_operation_route_chains_file`。
+
+    调用场景：
+        自定义 pydantic-settings source 需要决定是否加载外部路由链文件时使用。
+    """
+
+    for source in sources:
+        value = source.get("llm_operation_route_chains_file")
+        if value:
+            return Path(value)
+    return None
+
+
+def _has_explicit_route_chains(*sources: dict[str, Any]) -> bool:
+    """判断高优先级配置源是否显式提供了路由链。
+
+    作用：
+        区分“没有配置路由链”和“显式配置为空对象 `{}`”，确保环境变量
+        或初始化参数可以整体覆盖文件配置。
+
+    调用场景：
+        自定义文件配置 source 需要决定是否跳过文件加载时使用。
+    """
+
+    return any("llm_operation_route_chains" in source for source in sources)
+
+
 class AppSettings(BaseSettings):
     """应用配置对象。
 
@@ -48,11 +132,14 @@ class AppSettings(BaseSettings):
     cache_dir: Path = Path(".cache")
     log_json: bool = False
     log_to_file: bool = True
+    phoenix_tracing_enabled: bool = False
+    phoenix_project_name: str = "study-content-opt"
 
     llm_provider: str = "openai"
     llm_model: str
     vlm_model: str | None = None
     llm_operation_overrides: dict[str, LLMOperationOverride] = Field(default_factory=dict)
+    llm_operation_route_chains_file: Path | None = None
     llm_operation_route_chains: dict[str, list[LLMOperationOverride]] = Field(
         default_factory=dict
     )
@@ -107,3 +194,55 @@ class AppSettings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """插入 LLM 路由链文件配置源。
+
+        作用：
+            在初始化参数、真实环境变量和 `.env` 之后加载外部路由链文件，
+            从而让显式 `SCO_LLM_OPERATION_ROUTE_CHAINS` 可以整体覆盖文件。
+
+        关键输入输出：
+            输入为 pydantic-settings 默认配置源；
+            输出为带有自定义文件 source 的配置源顺序。
+
+        调用场景：
+            `AppSettings` 构造时由 pydantic-settings 自动调用。
+        """
+
+        def route_chains_file_settings() -> dict[str, Any]:
+            """从结构化文件读取 `llm_operation_route_chains`。"""
+
+            init_data = init_settings()
+            env_data = env_settings()
+            dotenv_data = dotenv_settings()
+            high_priority_sources = (init_data, env_data, dotenv_data)
+
+            if _has_explicit_route_chains(*high_priority_sources):
+                return {}
+
+            route_chains_file = _first_configured_route_chains_file(*high_priority_sources)
+            if route_chains_file is None:
+                return {}
+
+            return {
+                "llm_operation_route_chains": _parse_llm_operation_route_chains_file(
+                    route_chains_file
+                )
+            }
+
+        return (
+            init_settings,
+            env_settings,
+            dotenv_settings,
+            route_chains_file_settings,
+            file_secret_settings,
+        )

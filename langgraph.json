@@ -1,0 +1,7 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "system_a": "./src/study_content_opt/langgraph_app.py:graph"
+  },
+  "env": ".env"
+}
