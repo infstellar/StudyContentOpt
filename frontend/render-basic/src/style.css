@@ -222,6 +222,21 @@ button {
   color: #4f607c;
 }
 
+.adaptive-block {
+  margin-top: 14px;
+  border-left: 4px solid #2f7d6d;
+  background: #f6fbf9;
+}
+
+.adaptive-derived-card {
+  border-left: 4px solid #6f5fb8;
+  background: #fbf9ff;
+}
+
+.adaptive-block-header {
+  margin-bottom: 10px;
+}
+
 .section-question-button,
 .question-submit-button {
   padding: 6px 10px;

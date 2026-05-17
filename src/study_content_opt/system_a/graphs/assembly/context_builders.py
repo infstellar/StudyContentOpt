@@ -16,6 +16,7 @@ from study_content_opt.system_a.graphs.assembly.models import (
     ContentBriefs,
     ContentCore,
     PeriodBrief,
+    PeriodSectionPlan,
     SinglePeriodStrategyContext,
 )
 
@@ -77,6 +78,7 @@ def build_single_period_context(
     subtitle_lookup: dict[str, SubtitleUnit],
     include_raw_transcript: bool,
     include_slide_images: bool,
+    section_plan: PeriodSectionPlan | None = None,
 ) -> SinglePeriodStrategyContext:
     """构造单 period 策略上下文。
 
@@ -88,6 +90,7 @@ def build_single_period_context(
         输入为 period、chunk、字幕索引和注入开关；
         输出为 `SinglePeriodStrategyContext`，其中 `subtitle_units`
         会在启用原始字幕注入时按 period 顺序带上原始字幕对象。
+        `section_plan` 可选，用于策略按稳定锚点选择性填充内容。
 
     调用场景：
         `execute_strategies()` 在为逐 period 策略准备上下文变体时调用。
@@ -107,6 +110,7 @@ def build_single_period_context(
         ),
         subtitle_units=subtitle_units,
         include_slide_images=include_slide_images,
+        section_plan=section_plan,
     )
 
 

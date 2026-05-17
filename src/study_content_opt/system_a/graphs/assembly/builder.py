@@ -15,6 +15,7 @@ from study_content_opt.config import AppSettings
 from study_content_opt.system_a.graphs.assembly.nodes import (
     build_content_core,
     build_course_overview_layer,
+    build_period_section_plan,
     build_period_summary_layer,
     build_raw_material_explanation_layer,
     compose_fragments,
@@ -48,6 +49,7 @@ def build_assembly_subgraph(settings: AppSettings):
                 "build_raw_material_explanation_layer",
                 bind_node(build_raw_material_explanation_layer, settings),
             ),
+            ("build_period_section_plan", bind_node(build_period_section_plan, settings)),
             ("orchestrate_strategies", bind_node(orchestrate_strategies, settings)),
             ("execute_strategies", bind_node(execute_strategies, settings)),
             ("compose_fragments", bind_node(compose_fragments, settings)),

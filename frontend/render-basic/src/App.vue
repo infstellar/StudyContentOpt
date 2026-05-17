@@ -29,6 +29,7 @@ import type {
   SubmitQuestionPayload,
   ViewerCitationSlideSource,
   ViewerCitationSource,
+  ViewerAdaptivePeriodBlock,
   ViewerMaterial,
   ViewerMaterialSummary,
   ViewerPeriod,
@@ -177,6 +178,62 @@ const activePeriod = computed(() => {
     null
   );
 });
+
+/**
+ * 作用：
+ *   读取当前 period 的 adaptive blocks，并兼容历史产物缺失字段的情况。
+ *
+ * 调用场景：
+ *   阅读流渲染 section 内补充、derived section 和 period 补充区时调用。
+ */
+function getActiveAdaptiveBlocks(): ViewerAdaptivePeriodBlock[] {
+  return activePeriod.value?.adaptive_blocks ?? [];
+}
+
+/**
+ * 作用：
+ *   按目标 section 与 placement 筛选 adaptive blocks。
+ *
+ * 关键输入输出：
+ *   输入为 section id 和挂载位置；输出为匹配的 block 列表。
+ *
+ * 调用场景：
+ *   section 卡片内部和 section 之后的 inline block 渲染时调用。
+ */
+function getAdaptiveBlocksForSection(
+  sectionId: string,
+  placement: ViewerAdaptivePeriodBlock["placement"]
+): ViewerAdaptivePeriodBlock[] {
+  return getActiveAdaptiveBlocks().filter(
+    (block) => block.placement === placement && block.anchor_section_id === sectionId
+  );
+}
+
+/**
+ * 作用：
+ *   获取某个 base section 之后应内联展示的 derived/adaptive blocks。
+ *
+ * 调用场景：
+ *   阅读流需要在不修改 base sections 的前提下展示 derived section 时调用。
+ */
+function getAdaptiveBlocksAfterSection(sectionId: string): ViewerAdaptivePeriodBlock[] {
+  return getActiveAdaptiveBlocks().filter(
+    (block) =>
+      block.insertion_after_section_id === sectionId ||
+      (block.placement === "derived_section" && block.base_section_ids.includes(sectionId))
+  );
+}
+
+/**
+ * 作用：
+ *   获取 period 级补充 blocks。
+ *
+ * 调用场景：
+ *   period 阅读流末尾渲染不归属单个 section 的补充内容时调用。
+ */
+function getPeriodSupplementBlocks(): ViewerAdaptivePeriodBlock[] {
+  return getActiveAdaptiveBlocks().filter((block) => block.placement === "period_supplement");
+}
 
 /**
  * 作用：
@@ -1979,9 +2036,8 @@ watch(
               />
             </details>
           </div>
+          <template v-for="section in activePeriod.sections" :key="section.section_id">
           <div
-            v-for="section in activePeriod.sections"
-            :key="section.section_id"
             class="section-card"
             :data-section-id="section.section_id"
             :ref="(element) => bindSectionCardElement(section.section_id, element as Element | null)"
@@ -2055,6 +2111,23 @@ watch(
                 @citation-polish-ensure="handleCitationTextPolishingEnsure"
                 @citation-polish-action="handleCitationTextPolishingAction"
               />
+              <div
+                v-for="block in getAdaptiveBlocksForSection(section.section_id, 'inside_section')"
+                :key="block.block_id"
+                class="adaptive-block"
+                :data-adaptive-block-id="block.block_id"
+              >
+                <div class="section-summary-row adaptive-block-header">
+                  <span class="section-chip">{{ block.interaction_type || block.purpose }}</span>
+                  <span class="section-chip strategy-chip">{{ block.placement }}</span>
+                </div>
+                <MarkdownContent
+                  :content="block.content"
+                  :content-with-cite="block.content"
+                  :citation-sources="[]"
+                  @open-citation-slide-preview="openCitationSlidePreview"
+                />
+              </div>
               <p
                 v-if="getSectionTextPolishingErrorMessage(section)"
                 class="meta-note"
@@ -2148,6 +2221,41 @@ watch(
                 </article>
               </div>
             </details>
+          </div>
+          <div
+            v-for="block in getAdaptiveBlocksAfterSection(section.section_id)"
+            :key="block.block_id"
+            class="section-card adaptive-derived-card"
+            :data-adaptive-block-id="block.block_id"
+          >
+            <div class="section-summary-row adaptive-block-header">
+              <span class="section-chip">derived</span>
+              <span class="section-chip strategy-chip">{{ block.purpose }}</span>
+            </div>
+            <MarkdownContent
+              :content="block.content"
+              :content-with-cite="block.content"
+              :citation-sources="[]"
+              @open-citation-slide-preview="openCitationSlidePreview"
+            />
+          </div>
+          </template>
+          <div
+            v-for="block in getPeriodSupplementBlocks()"
+            :key="block.block_id"
+            class="section-card adaptive-block"
+            :data-adaptive-block-id="block.block_id"
+          >
+            <div class="section-summary-row adaptive-block-header">
+              <span class="section-chip">{{ block.interaction_type || block.purpose }}</span>
+              <span class="section-chip strategy-chip">{{ block.placement }}</span>
+            </div>
+            <MarkdownContent
+              :content="block.content"
+              :content-with-cite="block.content"
+              :citation-sources="[]"
+              @open-citation-slide-preview="openCitationSlidePreview"
+            />
           </div>
           <QuizInteractiveBlock
             v-for="block in activePeriod.interactive_blocks ?? []"

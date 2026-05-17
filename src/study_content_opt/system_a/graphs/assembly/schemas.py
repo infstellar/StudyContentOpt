@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -36,7 +36,7 @@ class LLMPeriodSummaryResponse(BaseModel):
     summary: str = Field(min_length=50, max_length=300)
 
     @model_validator(mode="after")
-    def validate_summary_content(self) -> "LLMPeriodSummaryResponse":
+    def validate_summary_content(self) -> LLMPeriodSummaryResponse:
         """校验摘要去掉首尾空白后仍满足长度约束。"""
 
         normalized = self.summary.strip()
@@ -51,6 +51,8 @@ class LLMStrategyFragmentItem(BaseModel):
 
     content_type: str
     content: str
+    section_id: str | None = None
+    contribution_role: str | None = None
     source_subtitle_ids: list[str] = Field(default_factory=list)
     source_slide_ids: list[str] = Field(default_factory=list)
 
@@ -67,6 +69,7 @@ class LLMFAQStrategyFragmentItem(BaseModel):
     content_type: str
     question: str
     answer: str
+    section_id: str | None = None
     source_subtitle_ids: list[str] = Field(default_factory=list)
     source_slide_ids: list[str] = Field(default_factory=list)
 
@@ -113,6 +116,7 @@ class LLMQuizStrategyFragmentItem(BaseModel):
     content_type: str
     title: str
     purpose: str | None = None
+    section_id: str | None = None
     questions: list[LLMQuizQuestionItem] = Field(min_length=1, max_length=4)
     source_subtitle_ids: list[str] = Field(default_factory=list)
     source_slide_ids: list[str] = Field(default_factory=list)
@@ -171,6 +175,91 @@ class LLMComposedSectionResponse(BaseModel):
         if isinstance(value, list):
             return {"sections": value}
         return value
+
+
+class LLMPeriodSectionPlanItem(BaseModel):
+    """section planner 输出的单个 base section 项。"""
+
+    section_id: str | None = None
+    period_id: str
+    order: int
+    title: str
+    learning_goal: str
+    section_role: Literal[
+        "orientation",
+        "exposition",
+        "reasoning",
+        "procedure",
+        "application",
+        "clarification",
+        "synthesis",
+    ]
+    topic_label: str | None = None
+    facets: list[str] = Field(default_factory=list)
+    source_subtitle_ids: list[str] = Field(default_factory=list)
+    source_slide_ids: list[str] = Field(default_factory=list)
+    boundary_rationale: str
+
+
+class LLMPeriodSectionPlanResponse(BaseModel):
+    """section planner 的结构化输出。"""
+
+    sections: list[LLMPeriodSectionPlanItem] = Field(default_factory=list)
+
+
+class LLMSectionContributionItem(BaseModel):
+    """策略输出的 section-scoped contribution 项。"""
+
+    section_id: str
+    contribution_role: Literal[
+        "mainline",
+        "supplement",
+        "clarification",
+        "example",
+        "rhetorical_check",
+        "transition",
+    ] = "mainline"
+    content: str
+    source_subtitle_ids: list[str] = Field(default_factory=list)
+    source_slide_ids: list[str] = Field(default_factory=list)
+
+
+class LLMSectionContributionResponse(BaseModel):
+    """策略 section contribution 结构化输出。"""
+
+    contributions: list[LLMSectionContributionItem] = Field(default_factory=list, max_length=6)
+
+
+class LLMAdaptivePeriodBlockItem(BaseModel):
+    """adaptive block 结构化输出项。"""
+
+    placement: Literal[
+        "inside_section",
+        "between_sections",
+        "period_supplement",
+        "derived_section",
+    ]
+    purpose: str
+    content: str
+    anchor_section_id: str | None = None
+    insertion_after_section_id: str | None = None
+    insertion_before_section_id: str | None = None
+    base_section_ids: list[str] = Field(default_factory=list)
+    interaction_type: Literal[
+        "faq",
+        "quiz",
+        "drawing_explanation",
+        "rhetorical_check",
+    ] | None = None
+    is_derived: bool = False
+    source_subtitle_ids: list[str] = Field(default_factory=list)
+    source_slide_ids: list[str] = Field(default_factory=list)
+
+
+class LLMAdaptivePeriodBlockResponse(BaseModel):
+    """adaptive block 结构化输出。"""
+
+    blocks: list[LLMAdaptivePeriodBlockItem] = Field(default_factory=list)
 
 
 class LLMRawMaterialSubtitleCoverageItem(BaseModel):

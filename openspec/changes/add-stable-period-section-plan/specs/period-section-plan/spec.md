@@ -13,13 +13,30 @@
 - **THEN** section planner 必须按学习目标、推理步骤或解题阶段划分 base sections
 - **AND** 系统不得要求 base section 与单条字幕、单页 slide 或单个策略 fragment 一一对应
 
-### Requirement: base section 必须使用受控结构角色
-系统 MUST 为每个 base section 提供受控的 `section_role`，用于表达该 section 在学习主线中的结构功能。系统 MUST 将 `section_role` 与自然语言标题分离：`section_role` 用于机器读取和下游逻辑，`title` 或 `topic_label` 用于面向用户展示。
+#### Scenario: 第一版 section planner 不要求读取 slide 原始图片
+- **WHEN** section planner 为 period 生成 base section plan
+- **THEN** planner 必须能够只基于字幕、period summary、`content_core`、原始资料解释层和 canonical slide semantics 工作
+- **AND** 系统不得要求 planner 直接读取 slide 原始图片才能完成 section 划分
+
+#### Scenario: section 数量由学习目标过程决定
+- **WHEN** section planner 判断一个 period 需要多少 base sections
+- **THEN** planner 必须把 section 视为完成 period 学习目标过程中的可解释锚点
+- **AND** 系统不得仅按 period 时长、字幕数或 slide 数强制设置固定上限或下限
+- **AND** planner 必须在 `boundary_rationale` 中说明为什么这些锚点足以承载该 period 的学习过程
+
+### Requirement: base section 必须使用粗粒度受控结构角色
+系统 MUST 为每个 base section 提供受控的 `section_role`，用于表达该 section 在学习主线中的主要教学动作。`section_role` MUST 使用粗粒度枚举，至少覆盖导入定位、主体讲解、推理推导、方法流程、例题应用、澄清辨析和总结综合。系统 MUST 将 `section_role` 与自然语言标题分离：`section_role` 用于机器读取和下游逻辑，`title` 或 `topic_label` 用于面向用户展示。系统 MAY 提供 `facets` 表达视觉直觉、分类、边界条件、作图规范等次级特征，但下游主流程不得依赖自由文本标题推断唯一结构语义。
 
 #### Scenario: section role 与展示标题分离
 - **WHEN** section planner 产出一个讲解公式推导的 section
-- **THEN** 该 section 必须提供稳定的结构角色，例如 `derivation_step`
+- **THEN** 该 section 必须提供稳定的粗粒度结构角色，例如 `reasoning`
 - **AND** 该 section 可以同时提供自然语言标题，例如“合成公式推导验证”
+
+#### Scenario: 细分特征不膨胀为主角色
+- **WHEN** section planner 产出一个讲解作图规范和线型检查的 section
+- **THEN** 该 section 的 `section_role` 可以是 `procedure`
+- **AND** 该 section 可以通过 `topic_label` 表达“线型整理与成图规范”
+- **AND** 该 section 可以通过 `facets` 标记 `drawing_rule` 或 `quality_check`
 
 #### Scenario: 下游读取受控角色
 - **WHEN** viewer、策略执行器或个性化层读取 base section

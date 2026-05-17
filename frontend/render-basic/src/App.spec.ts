@@ -200,6 +200,7 @@ function buildViewerMaterial(): ViewerMaterial {
               },
             ],
             source_fragment_ids: ["F0001"],
+            source_contribution_ids: [],
             source_strategies: ["statement"],
             source_tags: ["statement"],
             interaction_context: {
@@ -502,6 +503,53 @@ describe("App slide rendering", () => {
     expect(quizCard.text()).toContain("检查自由度理解");
     expect(quizCard.text()).toContain("自由度主要描述什么？");
     expect(quizCard.text()).not.toContain("自由度描述系统状态所需的独立变量个数。");
+  });
+
+  it("会按 placement 渲染 adaptive blocks，并保留 derived 标记", async () => {
+    const material = buildViewerMaterial();
+    material.periods[0] = {
+      ...material.periods[0],
+      adaptive_blocks: [
+        {
+          block_id: "adaptive_inside",
+          period_id: "period_001",
+          placement: "inside_section",
+          purpose: "补充澄清",
+          content: "section 内补充说明",
+          anchor_section_id: "section_001",
+          base_section_ids: [],
+          interaction_type: "rhetorical_check",
+          is_derived: false,
+          source_subtitle_ids: [],
+          source_slide_ids: [],
+          source_fragment_ids: [],
+        },
+        {
+          block_id: "adaptive_derived",
+          period_id: "period_001",
+          placement: "derived_section",
+          purpose: "派生说明",
+          content: "派生 section 内容",
+          insertion_after_section_id: "section_001",
+          base_section_ids: ["section_001"],
+          is_derived: true,
+          source_subtitle_ids: [],
+          source_slide_ids: [],
+          source_fragment_ids: [],
+        },
+      ],
+    };
+    fetchViewerMaterialMock.mockResolvedValueOnce(material);
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    const insideBlock = wrapper.find("[data-adaptive-block-id='adaptive_inside']");
+    const derivedBlock = wrapper.find("[data-adaptive-block-id='adaptive_derived']");
+    expect(insideBlock.text()).toContain("section 内补充说明");
+    expect(insideBlock.text()).toContain("rhetorical_check");
+    expect(derivedBlock.text()).toContain("derived");
+    expect(derivedBlock.text()).toContain("派生 section 内容");
   });
 
   it("会在右侧信息区展示当前 period 摘要", async () => {

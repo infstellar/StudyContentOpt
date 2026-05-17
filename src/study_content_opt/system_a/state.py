@@ -20,11 +20,14 @@ from study_content_opt.domain.models import (
     SubtitleUnit,
 )
 from study_content_opt.system_a.graphs.assembly.models import (
+    AdaptivePeriodBlock,
     ComposedSection,
     ContentCore,
     CourseOverview,
     LearningMaterial,
+    PeriodSectionPlan,
     RawMaterialExplanationLayer,
+    SectionContribution,
     StrategyFragment,
     StrategyPlan,
 )
@@ -53,8 +56,11 @@ class GraphState(TypedDict, total=False):
     content_core: ContentCore
     course_overview: CourseOverview
     raw_material_explanation_layer: RawMaterialExplanationLayer
+    period_section_plans: list[PeriodSectionPlan]
     strategy_plan: StrategyPlan
     strategy_fragments: list[StrategyFragment]
+    section_contributions: list[SectionContribution]
+    adaptive_period_blocks: list[AdaptivePeriodBlock]
     composed_sections: list[ComposedSection]
     composition_failed: bool
     learning_material: LearningMaterial

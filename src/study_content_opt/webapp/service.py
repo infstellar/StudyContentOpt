@@ -18,17 +18,20 @@ from urllib.parse import quote
 from fastapi import HTTPException, status
 
 from study_content_opt.config import AppSettings
-from study_content_opt.system_b.service import compute_material_fingerprint
 from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
     sanitize_markdown_text,
 )
 from study_content_opt.system_a.graphs.assembly.models import (
+    AdaptivePeriodBlock,
     LearningMaterial,
+    PeriodSectionPlan,
     RawMaterialPeriodExplanation,
     StrategyFragment,
 )
+from study_content_opt.system_b.service import compute_material_fingerprint
 from study_content_opt.webapp.models import (
     InteractionContext,
+    ViewerAdaptivePeriodBlock,
     ViewerCitationSlideSource,
     ViewerCitationSource,
     ViewerCitationSpan,
@@ -41,6 +44,7 @@ from study_content_opt.webapp.models import (
     ViewerMaterialSummary,
     ViewerPeriod,
     ViewerPeriodMetadata,
+    ViewerPeriodSectionPlan,
     ViewerQuizStructuredPayload,
     ViewerSection,
     ViewerSlide,
@@ -177,6 +181,8 @@ class ArtifactMaterialService:
         explanation_lookup = self._build_raw_material_explanation_lookup(learning_material)
         slide_image_lookup = self._build_citation_slide_image_lookup(learning_material)
         sections_by_period_id = self._group_sections_by_period(learning_material)
+        section_plan_lookup = self._build_section_plan_lookup(learning_material)
+        adaptive_blocks_by_period_id = self._group_adaptive_blocks_by_period(learning_material)
         period_metadata_lookup = {
             item.period_id: ViewerPeriodMetadata.model_validate(item.model_dump(mode="json"))
             for item in learning_material.period_metadata
@@ -214,6 +220,9 @@ class ArtifactMaterialService:
                 companion_block=self._build_viewer_companion_block(
                     explanation_lookup.get(period.period_id)
                 ),
+                section_plan=self._build_viewer_section_plan(
+                    section_plan_lookup.get(period.period_id)
+                ),
                 sections=[
                     self._build_viewer_section(
                         section=section,
@@ -230,6 +239,10 @@ class ArtifactMaterialService:
                     explanation_lookup=explanation_lookup,
                     slide_image_lookup=slide_image_lookup,
                 ),
+                adaptive_blocks=[
+                    self._build_viewer_adaptive_block(block)
+                    for block in adaptive_blocks_by_period_id.get(period.period_id, [])
+                ],
                 slides=[
                     self._build_viewer_slide(
                         period_id=period.period_id,
@@ -344,6 +357,43 @@ class ArtifactMaterialService:
                 continue
             grouped.setdefault(section.period_id, []).append(section)
         return grouped
+
+    def _build_section_plan_lookup(
+        self,
+        learning_material: LearningMaterial,
+    ) -> dict[str, PeriodSectionPlan]:
+        """按 period_id 建立 section plan 查找表。"""
+
+        return {item.period_id: item for item in learning_material.period_section_plans}
+
+    def _group_adaptive_blocks_by_period(
+        self,
+        learning_material: LearningMaterial,
+    ) -> dict[str, list[AdaptivePeriodBlock]]:
+        """按 period_id 聚合 adaptive blocks。"""
+
+        grouped: dict[str, list[AdaptivePeriodBlock]] = {}
+        for block in learning_material.adaptive_period_blocks:
+            grouped.setdefault(block.period_id, []).append(block)
+        return grouped
+
+    def _build_viewer_section_plan(
+        self,
+        section_plan: PeriodSectionPlan | None,
+    ) -> ViewerPeriodSectionPlan | None:
+        """把后端 section plan 转换为 viewer DTO。"""
+
+        if section_plan is None:
+            return None
+        return ViewerPeriodSectionPlan.model_validate(section_plan.model_dump(mode="json"))
+
+    def _build_viewer_adaptive_block(
+        self,
+        block: AdaptivePeriodBlock,
+    ) -> ViewerAdaptivePeriodBlock:
+        """把 adaptive block 转换为 viewer DTO。"""
+
+        return ViewerAdaptivePeriodBlock.model_validate(block.model_dump(mode="json"))
 
     def _build_raw_material_explanation_lookup(
         self,
@@ -470,6 +520,9 @@ class ArtifactMaterialService:
             default_collapsed=section.source_tag == "raw_material_restatement",
             source_tag=section.source_tag,
             content_type=section.content_type,
+            planned_section_id=section.planned_section_id,
+            section_role=section.section_role,
+            learning_goal=section.learning_goal,
             citation_spans=[
                 ViewerCitationSpan(
                     start=item.start,
@@ -480,6 +533,7 @@ class ArtifactMaterialService:
             ],
             citation_sources=citation_sources,
             source_fragment_ids=list(section.source_fragment_ids),
+            source_contribution_ids=list(section.source_contribution_ids),
             source_strategies=list(section.source_strategies),
             source_tags=list(section.source_tags),
             interaction_context=InteractionContext(

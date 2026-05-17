@@ -34,6 +34,7 @@ def _write_sample_material(
     include_explanation_layer: bool = True,
     include_course_overview: bool = True,
     include_slide_image_asset: bool = True,
+    include_section_plan_and_adaptive_blocks: bool = False,
 ) -> None:
     """写入一份最小学习材料样例。
 
@@ -289,8 +290,22 @@ def _write_sample_material(
                 "source_strategy": fragment_strategy_name,
                 "source_tag": fragment_source_tag,
                 "content_type": fragment_content_type,
+                "planned_section_id": (
+                    "section_period_001_001"
+                    if include_section_plan_and_adaptive_blocks
+                    else None
+                ),
+                "section_role": "exposition" if include_section_plan_and_adaptive_blocks else None,
+                "learning_goal": (
+                    "理解 viewer 的基础数据流。"
+                    if include_section_plan_and_adaptive_blocks
+                    else None
+                ),
                 "citation_spans": [{"start": 13, "end": 18, "cite_ids": ["F0001"]}],
                 "source_fragment_ids": ["F0001"],
+                "source_contribution_ids": (
+                    ["C0001"] if include_section_plan_and_adaptive_blocks else []
+                ),
                 "source_strategies": [fragment_strategy_name],
                 "source_tags": [fragment_source_tag],
             }
@@ -354,6 +369,50 @@ def _write_sample_material(
                 "text_count_method": "plain_text_mixed_units_v1",
                 "duration_estimation_method": "fixed_rate_plain_text_mixed_units_v1",
             }
+        ]
+    if include_section_plan_and_adaptive_blocks:
+        material_payload["period_section_plans"] = [
+            {
+                "period_id": "period_001",
+                "sections": [
+                    {
+                        "section_id": "section_period_001_001",
+                        "period_id": "period_001",
+                        "order": 1,
+                        "title": "基础陈述锚点",
+                        "learning_goal": "理解 viewer 的基础数据流。",
+                        "section_role": "exposition",
+                        "topic_label": "viewer 数据流",
+                        "facets": ["quality_check"],
+                        "source_subtitle_ids": ["sub_0001"],
+                        "source_slide_ids": ["slide_0001"],
+                        "boundary_rationale": "该 section 承载 period 的主体说明。",
+                    }
+                ],
+            }
+        ]
+        material_payload["adaptive_period_blocks"] = [
+            {
+                "block_id": "adaptive_period_001_001",
+                "period_id": "period_001",
+                "placement": "inside_section",
+                "purpose": "补充一个 section 内理解检查。",
+                "content": "这是 section 内补充说明。",
+                "anchor_section_id": "section_period_001_001",
+                "interaction_type": "rhetorical_check",
+                "source_subtitle_ids": ["sub_0001"],
+                "source_slide_ids": ["slide_0001"],
+            },
+            {
+                "block_id": "adaptive_period_001_002",
+                "period_id": "period_001",
+                "placement": "derived_section",
+                "purpose": "形成一个派生学习目标。",
+                "content": "这是派生 section。",
+                "is_derived": True,
+                "base_section_ids": ["section_period_001_001"],
+                "insertion_after_section_id": "section_period_001_001",
+            },
         ]
     (artifacts_dir / "learning_material.json").write_text(
         json.dumps(material_payload, ensure_ascii=False, indent=2),
@@ -468,6 +527,27 @@ def test_get_viewer_material_includes_period_summary(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     assert response.json()["periods"][0]["period_summary"].startswith("这一段先介绍 viewer")
+
+
+def test_get_viewer_material_includes_section_plan_and_adaptive_blocks(
+    tmp_path: Path,
+) -> None:
+    """viewer DTO 应透传新 section plan 元数据和 adaptive blocks。"""
+
+    _write_sample_material(tmp_path, include_section_plan_and_adaptive_blocks=True)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    period = response.json()["periods"][0]
+    assert period["section_plan"]["sections"][0]["section_role"] == "exposition"
+    assert period["sections"][0]["planned_section_id"] == "section_period_001_001"
+    assert len(period["adaptive_blocks"]) == 2
+    assert period["adaptive_blocks"][0]["placement"] == "inside_section"
+    assert period["adaptive_blocks"][0]["interaction_type"] == "rhetorical_check"
+    assert period["adaptive_blocks"][1]["placement"] == "derived_section"
+    assert period["adaptive_blocks"][1]["is_derived"] is True
 
 
 def test_get_viewer_material_allows_historical_material_without_period_summary(

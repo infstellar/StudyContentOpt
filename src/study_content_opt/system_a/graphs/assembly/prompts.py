@@ -24,6 +24,7 @@ from study_content_opt.prompts.structured_output_examples import (
 from study_content_opt.system_a.graphs.assembly.models import (
     AllPeriodsStrategyContext,
     PeriodBrief,
+    PeriodSectionPlan,
     SinglePeriodStrategyContext,
     StrategyFragment,
 )
@@ -118,6 +119,11 @@ def render_single_period_context(context: SinglePeriodStrategyContext) -> str:
         if unit.formula_notes:
             slide_lines.append(f"  公式: {', '.join(unit.formula_notes)}")
     slide_block = "\n".join(slide_lines) or "无课件参考。"
+    section_plan_block = (
+        render_period_section_plan_for_prompt(context.section_plan)
+        if context.section_plan is not None
+        else "尚未提供 section plan。"
+    )
     return f"""
 当前 period：
 - period_id: {context.period.period_id}
@@ -131,9 +137,47 @@ chunk 摘要：
 课件参考：
 {slide_block}
 
+当前 period 的 base section plan：
+{section_plan_block}
+
 原始字幕：
 {raw_transcript_block}
 """.strip()
+
+
+def render_period_section_plan_for_prompt(section_plan: PeriodSectionPlan | None) -> str:
+    """把 period section plan 渲染为策略和 composer 可读文本。
+
+    作用：
+        给策略提供稳定 section 锚点清单，使其可以按需选择目标 section 填充。
+
+    关键输入输出：
+        输入为可选 `PeriodSectionPlan`；输出为包含 section id、角色和学习目标的文本。
+
+    调用场景：
+        普通策略 prompt、section composer prompt 和调试日志需要展示 section plan 时使用。
+    """
+
+    if section_plan is None or not section_plan.sections:
+        return "无 section plan。"
+    lines: list[str] = []
+    for section in sorted(section_plan.sections, key=lambda item: item.order):
+        lines.append(
+            "- "
+            f"section_id: {section.section_id} | order: {section.order} | "
+            f"role: {section.section_role} | title: {section.title} | "
+            f"learning_goal: {section.learning_goal}"
+        )
+        if section.topic_label:
+            lines.append(f"  topic_label: {section.topic_label}")
+        if section.facets:
+            lines.append(f"  facets: {', '.join(section.facets)}")
+        lines.append(f"  boundary_rationale: {section.boundary_rationale}")
+        if section.source_subtitle_ids:
+            lines.append(f"  source_subtitle_ids: {', '.join(section.source_subtitle_ids)}")
+        if section.source_slide_ids:
+            lines.append(f"  source_slide_ids: {', '.join(section.source_slide_ids)}")
+    return "\n".join(lines)
 
 
 def _format_timestamp(seconds: float) -> str:
@@ -308,6 +352,8 @@ def build_strategy_execution_prompt(
 11. 对老师没有明确强调的内容可以展开，但必须明确说明这只是补充说明、相关背景或帮助理解，不是本节重点。
 12. 不要把老师只是顺带提到的内容写成新的主线，也不要把补充解释伪装成老师的重点。
 13. 每一处展开都必须明确说明这是补充说明、相关背景或帮助理解，不是本节重点。
+14. 如果上下文提供了 base section plan，每个 fragment 必须额外返回 `section_id`，只能从 section plan 中选择；若该策略不适合任何 section，可以返回空 fragments。
+15. `contribution_role` 使用受控值：`mainline`、`supplement`、`clarification`、`example`、`rhetorical_check`、`transition`。不确定时使用 `supplement`。
 
 {writing_style_block}
 
@@ -581,6 +627,125 @@ def build_raw_material_explanation_prompt(
 
 ## 字幕单元列表
 {render_subtitle_units_for_reference(context.subtitle_units)}
+""".strip()
+
+
+def build_period_section_planning_prompt(
+    *,
+    context: SinglePeriodStrategyContext,
+    raw_material_explanation: str = "",
+    style_instruction: str = "",
+) -> str:
+    """构造 period section plan 生成 prompt。
+
+    作用：
+        要求模型在策略填充前给当前 period 规划稳定 base sections，
+        并明确来源范围和划分依据。
+
+    关键输入输出：
+        输入为单 period 上下文、原始资料解释层摘要和文风要求；
+        输出为送入结构化模型的 prompt 字符串。
+
+    调用场景：
+        `build_period_section_plan()` 节点逐个 period 调用。
+    """
+
+    writing_style_block = render_writing_style_requirements(style_instruction)
+    context_block = render_single_period_context(context)
+    provenance_reference_block = render_fragment_provenance_reference_block(context)
+    explanation_block = raw_material_explanation.strip() or "无独立原始资料解释层。"
+    return f"""
+你是一名课程结构规划 Agent。你的任务是为当前 period 规划稳定的 base section plan。
+
+base section 不是字幕、slide 或策略 fragment 的机械切分，而是完成该 period 学习目标过程中的可解释锚点。
+如果一个 period 的学习过程自然只有一个锚点，可以只输出一个 section；如果需要多个概念、推理步骤、方法阶段或例题应用共同完成目标，就拆成多个 section。
+
+## section_role 受控枚举
+- orientation: 导入、定位、主线框架、学习目标。
+- exposition: 概念、定义、原理、规则、条件的主体讲解。
+- reasoning: 推导、证明、计算、因果解释。
+- procedure: 方法、流程、建模步骤、作图步骤、解题框架。
+- application: 例题、练习、案例、工程应用。
+- clarification: 误区、边界、对比、易混点、反例。
+- synthesis: 总结、串联、复盘、知识体系收束。
+
+## 输出要求
+1. 只输出 `sections` 数组。
+2. 每个 section 必须包含 `period_id`、`order`、`title`、`learning_goal`、`section_role`、`source_subtitle_ids`、`source_slide_ids`、`boundary_rationale`。
+3. `section_id` 可以留空；系统会按 period 和 order 生成稳定 id。
+4. `source_subtitle_ids` 和 `source_slide_ids` 只能从可引用列表中选择，禁止编造。
+5. `boundary_rationale` 说明为什么这个锚点足以承载学习过程中的这一段，而不是按时长或字幕数量机械切分。
+6. 不要读取或要求 slide 原始图片，只能使用字幕、period summary、chunk 摘要、原始资料解释层和 canonical slide semantics。
+7. `facets` 可选，用来标记视觉直觉、分类、边界条件、作图规范、质量检查等次级特征。
+
+{writing_style_block}
+
+## 当前 period 上下文
+{context_block}
+
+## 原始资料解释层
+{explanation_block}
+
+{provenance_reference_block}
+""".strip()
+
+
+def build_section_composition_prompt(
+    *,
+    period_id: str,
+    period_title: str,
+    planned_section_text: str,
+    contribution_text: str,
+    integration_hint_text: str,
+    style_instruction: str = "",
+) -> str:
+    """构造单个 planned section 内的组合 prompt。
+
+    作用：
+        把 composer 的职责限制在一个 planned section 内，避免重新切分 period。
+
+    关键输入输出：
+        输入为 planned section、该 section contributions 和融合提示；
+        输出为结构化润色模型使用的 prompt 字符串。
+
+    调用场景：
+        `compose_section_contributions_with_llm()` 调用 LLM-B 前使用。
+    """
+
+    writing_style_block = render_writing_style_requirements(style_instruction)
+    return f"""
+你是教学内容 section 内润色器。你只能组合当前 planned section 和其 contributions，不得新增、删除、合并、拆分或重排 base sections。
+
+当前 period：
+- period_id: {period_id}
+- title: {period_title}
+
+当前 planned section：
+{planned_section_text}
+
+融合提示：
+{integration_hint_text}
+
+输入 contributions：
+{contribution_text}
+
+输出要求：
+1. 只输出当前 planned section 的正文，不要输出其他 section。
+2. 可以重写、压缩、去重和补充少量过渡句，但必须服务当前 planned section 的 `learning_goal`。
+3. 不要把 FAQ、quiz、drawing explanation 等交互内容融合进正文。
+4. 每个自然段末尾使用输入中已有的 cite id，格式为 `[cite:F0001]`。
+5. cite 只能引用输入 contributions 中给出的 cite id，禁止编造。
+6. 如果没有可用 contribution，请围绕 planned section 的标题和学习目标生成一段简洁占位正文，不要编造来源 cite。
+7. Markdown 层次要清晰，建议以 `###` 标题开始。
+
+{writing_style_block}
+
+{render_structured_output_example(
+    title="结构化输出格式示例",
+    payload=COMPOSED_SECTION_EXAMPLE,
+    empty_payload={"sections": []},
+    empty_result_note="如果输入 contribution 没有可保留内容，请保留 JSON 外壳并返回空 sections 列表。",
+)}
 """.strip()
 
 

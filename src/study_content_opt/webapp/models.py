@@ -263,6 +263,62 @@ class ViewerQuizInteractiveBlock(BaseModel):
 ViewerInteractiveBlock = ViewerQuizInteractiveBlock
 
 
+class ViewerPlannedSection(BaseModel):
+    """viewer base section plan 项。
+
+    作用：
+        透传 planner 生成的稳定 section 锚点，供前端展示元数据和后续交互定位。
+
+    调用场景：
+        `ViewerPeriod.section_plan` 持有该对象列表。
+    """
+
+    section_id: str
+    period_id: str
+    order: int
+    title: str
+    learning_goal: str
+    section_role: str
+    topic_label: str | None = None
+    facets: list[str] = Field(default_factory=list)
+    source_subtitle_ids: list[str] = Field(default_factory=list)
+    source_slide_ids: list[str] = Field(default_factory=list)
+    boundary_rationale: str
+
+
+class ViewerPeriodSectionPlan(BaseModel):
+    """viewer period section plan 对象。"""
+
+    period_id: str
+    sections: list[ViewerPlannedSection] = Field(default_factory=list)
+
+
+class ViewerAdaptivePeriodBlock(BaseModel):
+    """viewer adaptive period block 对象。
+
+    作用：
+        表示挂载在 section 内、section 间、period 补充区或 inline derived section 的内容。
+
+    调用场景：
+        `ViewerPeriod.adaptive_blocks` 透传该对象，前端按 placement 渲染。
+    """
+
+    block_id: str
+    period_id: str
+    placement: str
+    purpose: str
+    content: str
+    anchor_section_id: str | None = None
+    insertion_after_section_id: str | None = None
+    insertion_before_section_id: str | None = None
+    base_section_ids: list[str] = Field(default_factory=list)
+    interaction_type: str | None = None
+    is_derived: bool = False
+    source_subtitle_ids: list[str] = Field(default_factory=list)
+    source_slide_ids: list[str] = Field(default_factory=list)
+    source_fragment_ids: list[str] = Field(default_factory=list)
+
+
 class ViewerSection(BaseModel):
     """viewer 段落对象。
 
@@ -284,9 +340,13 @@ class ViewerSection(BaseModel):
     default_collapsed: bool = False
     source_tag: str | None = None
     content_type: str | None = None
+    planned_section_id: str | None = None
+    section_role: str | None = None
+    learning_goal: str | None = None
     citation_spans: list[ViewerCitationSpan] = Field(default_factory=list)
     citation_sources: list[ViewerCitationSource] = Field(default_factory=list)
     source_fragment_ids: list[str] = Field(default_factory=list)
+    source_contribution_ids: list[str] = Field(default_factory=list)
     source_strategies: list[str] = Field(default_factory=list)
     source_tags: list[str] = Field(default_factory=list)
     interaction_context: InteractionContext
@@ -356,8 +416,10 @@ class ViewerPeriod(BaseModel):
     topic_tags: list[str] = Field(default_factory=list)
     metadata: ViewerPeriodMetadata | None = None
     companion_block: ViewerCompanionBlock | None = None
+    section_plan: ViewerPeriodSectionPlan | None = None
     sections: list[ViewerSection] = Field(default_factory=list)
     interactive_blocks: list[ViewerInteractiveBlock] = Field(default_factory=list)
+    adaptive_blocks: list[ViewerAdaptivePeriodBlock] = Field(default_factory=list)
     slides: list[ViewerSlide] = Field(default_factory=list)
 
 

@@ -45,15 +45,19 @@ from study_content_opt.system_a.graphs.assembly.models import (
     ContentCore,
     CourseOverview,
     LearningMaterial,
+    PeriodSectionPlan,
+    PlannedSection,
     RawMaterialExplanationLayer,
     RawMaterialPeriodExplanation,
     RawMaterialSubtitleExplanation,
+    SectionContribution,
     StrategyFragment,
     StrategyPlan,
 )
 from study_content_opt.system_a.graphs.assembly.nodes import (
-    build_course_overview_layer,
     build_content_core,
+    build_course_overview_layer,
+    build_period_section_plan,
     build_period_summary_layer,
     build_raw_material_explanation_layer,
     compose_fragments,
@@ -62,19 +66,20 @@ from study_content_opt.system_a.graphs.assembly.nodes import (
 )
 from study_content_opt.system_a.graphs.assembly.orchestration import normalize_strategy_plan
 from study_content_opt.system_a.graphs.assembly.prompts import (
+    build_orchestration_prompt,
     build_period_summary_prompt,
     build_quiz_strategy_execution_prompt,
     build_raw_material_explanation_prompt,
     build_raw_material_restatement_prompt,
-    build_orchestration_prompt,
     build_strategy_execution_prompt,
     build_within_period_composition_prompt,
 )
 from study_content_opt.system_a.graphs.assembly.schemas import (
     LLMComposedSectionResponse,
     LLMFAQStrategyFragmentResponse,
-    LLMPeriodSummaryResponse,
+    LLMPeriodSectionPlanResponse,
     LLMPeriodStrategyAssignment,
+    LLMPeriodSummaryResponse,
     LLMRawMaterialSubtitleExplanationResponse,
     LLMStrategyFragmentResponse,
     LLMStrategyPlanResponse,
@@ -256,12 +261,16 @@ class _RecordingSinglePeriodStrategy:
         self.requires_slide_images = requires_slide_images
         self.seen_raw_transcripts: list[str | None] = []
         self.seen_include_slide_images: list[bool] = []
+        self.seen_section_plan_ids: list[str | None] = []
 
     def run(self, context) -> list[StrategyFragment]:
         """记录上下文并返回一个最小片段。"""
 
         self.seen_raw_transcripts.append(context.raw_transcript)
         self.seen_include_slide_images.append(context.include_slide_images)
+        self.seen_section_plan_ids.append(
+            context.section_plan.period_id if context.section_plan is not None else None
+        )
         return [
             StrategyFragment(
                 strategy_name=self.name,
@@ -426,6 +435,73 @@ def test_build_content_core_collects_stable_outputs() -> None:
     assert state["content_core"].periods
     assert len(state["content_core"].chunks) == 2
     assert len(state["content_core"].periods[0].slide_units) == 1
+
+
+def test_learning_material_keeps_section_plan_fields_optional() -> None:
+    """新 section plan 字段应默认为空，确保历史产物仍可校验。"""
+
+    material = LearningMaterial(
+        material_id="material_test",
+        title="测试材料",
+        content_core=ContentCore(periods=_build_periods()[:1], chunks=[]),
+        strategy_plan=StrategyPlan(period_strategy_map={}, global_strategy_names=[]),
+    )
+
+    assert material.period_section_plans == []
+    assert material.section_contributions == []
+    assert material.adaptive_period_blocks == []
+
+
+def test_build_period_section_plan_filters_invalid_sources(monkeypatch) -> None:
+    """section planner 应过滤非法来源，并把问题写入 validation issues。"""
+
+    period = _build_periods()[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(slide_id="slide_001", page_index=1, vlm_summary="第一页摘要。")
+            ]
+        }
+    )
+
+    def _fake_invoke(**kwargs):
+        return LLMPeriodSectionPlanResponse(
+            sections=[
+                {
+                    "section_id": "custom-id",
+                    "period_id": "period_001",
+                    "order": 1,
+                    "title": "概念导入",
+                    "learning_goal": "理解本段的核心概念入口。",
+                    "section_role": "orientation",
+                    "topic_label": "概念入口",
+                    "facets": ["classification"],
+                    "source_subtitle_ids": ["sub_0001", "sub_missing"],
+                    "source_slide_ids": ["slide_001", "slide_missing"],
+                    "boundary_rationale": "先建立学习目标，再进入后续解释。",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    state = build_period_section_plan(
+        {
+            "content_core": ContentCore(periods=[period], chunks=_build_chunks()[:1]),
+            "subtitle_units": _build_subtitles()[:2],
+            "validation_issues": [],
+        },
+        AppSettings(llm_model="test-model", llm_cache_enabled=False),
+    )
+
+    plan = state["period_section_plans"][0]
+    assert plan.sections[0].section_id == "section_period_001_001"
+    assert plan.sections[0].source_subtitle_ids == ["sub_0001"]
+    assert plan.sections[0].source_slide_ids == ["slide_001"]
+    assert any("sub_missing" in item for item in state["validation_issues"])
+    assert any("slide_missing" in item for item in state["validation_issues"])
 
 
 def test_normalize_strategy_plan_separates_period_and_global_assignments() -> None:
@@ -605,6 +681,54 @@ def test_execute_strategies_injects_raw_transcript_per_strategy(monkeypatch) -> 
     assert summary_only_strategy.seen_raw_transcripts == [None]
     assert raw_strategy.seen_include_slide_images == [True]
     assert summary_only_strategy.seen_include_slide_images == [False]
+
+
+def test_execute_strategies_passes_section_plan_and_builds_contributions(monkeypatch) -> None:
+    """策略执行层应把当前 period 的 section plan 传入上下文并生成 contribution。"""
+
+    strategy = _RecordingSinglePeriodStrategy(
+        name="statement",
+        requires_raw_transcript=True,
+        requires_slide_images=False,
+    )
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.build_default_strategy_registry",
+        lambda settings: StrategyRegistry([strategy]),
+    )
+    section_plan = PeriodSectionPlan(
+        period_id="period_001",
+        sections=[
+            PlannedSection(
+                section_id="section_period_001_001",
+                period_id="period_001",
+                order=1,
+                title="概念入口",
+                learning_goal="理解核心概念。",
+                section_role="orientation",
+                source_subtitle_ids=["sub_0001"],
+                boundary_rationale="先建立概念入口。",
+            )
+        ],
+    )
+
+    state = execute_strategies(
+        {
+            "content_core": ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1]),
+            "strategy_plan": StrategyPlan(
+                period_strategy_map={"period_001": ["statement"]},
+                global_strategy_names=[],
+            ),
+            "period_section_plans": [section_plan],
+            "subtitle_units": _build_subtitles()[:2],
+        },
+        AppSettings(llm_model="test-model"),
+    )
+
+    assert strategy.seen_section_plan_ids == ["period_001"]
+    assert [item.section_id for item in state["section_contributions"]] == [
+        "section_period_001_001"
+    ]
+    assert state["section_contributions"][0].strategy_name == "statement"
 
 
 def test_execute_strategies_preserves_fragment_order_when_parallel(monkeypatch) -> None:
@@ -815,6 +939,7 @@ def test_execute_strategies_builds_same_context_variant_once_per_period(monkeypa
         subtitle_lookup,
         include_raw_transcript,
         include_slide_images,
+        section_plan=None,
     ):
         build_calls.append((include_raw_transcript, include_slide_images))
         return original_builder(
@@ -823,6 +948,7 @@ def test_execute_strategies_builds_same_context_variant_once_per_period(monkeypa
             subtitle_lookup=subtitle_lookup,
             include_raw_transcript=include_raw_transcript,
             include_slide_images=include_slide_images,
+            section_plan=section_plan,
         )
 
     monkeypatch.setattr(
@@ -1094,6 +1220,173 @@ def test_compose_fragments_collects_period_local_issues_in_order(monkeypatch) ->
         "已有问题",
         "period_001 回退到机械映射。",
     ]
+
+
+def test_compose_fragments_uses_planned_sections_without_recutting(monkeypatch) -> None:
+    """存在 section plan 时，composition 应按 planned section 一一产出最终 section。"""
+
+    period = _build_periods()[0]
+    plan = PeriodSectionPlan(
+        period_id=period.period_id,
+        sections=[
+            PlannedSection(
+                section_id="section_period_001_001",
+                period_id=period.period_id,
+                order=1,
+                title="第一锚点",
+                learning_goal="理解第一步。",
+                section_role="orientation",
+                source_subtitle_ids=["sub_0001"],
+                boundary_rationale="第一步先定位问题。",
+            ),
+            PlannedSection(
+                section_id="section_period_001_002",
+                period_id=period.period_id,
+                order=2,
+                title="第二锚点",
+                learning_goal="理解第二步。",
+                section_role="exposition",
+                source_subtitle_ids=["sub_0002"],
+                boundary_rationale="第二步展开主体解释。",
+            ),
+        ],
+    )
+    contributions = [
+        SectionContribution(
+            contribution_id="C0001",
+            period_id=period.period_id,
+            section_id="section_period_001_001",
+            strategy_name="statement",
+            contribution_role="mainline",
+            content="第一段贡献。",
+        )
+    ]
+
+    def _fake_compose_section(*, period, planned_section, contributions, registry, settings, issues):
+        return ComposedSection(
+            section_id=planned_section.section_id,
+            placement="within_period",
+            period_id=period.period_id,
+            order=planned_section.order,
+            content=f"### {planned_section.title}\n\n{planned_section.learning_goal}",
+            fused=False,
+            content_type=planned_section.section_role,
+            planned_section_id=planned_section.section_id,
+            source_contribution_ids=[item.contribution_id for item in contributions],
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.compose_section_contributions_with_llm",
+        _fake_compose_section,
+    )
+
+    state = compose_fragments(
+        {
+            "content_core": ContentCore(periods=[period], chunks=_build_chunks()[:1]),
+            "strategy_fragments": [],
+            "period_section_plans": [plan],
+            "section_contributions": contributions,
+            "validation_issues": [],
+        },
+        AppSettings(llm_model="test-model"),
+    )
+
+    assert [section.section_id for section in state["composed_sections"]] == [
+        "section_period_001_001",
+        "section_period_001_002",
+    ]
+    assert [section.planned_section_id for section in state["composed_sections"]] == [
+        "section_period_001_001",
+        "section_period_001_002",
+    ]
+
+
+def test_compose_fragments_records_unassigned_section_contribution(monkeypatch) -> None:
+    """无法归属 planned section 的 contribution 应记录 validation issue。"""
+
+    period = _build_periods()[0]
+    plan = PeriodSectionPlan(
+        period_id=period.period_id,
+        sections=[
+            PlannedSection(
+                section_id="section_period_001_001",
+                period_id=period.period_id,
+                order=1,
+                title="第一锚点",
+                learning_goal="理解第一步。",
+                section_role="orientation",
+                source_subtitle_ids=["sub_0001"],
+                boundary_rationale="第一步先定位问题。",
+            )
+        ],
+    )
+    contributions = [
+        SectionContribution(
+            contribution_id="C9999",
+            period_id=period.period_id,
+            section_id="section_missing",
+            strategy_name="statement",
+            contribution_role="mainline",
+            content="无法归属的贡献。",
+        )
+    ]
+
+    def _fake_compose_section(*, period, planned_section, contributions, registry, settings, issues):
+        return ComposedSection(
+            section_id=planned_section.section_id,
+            placement="within_period",
+            period_id=period.period_id,
+            order=planned_section.order,
+            content="### 第一锚点\n\n正文",
+            fused=False,
+            planned_section_id=planned_section.section_id,
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.compose_section_contributions_with_llm",
+        _fake_compose_section,
+    )
+
+    state = compose_fragments(
+        {
+            "content_core": ContentCore(periods=[period], chunks=_build_chunks()[:1]),
+            "strategy_fragments": [],
+            "period_section_plans": [plan],
+            "section_contributions": contributions,
+            "validation_issues": [],
+        },
+        AppSettings(llm_model="test-model"),
+    )
+
+    assert any("C9999" in item and "section_missing" in item for item in state["validation_issues"])
+
+
+def test_compose_fragments_turns_interactive_fragments_into_adaptive_blocks() -> None:
+    """交互型 fragment 应进入 adaptive block 通道，而不是正文 section。"""
+
+    period = _build_periods()[0]
+    quiz_fragment = StrategyFragment(
+        cite_id="F0001",
+        strategy_name="quiz",
+        period_id=period.period_id,
+        content_type="快速理解检查",
+        source_tag="quiz",
+        content="练习卡内容。",
+        composition_mode="preserve_as_interactive_block",
+    )
+
+    state = compose_fragments(
+        {
+            "content_core": ContentCore(periods=[period], chunks=_build_chunks()[:1]),
+            "strategy_fragments": [quiz_fragment],
+            "validation_issues": [],
+        },
+        AppSettings(llm_model="test-model"),
+    )
+
+    assert state["composed_sections"] == []
+    assert state["adaptive_period_blocks"][0].interaction_type == "quiz"
+    assert state["adaptive_period_blocks"][0].placement == "period_supplement"
 
 
 def test_compose_fragments_marks_composition_failure_unacceptable(monkeypatch) -> None:

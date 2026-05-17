@@ -34,6 +34,7 @@ class FAQStrategy(BaseLLMTeachingStrategy):
     input_scope = "single_period"
     output_placement = "within_period"
     source_tag = "faq"
+    composition_mode = "preserve_as_interactive_block"
     description = "站在学生视角预设可能的疑问，并给出详细、易懂的解答。"
     applicability_hint = "适合概念密集、容易产生困惑、有隐含前提或易混淆的 period。"
     integration_hint = "适合放在 period 内容末尾，作为答疑补充和理解巩固。"
@@ -101,12 +102,18 @@ class FAQStrategy(BaseLLMTeachingStrategy):
                     content_type=item.content_type.strip() or self.name,
                     source_tag=self.source_tag,
                     content=self._synthesize_content(question=question, answer=answer),
+                    target_section_id=(
+                        item.section_id.strip()
+                        if item.section_id and item.section_id.strip()
+                        else None
+                    ),
                     source_subtitle_ids=list(item.source_subtitle_ids),
                     source_slide_ids=list(item.source_slide_ids),
                     structured_payload=FAQStructuredPayload(
                         question=question,
                         answer=answer,
                     ),
+                    composition_mode=self.composition_mode,
                 )
             )
         return fragments

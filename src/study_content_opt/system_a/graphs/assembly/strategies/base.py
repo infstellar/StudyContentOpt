@@ -25,6 +25,7 @@ from study_content_opt.providers.llm_cache import invoke_structured_output_with_
 from study_content_opt.system_a.graphs.assembly.models import (
     AllPeriodsStrategyContext,
     CompositionMode,
+    ContributionRole,
     InputScope,
     Placement,
     SinglePeriodStrategyContext,
@@ -135,6 +136,15 @@ class BaseLLMTeachingStrategy(ABC):
                     content_type=item.content_type.strip() or self.name,
                     source_tag=self.source_tag,
                     content=content,
+                    target_section_id=(
+                        item.section_id.strip()
+                        if getattr(item, "section_id", None)
+                        and item.section_id.strip()
+                        else None
+                    ),
+                    contribution_role=_normalize_contribution_role(
+                        getattr(item, "contribution_role", None)
+                    ),
                     source_subtitle_ids=list(item.source_subtitle_ids),
                     source_slide_ids=list(item.source_slide_ids),
                 )
@@ -289,3 +299,31 @@ class BaseLLMTeachingStrategy(ABC):
             content_types=[fragment.content_type for fragment in fragments],
         )
         return fragments
+
+
+def _normalize_contribution_role(value: str | None) -> ContributionRole | None:
+    """把模型返回的 contribution role 收敛到受控枚举。
+
+    作用：
+        避免 LLM 偶尔返回自由文本时污染后续机器逻辑；未知值回退为空，
+        由兼容适配器按策略默认角色补齐。
+
+    关键输入输出：
+        输入为模型返回的字符串或空值；输出为合法 `ContributionRole` 或 `None`。
+
+    调用场景：
+        `BaseLLMTeachingStrategy.build_fragments_from_response()` 构造 fragment 时调用。
+    """
+
+    allowed = {
+        "mainline",
+        "supplement",
+        "clarification",
+        "example",
+        "rhetorical_check",
+        "transition",
+    }
+    normalized = (value or "").strip()
+    if normalized in allowed:
+        return normalized  # type: ignore[return-value]
+    return None

@@ -25,6 +25,7 @@ from study_content_opt.providers.parallel import run_parallel
 from study_content_opt.system_a.graphs.assembly.composition import (
     CompositionFailureError,
     build_mechanical_sections,
+    compose_section_contributions_with_llm,
     compose_within_period_fragments_with_llm,
 )
 from study_content_opt.system_a.graphs.assembly.context_builders import (
@@ -32,24 +33,35 @@ from study_content_opt.system_a.graphs.assembly.context_builders import (
     build_chunk_lookup,
     build_single_period_context,
 )
-from study_content_opt.system_a.graphs.assembly.prompts import build_period_summary_prompt
-from study_content_opt.system_a.graphs.assembly.models import (
-    ComposedSection,
-    ContentCore,
-    CourseOverview,
-    LearningMaterial,
-    PeriodMetadata,
-    RawMaterialExplanationLayer,
-    SinglePeriodStrategyContext,
-    StrategySlideProvenance,
-    StrategyFragment,
-    StrategySubtitleProvenance,
-)
 from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
     sanitize_markdown_text,
 )
+from study_content_opt.system_a.graphs.assembly.models import (
+    AdaptivePeriodBlock,
+    ComposedSection,
+    ContentCore,
+    ContributionRole,
+    CourseOverview,
+    LearningMaterial,
+    PeriodMetadata,
+    PeriodSectionPlan,
+    PlannedSection,
+    RawMaterialExplanationLayer,
+    SectionContribution,
+    SinglePeriodStrategyContext,
+    StrategyFragment,
+    StrategySlideProvenance,
+    StrategySubtitleProvenance,
+)
 from study_content_opt.system_a.graphs.assembly.orchestration import plan_strategies_with_llm
-from study_content_opt.system_a.graphs.assembly.schemas import LLMPeriodSummaryResponse
+from study_content_opt.system_a.graphs.assembly.prompts import (
+    build_period_section_planning_prompt,
+    build_period_summary_prompt,
+)
+from study_content_opt.system_a.graphs.assembly.schemas import (
+    LLMPeriodSectionPlanResponse,
+    LLMPeriodSummaryResponse,
+)
 from study_content_opt.system_a.graphs.assembly.strategies.overview import OverviewStrategy
 from study_content_opt.system_a.graphs.assembly.strategies.raw_material_restatement import (
     RawMaterialExplanationBuilder,
@@ -61,7 +73,7 @@ from study_content_opt.system_a.graphs.assembly.strategies.registry import (
 from study_content_opt.system_a.state import GraphState, resolve_output_dir
 
 if TYPE_CHECKING:
-    from study_content_opt.domain.models import Chunk, Period, SubtitleUnit
+    from study_content_opt.domain.models import Period, SubtitleUnit
     from study_content_opt.system_a.graphs.assembly.strategies.base import TeachingStrategy
 
 
@@ -91,6 +103,22 @@ class _PeriodCompositionTaskResult:
 
     调用场景：
         `compose_fragments()` 并行执行 period 级结构润色后，用该对象统一归并结果。
+    """
+
+    sections: list[ComposedSection]
+    issues: list[str]
+    failed: bool = False
+
+
+@dataclass(frozen=True)
+class _PlannedPeriodCompositionTaskResult:
+    """承载 section plan 驱动的单 period 组合结果。
+
+    作用：
+        让并行 composition 返回固定 base sections 和局部校验问题。
+
+    调用场景：
+        `compose_fragments()` 在存在 `period_section_plans` 时按 period 并行组合。
     """
 
     sections: list[ComposedSection]
@@ -318,6 +346,200 @@ def build_raw_material_explanation_layer(
     }
 
 
+def _build_raw_material_explanation_lookup(
+    layer: RawMaterialExplanationLayer | None,
+) -> dict[str, str]:
+    """按 period_id 提取原始资料解释层 companion 文本。
+
+    作用：
+        给 section planner 提供已有解释层语义，避免 planner 直接读取 slide 原始图片。
+
+    关键输入输出：
+        输入为可选解释层；输出为 period_id 到 companion 文本的映射。
+
+    调用场景：
+        `build_period_section_plan()` 构造 planner prompt 时调用。
+    """
+
+    if layer is None:
+        return {}
+    return {
+        item.period_id: item.companion_content or ""
+        for item in layer.periods
+        if item.companion_content
+    }
+
+
+def _normalize_period_section_plan(
+    *,
+    period: Period,
+    response: LLMPeriodSectionPlanResponse,
+    subtitle_lookup: dict[str, SubtitleUnit],
+    issues: list[str],
+) -> PeriodSectionPlan:
+    """校验并规范化单个 period 的 section plan。
+
+    作用：
+        过滤非法 period/source id，生成稳定 section id，并记录非阻断 validation issue。
+
+    关键输入输出：
+        输入为当前 period、LLM planner 响应和字幕索引；输出为可落盘的 `PeriodSectionPlan`。
+
+    调用场景：
+        `build_period_section_plan()` 在每次 LLM 调用后使用。
+    """
+
+    valid_subtitle_ids = set(period.subtitle_ids) & set(subtitle_lookup)
+    valid_slide_ids = {item.slide_id for item in period.slide_units}
+    seen_orders: set[int] = set()
+    planned_sections: list[PlannedSection] = []
+    for item in sorted(response.sections, key=lambda section: section.order):
+        if item.period_id != period.period_id:
+            issues.append(
+                "Section plan contains mismatched period id: "
+                f"expected={period.period_id}, actual={item.period_id}"
+            )
+            continue
+        if item.order in seen_orders:
+            issues.append(
+                "Section plan contains duplicate order: "
+                f"period_id={period.period_id}, order={item.order}"
+            )
+            continue
+        seen_orders.add(item.order)
+        invalid_subtitle_ids = [
+            source_id for source_id in item.source_subtitle_ids if source_id not in valid_subtitle_ids
+        ]
+        invalid_slide_ids = [
+            source_id for source_id in item.source_slide_ids if source_id not in valid_slide_ids
+        ]
+        if invalid_subtitle_ids:
+            issues.append(
+                "Section plan provenance contains unknown subtitle ids: "
+                f"period_id={period.period_id}, ids={', '.join(invalid_subtitle_ids)}"
+            )
+        if invalid_slide_ids:
+            issues.append(
+                "Section plan provenance contains unknown slide ids: "
+                f"period_id={period.period_id}, ids={', '.join(invalid_slide_ids)}"
+            )
+        stable_section_id = f"section_{period.period_id}_{len(planned_sections) + 1:03d}"
+        planned_sections.append(
+            PlannedSection(
+                section_id=stable_section_id,
+                period_id=period.period_id,
+                order=len(planned_sections) + 1,
+                title=item.title.strip() or period.title,
+                learning_goal=item.learning_goal.strip() or period.teaching_goal,
+                section_role=item.section_role,
+                topic_label=item.topic_label.strip() if item.topic_label else None,
+                facets=[facet.strip() for facet in item.facets if facet.strip()],
+                source_subtitle_ids=[
+                    source_id
+                    for source_id in item.source_subtitle_ids
+                    if source_id in valid_subtitle_ids
+                ],
+                source_slide_ids=[
+                    source_id for source_id in item.source_slide_ids if source_id in valid_slide_ids
+                ],
+                boundary_rationale=item.boundary_rationale.strip()
+                or "该 section 是完成当前 period 学习目标的一个过程锚点。",
+            )
+        )
+    if not planned_sections:
+        issues.append(
+            "Section planner returned no usable sections; generated fallback section: "
+            f"period_id={period.period_id}"
+        )
+        planned_sections.append(
+            PlannedSection(
+                section_id=f"section_{period.period_id}_001",
+                period_id=period.period_id,
+                order=1,
+                title=period.title,
+                learning_goal=period.teaching_goal,
+                section_role="exposition",
+                source_subtitle_ids=[
+                    source_id for source_id in period.subtitle_ids if source_id in valid_subtitle_ids
+                ],
+                source_slide_ids=[source_id for source_id in valid_slide_ids],
+                boundary_rationale="planner 未返回可用划分，系统保留单一主线锚点兜底。",
+            )
+        )
+    if len(planned_sections) == 1 and len(period.subtitle_ids) >= 6:
+        issues.append(
+            "Section planner produced a single section for a subtitle-rich period: "
+            f"period_id={period.period_id}, subtitle_count={len(period.subtitle_ids)}"
+        )
+    return PeriodSectionPlan(period_id=period.period_id, sections=planned_sections)
+
+
+def build_period_section_plan(state: GraphState, settings: AppSettings) -> GraphState:
+    """为每个 period 生成稳定 base section plan。
+
+    作用：
+        在普通策略执行前建立 period 内学习目标锚点，使策略和 composer 都围绕
+        同一组 base sections 工作。
+
+    关键输入输出：
+        输入为 `content_core`、字幕索引和原始资料解释层；输出为 `period_section_plans`。
+
+    调用场景：
+        assembly 子图在原始资料解释层之后、策略编排与执行之前调用。
+    """
+
+    content_core = state["content_core"]
+    subtitle_lookup = {item.subtitle_id: item for item in state.get("subtitle_units", [])}
+    chunk_lookup = build_chunk_lookup(content_core.chunks)
+    explanation_lookup = _build_raw_material_explanation_lookup(
+        state.get("raw_material_explanation_layer")
+    )
+    issues = list(state.get("validation_issues", []))
+    plans: list[PeriodSectionPlan] = []
+    for period in content_core.periods:
+        context = build_single_period_context(
+            period=period,
+            chunks=chunk_lookup.get(period.period_id, []),
+            subtitle_lookup=subtitle_lookup,
+            include_raw_transcript=True,
+            include_slide_images=False,
+        )
+        prompt = build_period_section_planning_prompt(
+            context=context,
+            raw_material_explanation=explanation_lookup.get(period.period_id, ""),
+            style_instruction=settings.llm_writing_style_prompt,
+        )
+        response = invoke_structured_output_with_cache(
+            settings=settings,
+            schema=LLMPeriodSectionPlanResponse,
+            model_factory=build_text_model,
+            invoke_input=prompt,
+            operation_name="period_section_plan",
+            model_role="text",
+            cache_input_payload={
+                "period_id": period.period_id,
+                "prompt": prompt,
+            },
+        )
+        plans.append(
+            _normalize_period_section_plan(
+                period=period,
+                response=response,
+                subtitle_lookup=subtitle_lookup,
+                issues=issues,
+            )
+        )
+        logger.info(
+            "Built period section plan",
+            period_id=period.period_id,
+            section_count=len(plans[-1].sections),
+        )
+    return {
+        "period_section_plans": plans,
+        "validation_issues": issues,
+    }
+
+
 def orchestrate_strategies(state: GraphState, settings: AppSettings) -> GraphState:
     """使用 LLM-A 为当前内容内核生成策略计划。"""
 
@@ -346,6 +568,151 @@ def orchestrate_strategies(state: GraphState, settings: AppSettings) -> GraphSta
     return {"strategy_plan": strategy_plan}
 
 
+def _build_period_section_plan_lookup(
+    plans: list[PeriodSectionPlan],
+) -> dict[str, PeriodSectionPlan]:
+    """按 period_id 建立 section plan 查找表。
+
+    作用：
+        让策略执行、contribution 适配和 composition 都能快速读取当前 period 的计划。
+
+    关键输入输出：
+        输入为 section plan 列表；输出为 period_id 到 plan 的映射。
+
+    调用场景：
+        `execute_strategies()` 和 `compose_fragments()` 入口处调用。
+    """
+
+    return {plan.period_id: plan for plan in plans}
+
+
+def _default_contribution_role(fragment: StrategyFragment) -> ContributionRole:
+    """根据策略片段推断 section contribution 的默认角色。
+
+    作用：
+        为尚未原生输出 `contribution_role` 的旧策略提供受控回退值。
+
+    关键输入输出：
+        输入为策略 fragment；输出为合法 `ContributionRole`。
+
+    调用场景：
+        `_build_section_contributions_from_fragments()` 适配旧 fragment 时调用。
+    """
+
+    if fragment.strategy_name == "rhetorical_question":
+        return "rhetorical_check"
+    if fragment.strategy_name in {"intuitive_explanation", "multi_perspective"}:
+        return "supplement"
+    if fragment.strategy_name == "statement":
+        return "mainline"
+    if "例" in fragment.content_type or "案例" in fragment.content_type:
+        return "example"
+    if "误区" in fragment.content_type or "辨析" in fragment.content_type:
+        return "clarification"
+    return "supplement"
+
+
+def _select_section_for_fragment(
+    *,
+    fragment: StrategyFragment,
+    plan: PeriodSectionPlan,
+) -> PlannedSection | None:
+    """为旧 fragment 选择最合适的 planned section。
+
+    作用：
+        在策略尚未完全迁移到 section-scoped 输出时，根据显式 section id 或来源重叠
+        提供兼容挂载，避免阻断第一版链路。
+
+    关键输入输出：
+        输入为 fragment 和当前 period 的 section plan；输出为命中的 `PlannedSection`。
+
+    调用场景：
+        `_build_section_contributions_from_fragments()` 适配旧策略产物时调用。
+    """
+
+    if fragment.target_section_id:
+        for section in plan.sections:
+            if section.section_id == fragment.target_section_id:
+                return section
+        return None
+
+    best_section: PlannedSection | None = None
+    best_score = 0
+    fragment_subtitles = set(fragment.source_subtitle_ids)
+    fragment_slides = set(fragment.source_slide_ids)
+    for section in plan.sections:
+        score = len(fragment_subtitles & set(section.source_subtitle_ids)) + len(
+            fragment_slides & set(section.source_slide_ids)
+        )
+        if score > best_score:
+            best_score = score
+            best_section = section
+    if best_section is not None:
+        return best_section
+    return plan.sections[0] if plan.sections else None
+
+
+def _build_section_contributions_from_fragments(
+    *,
+    fragments: list[StrategyFragment],
+    plan_lookup: dict[str, PeriodSectionPlan],
+    issues: list[str],
+    generation_warnings: list[str],
+) -> list[SectionContribution]:
+    """把普通 fragment 适配为 section-scoped contributions。
+
+    作用：
+        为新 section 级 composer 提供输入，同时保留旧策略 fragment 的 cite/provenance 链路。
+
+    关键输入输出：
+        输入为已分配 cite id 的 fragments 和 section plan；输出为 contributions 列表。
+
+    调用场景：
+        `execute_strategies()` 完成策略执行和 cite id 分配后调用。
+    """
+
+    contributions: list[SectionContribution] = []
+    for fragment in fragments:
+        if fragment.period_id is None or fragment.composition_mode == "preserve_as_interactive_block":
+            continue
+        plan = plan_lookup.get(fragment.period_id)
+        if plan is None:
+            continue
+        section = _select_section_for_fragment(fragment=fragment, plan=plan)
+        if section is None:
+            issues.append(
+                "Strategy fragment cannot be assigned to any planned section: "
+                f"period_id={fragment.period_id}, strategy={fragment.strategy_name}"
+            )
+            continue
+        if fragment.target_section_id is None and fragment.strategy_name != "statement":
+            warning = (
+                "Section contribution compatibility adapter used: "
+                f"period_id={fragment.period_id}, strategy={fragment.strategy_name}, "
+                f"section_id={section.section_id}"
+            )
+            generation_warnings.append(warning)
+            issues.append(warning)
+        contribution_id = f"C{len(contributions) + 1:04d}"
+        contributions.append(
+            SectionContribution(
+                contribution_id=contribution_id,
+                period_id=fragment.period_id,
+                section_id=section.section_id,
+                strategy_name=fragment.strategy_name,
+                contribution_role=fragment.contribution_role
+                or _default_contribution_role(fragment),
+                content=fragment.content,
+                source_subtitle_ids=list(fragment.source_subtitle_ids),
+                source_slide_ids=list(fragment.source_slide_ids),
+                source_subtitles=list(fragment.source_subtitles),
+                source_slides=list(fragment.source_slides),
+                source_fragment_ids=[fragment.cite_id] if fragment.cite_id else [],
+            )
+        )
+    return contributions
+
+
 def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
     """按照策略计划执行全部教学策略。
 
@@ -364,6 +731,9 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
     registry = build_default_strategy_registry(settings)
     chunk_lookup = build_chunk_lookup(content_core.chunks)
     subtitle_lookup = {item.subtitle_id: item for item in state.get("subtitle_units", [])}
+    section_plan_lookup = _build_period_section_plan_lookup(
+        state.get("period_section_plans", [])
+    )
     all_periods_context = build_all_periods_context(content_core)
     logger.info(
         "Starting strategy execution",
@@ -442,6 +812,7 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
                     subtitle_lookup=subtitle_lookup,
                     include_raw_transcript=include_raw_transcript,
                     include_slide_images=include_slide_images,
+                    section_plan=section_plan_lookup.get(period.period_id),
                 )
                 built_context = context_cache[cache_key]
                 logger.info(
@@ -529,8 +900,16 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
             len(names) for names in strategy_plan.period_strategy_map.values()
         ),
     )
+    assigned_fragments = _assign_fragment_cite_ids(fragments)
+    section_contributions = _build_section_contributions_from_fragments(
+        fragments=assigned_fragments,
+        plan_lookup=section_plan_lookup,
+        issues=issues,
+        generation_warnings=generation_warnings,
+    )
     return {
-        "strategy_fragments": _assign_fragment_cite_ids(fragments),
+        "strategy_fragments": assigned_fragments,
+        "section_contributions": section_contributions,
         "validation_issues": issues,
         "generation_warnings": generation_warnings,
     }
@@ -845,11 +1224,130 @@ def _compose_single_period_sections(
     return _PeriodCompositionTaskResult(sections=sections, issues=local_issues)
 
 
+def _group_contributions_by_section(
+    contributions: list[SectionContribution],
+) -> dict[str, list[SectionContribution]]:
+    """按 section_id 聚合 strategy contributions。"""
+
+    grouped: dict[str, list[SectionContribution]] = {}
+    for contribution in contributions:
+        grouped.setdefault(contribution.section_id, []).append(contribution)
+    return grouped
+
+
+def _compose_single_period_planned_sections(
+    *,
+    period,
+    plan: PeriodSectionPlan,
+    contributions: list[SectionContribution],
+    registry: StrategyRegistry,
+    settings: AppSettings,
+) -> _PlannedPeriodCompositionTaskResult:
+    """按 planned sections 组合单个 period。
+
+    作用：
+        保证最终 base sections 与 section plan 一一对应，不让 composer 重切 period。
+
+    关键输入输出：
+        输入为 period、section plan 和 contributions；输出为最终 sections 与局部 issues。
+
+    调用场景：
+        `compose_fragments()` 在新 section plan 模式下调度。
+    """
+
+    local_issues: list[str] = []
+    grouped = _group_contributions_by_section(contributions)
+    planned_section_ids = {section.section_id for section in plan.sections}
+    for contribution in contributions:
+        if contribution.section_id not in planned_section_ids:
+            local_issues.append(
+                "Section contribution cannot be assigned to planned section: "
+                f"period_id={period.period_id}, contribution_id={contribution.contribution_id}, "
+                f"section_id={contribution.section_id}"
+            )
+    sections: list[ComposedSection] = []
+    try:
+        for planned_section in sorted(plan.sections, key=lambda item: item.order):
+            sections.append(
+                compose_section_contributions_with_llm(
+                    period=period,
+                    planned_section=planned_section,
+                    contributions=grouped.get(planned_section.section_id, []),
+                    registry=registry,
+                    settings=settings,
+                    issues=local_issues,
+                )
+            )
+    except CompositionFailureError as error:
+        if error.to_issue() not in local_issues:
+            local_issues.append(error.to_issue())
+        return _PlannedPeriodCompositionTaskResult(
+            sections=sections,
+            issues=local_issues,
+            failed=True,
+        )
+    return _PlannedPeriodCompositionTaskResult(sections=sections, issues=local_issues)
+
+
+def _interaction_type_for_fragment(fragment: StrategyFragment) -> str | None:
+    """根据策略名推断 adaptive block 的交互类型。"""
+
+    if fragment.strategy_name in {"faq", "quiz", "drawing_explanation"}:
+        return fragment.strategy_name
+    if fragment.strategy_name == "rhetorical_question":
+        return "rhetorical_check"
+    return None
+
+
+def _build_adaptive_blocks_from_fragments(
+    fragments: list[StrategyFragment],
+) -> list[AdaptivePeriodBlock]:
+    """把交互型 fragments 转换为 adaptive period blocks。
+
+    作用：
+        将 FAQ、quiz 等内容从主线 composition 中剥离，作为可选交互层挂载。
+
+    关键输入输出：
+        输入为已分配 cite id 的策略 fragments；输出为 adaptive blocks。
+
+    调用场景：
+        `compose_fragments()` 在组合正文前构造 adaptive block 通道。
+    """
+
+    blocks: list[AdaptivePeriodBlock] = []
+    for fragment in fragments:
+        if fragment.period_id is None or fragment.composition_mode != "preserve_as_interactive_block":
+            continue
+        block_index = len(blocks) + 1
+        anchor_section_id = fragment.target_section_id
+        blocks.append(
+            AdaptivePeriodBlock(
+                block_id=f"adaptive_{fragment.period_id}_{block_index:03d}",
+                period_id=fragment.period_id,
+                placement="inside_section" if anchor_section_id else "period_supplement",
+                purpose=fragment.content_type,
+                content=fragment.content,
+                anchor_section_id=anchor_section_id,
+                interaction_type=_interaction_type_for_fragment(fragment),  # type: ignore[arg-type]
+                source_subtitle_ids=list(fragment.source_subtitle_ids),
+                source_slide_ids=list(fragment.source_slide_ids),
+                source_fragment_ids=[fragment.cite_id] if fragment.cite_id else [],
+            )
+        )
+    return blocks
+
+
 def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
     """把策略片段整合为最终段落对象。"""
 
     content_core = state["content_core"]
     fragments = state.get("strategy_fragments", [])
+    section_plan_lookup = _build_period_section_plan_lookup(
+        state.get("period_section_plans", [])
+    )
+    contributions_by_period: dict[str, list[SectionContribution]] = {}
+    for contribution in state.get("section_contributions", []):
+        contributions_by_period.setdefault(contribution.period_id, []).append(contribution)
     registry = build_default_strategy_registry(settings)
     before_all, within_period, after_all = _group_fragments_by_placement(
         fragments=fragments,
@@ -864,6 +1362,8 @@ def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
     )
 
     issues = list(state.get("validation_issues", []))
+    adaptive_blocks = list(state.get("adaptive_period_blocks", []))
+    adaptive_blocks.extend(_build_adaptive_blocks_from_fragments(fragments))
     sections = build_mechanical_sections(
         fragments=before_all,
         placement="before_all",
@@ -872,6 +1372,25 @@ def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
     )
     period_tasks = []
     for period in content_core.periods:
+        plan = section_plan_lookup.get(period.period_id)
+        if plan is not None:
+            period_contributions = contributions_by_period.get(period.period_id, [])
+            logger.info(
+                "Composing planned sections for period",
+                period_id=period.period_id,
+                planned_section_count=len(plan.sections),
+                contribution_count=len(period_contributions),
+            )
+            period_tasks.append(
+                lambda period=period, plan=plan, period_contributions=period_contributions: _compose_single_period_planned_sections(
+                    period=period,
+                    plan=plan,
+                    contributions=period_contributions,
+                    registry=registry,
+                    settings=settings,
+                )
+            )
+            continue
         period_fragments = within_period.get(period.period_id, [])
         logger.info(
             "Composing sections for period",
@@ -902,7 +1421,7 @@ def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
             registry=registry,
         )
     )
-    if not sections:
+    if not sections and not adaptive_blocks:
         issues.append("Learning material contains no composed sections.")
     logger.info(
         "Composed fragments",
@@ -913,6 +1432,7 @@ def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
     )
     return {
         "composed_sections": sections,
+        "adaptive_period_blocks": adaptive_blocks,
         "validation_issues": issues,
         "composition_failed": composition_failed,
     }
@@ -1109,6 +1629,9 @@ def render_artifacts(state: GraphState, settings: AppSettings) -> GraphState:
         content_core=state["content_core"],
         strategy_plan=state["strategy_plan"],
         fragments=state.get("strategy_fragments", []),
+        period_section_plans=state.get("period_section_plans", []),
+        section_contributions=state.get("section_contributions", []),
+        adaptive_period_blocks=state.get("adaptive_period_blocks", []),
         sections=state.get("composed_sections", []),
         course_overview=course_overview,
         raw_material_explanation_layer=state.get("raw_material_explanation_layer"),
@@ -1118,6 +1641,8 @@ def render_artifacts(state: GraphState, settings: AppSettings) -> GraphState:
         generation_metadata={
             "mode": "strategy_pipeline",
             "fragment_count": len(state.get("strategy_fragments", [])),
+            "section_contribution_count": len(state.get("section_contributions", [])),
+            "adaptive_block_count": len(state.get("adaptive_period_blocks", [])),
             "section_count": len(state.get("composed_sections", [])),
             "generation_warning_count": len(state.get("generation_warnings", [])),
         },

@@ -25,9 +25,12 @@ from study_content_opt.system_a.graphs.assembly.models import (
     CitationSpan,
     ComposedSection,
     Placement,
+    PlannedSection,
+    SectionContribution,
     StrategyFragment,
 )
 from study_content_opt.system_a.graphs.assembly.prompts import (
+    build_section_composition_prompt,
     build_within_period_composition_prompt,
     render_fragments_for_composition,
 )
@@ -342,6 +345,10 @@ def _build_composed_section(
     content_type: str | None,
     content_with_cite: str,
     fragment_lookup: dict[str, StrategyFragment],
+    planned_section_id: str | None = None,
+    section_role: str | None = None,
+    learning_goal: str | None = None,
+    source_contribution_ids: list[str] | None = None,
     issues: list[str] | None = None,
     warnings: list[str] | None = None,
 ) -> ComposedSection:
@@ -389,11 +396,210 @@ def _build_composed_section(
         source_strategy=source_strategies[0] if len(source_strategies) == 1 else None,
         source_tag=source_tags[0] if len(source_tags) == 1 else None,
         content_type=content_type,
+        planned_section_id=planned_section_id,
+        section_role=section_role,  # type: ignore[arg-type]
+        learning_goal=learning_goal,
         citation_spans=citation_spans,
         source_fragment_ids=source_fragment_ids,
+        source_contribution_ids=list(source_contribution_ids or []),
         source_strategies=source_strategies,
         source_tags=source_tags,
     )
+
+
+def _render_planned_section_for_composition(planned_section: PlannedSection) -> str:
+    """把单个 planned section 渲染为 composer 输入。
+
+    作用：
+        为 section 级润色器提供稳定边界、学习目标和来源范围。
+
+    关键输入输出：
+        输入为 `PlannedSection`；输出为多行文本。
+
+    调用场景：
+        `compose_section_contributions_with_llm()` 构造 prompt 时调用。
+    """
+
+    lines = [
+        f"- section_id: {planned_section.section_id}",
+        f"- order: {planned_section.order}",
+        f"- title: {planned_section.title}",
+        f"- learning_goal: {planned_section.learning_goal}",
+        f"- section_role: {planned_section.section_role}",
+        f"- boundary_rationale: {planned_section.boundary_rationale}",
+    ]
+    if planned_section.topic_label:
+        lines.append(f"- topic_label: {planned_section.topic_label}")
+    if planned_section.facets:
+        lines.append(f"- facets: {', '.join(planned_section.facets)}")
+    if planned_section.source_subtitle_ids:
+        lines.append(f"- source_subtitle_ids: {', '.join(planned_section.source_subtitle_ids)}")
+    if planned_section.source_slide_ids:
+        lines.append(f"- source_slide_ids: {', '.join(planned_section.source_slide_ids)}")
+    return "\n".join(lines)
+
+
+def _fragments_from_section_contributions(
+    contributions: list[SectionContribution],
+) -> list[StrategyFragment]:
+    """把 section contribution 转为 composer 可复用的 cite 输入。
+
+    作用：
+        复用现有 citation parser，同时保留 final section 到 contribution 的回指。
+
+    关键输入输出：
+        输入为同一个 planned section 下的 contributions；
+        输出为带 cite id 的轻量 `StrategyFragment` 列表，优先复用原 fragment cite id。
+
+    调用场景：
+        `compose_section_contributions_with_llm()` 调用旧 prompt 渲染与 cite 解析逻辑前使用。
+    """
+
+    fragments: list[StrategyFragment] = []
+    for contribution in contributions:
+        cite_id = (
+            contribution.source_fragment_ids[0]
+            if contribution.source_fragment_ids
+            else contribution.contribution_id
+        )
+        fragments.append(
+            StrategyFragment(
+                cite_id=cite_id,
+                strategy_name=contribution.strategy_name,
+                period_id=contribution.period_id,
+                content_type=contribution.contribution_role,
+                source_tag=contribution.strategy_name,
+                content=contribution.content,
+                target_section_id=contribution.section_id,
+                contribution_role=contribution.contribution_role,
+                source_subtitle_ids=list(contribution.source_subtitle_ids),
+                source_slide_ids=list(contribution.source_slide_ids),
+                source_subtitles=list(contribution.source_subtitles),
+                source_slides=list(contribution.source_slides),
+            )
+        )
+    return fragments
+
+
+def compose_section_contributions_with_llm(
+    *,
+    period: Period,
+    planned_section: PlannedSection,
+    contributions: list[SectionContribution],
+    registry: StrategyRegistry,
+    settings: AppSettings,
+    issues: list[str] | None = None,
+) -> ComposedSection:
+    """使用 LLM-B 在单个 planned section 内组合 contributions。
+
+    作用：
+        将 composition 边界收窄到一个 base section，保证 composer 不重新切分 period。
+
+    关键输入输出：
+        输入为 period、一个 planned section 和归属该 section 的 contributions；
+        输出为唯一的 `ComposedSection`，并保留 planned section 与 contribution 回指。
+
+    调用场景：
+        `compose_fragments()` 检测到 `period_section_plans` 后逐 section 调用。
+    """
+
+    source_contribution_ids = [item.contribution_id for item in contributions]
+    fragments = _fragments_from_section_contributions(contributions)
+    if not fragments:
+        content = f"### {planned_section.title}\n\n{planned_section.learning_goal}"
+        return ComposedSection(
+            section_id=planned_section.section_id,
+            placement="within_period",
+            period_id=period.period_id,
+            order=planned_section.order,
+            content=content,
+            content_with_cite=content,
+            fused=False,
+            content_type=planned_section.section_role,
+            planned_section_id=planned_section.section_id,
+            section_role=planned_section.section_role,
+            learning_goal=planned_section.learning_goal,
+            source_contribution_ids=source_contribution_ids,
+        )
+
+    integration_hints: list[str] = []
+    fragment_lookup: dict[str, StrategyFragment] = {}
+    for fragment in fragments:
+        if not fragment.cite_id:
+            raise ValueError("Section composition requires contribution cite id.")
+        fragment_lookup[fragment.cite_id] = fragment
+        try:
+            hint = registry.get(fragment.strategy_name).integration_hint
+        except KeyError:
+            hint = "按当前 section 学习目标融合该 contribution。"
+        if hint not in integration_hints:
+            integration_hints.append(hint)
+
+    prompt = build_section_composition_prompt(
+        period_id=period.period_id,
+        period_title=period.title,
+        planned_section_text=_render_planned_section_for_composition(planned_section),
+        contribution_text=render_fragments_for_composition(fragments),
+        integration_hint_text=(
+            "\n".join(f"- {item}" for item in integration_hints) or "- 无额外提示。"
+        ),
+        style_instruction=settings.llm_writing_style_prompt,
+    )
+    response = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=build_text_model,
+        invoke_input=prompt,
+        operation_name="section_contribution_composition",
+        model_role="text",
+        cache_input_payload={
+            "period_id": period.period_id,
+            "section_id": planned_section.section_id,
+            "prompt": prompt,
+        },
+        response_validator=_validate_non_empty_composition_response,
+    )
+    content_with_cite = "\n\n".join(
+        item.content.strip() for item in response.sections if item.content.strip()
+    ).strip()
+    if not content_with_cite:
+        _raise_composition_failure(
+            period_id=period.period_id,
+            fragment_count=len(fragments),
+            stage="response_validation",
+            reason="Section composition returned no usable content.",
+            issues=issues,
+        )
+    section_issues: list[str] = []
+    section_warnings: list[str] = []
+    section = _build_composed_section(
+        section_id=planned_section.section_id,
+        placement="within_period",
+        period_id=period.period_id,
+        order=planned_section.order,
+        content_type=planned_section.section_role,
+        content_with_cite=content_with_cite,
+        fragment_lookup=fragment_lookup,
+        planned_section_id=planned_section.section_id,
+        section_role=planned_section.section_role,
+        learning_goal=planned_section.learning_goal,
+        source_contribution_ids=source_contribution_ids,
+        issues=section_issues,
+        warnings=section_warnings,
+    )
+    if issues is not None:
+        issues.extend(section_warnings)
+    if section_issues:
+        if issues is not None:
+            issues.extend(section_issues)
+        _raise_composition_failure(
+            period_id=period.period_id,
+            fragment_count=len(fragments),
+            stage="citation_validation",
+            reason="; ".join(section_issues),
+            issues=issues,
+        )
+    return section
 
 
 def _is_raw_material_fragment(fragment: StrategyFragment) -> bool:

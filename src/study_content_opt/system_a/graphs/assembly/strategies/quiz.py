@@ -118,6 +118,11 @@ class QuizStrategy(BaseLLMTeachingStrategy):
                     content_type=item.content_type.strip() or self.name,
                     source_tag=self.source_tag,
                     content=self._synthesize_content(title=title, questions=questions),
+                    target_section_id=(
+                        item.section_id.strip()
+                        if item.section_id and item.section_id.strip()
+                        else None
+                    ),
                     source_subtitle_ids=list(item.source_subtitle_ids),
                     source_slide_ids=list(item.source_slide_ids),
                     structured_payload=QuizStructuredPayload(

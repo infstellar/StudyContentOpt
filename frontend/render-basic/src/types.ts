@@ -119,9 +119,13 @@ export interface ViewerSection {
   default_collapsed: boolean;
   source_tag?: string | null;
   content_type?: string | null;
+  planned_section_id?: string | null;
+  section_role?: string | null;
+  learning_goal?: string | null;
   citation_spans: ViewerCitationSpan[];
   citation_sources: ViewerCitationSource[];
   source_fragment_ids: string[];
+  source_contribution_ids?: string[];
   source_strategies: string[];
   source_tags: string[];
   interaction_context: InteractionContext;
@@ -138,6 +142,42 @@ export interface ViewerQuizInteractiveBlock {
 }
 
 export type ViewerInteractiveBlock = ViewerQuizInteractiveBlock;
+
+export interface ViewerPlannedSection {
+  section_id: string;
+  period_id: string;
+  order: number;
+  title: string;
+  learning_goal: string;
+  section_role: string;
+  topic_label?: string | null;
+  facets: string[];
+  source_subtitle_ids: string[];
+  source_slide_ids: string[];
+  boundary_rationale: string;
+}
+
+export interface ViewerPeriodSectionPlan {
+  period_id: string;
+  sections: ViewerPlannedSection[];
+}
+
+export interface ViewerAdaptivePeriodBlock {
+  block_id: string;
+  period_id: string;
+  placement: string;
+  purpose: string;
+  content: string;
+  anchor_section_id?: string | null;
+  insertion_after_section_id?: string | null;
+  insertion_before_section_id?: string | null;
+  base_section_ids: string[];
+  interaction_type?: string | null;
+  is_derived: boolean;
+  source_subtitle_ids: string[];
+  source_slide_ids: string[];
+  source_fragment_ids: string[];
+}
 
 export interface ViewerSlide {
   slide_instance_id: string;
@@ -173,8 +213,10 @@ export interface ViewerPeriod {
   topic_tags: string[];
   metadata?: ViewerPeriodMetadata | null;
   companion_block?: ViewerCompanionBlock | null;
+  section_plan?: ViewerPeriodSectionPlan | null;
   sections: ViewerSection[];
   interactive_blocks?: ViewerInteractiveBlock[];
+  adaptive_blocks?: ViewerAdaptivePeriodBlock[];
   slides: ViewerSlide[];
 }
 

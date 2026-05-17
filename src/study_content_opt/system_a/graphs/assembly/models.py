@@ -19,6 +19,35 @@ from study_content_opt.domain.models import Chunk, ChunkType, Period, SubtitleUn
 Placement = Literal["before_all", "within_period", "after_all"]
 InputScope = Literal["single_period", "all_periods"]
 CompositionMode = Literal["compose_into_article", "preserve_as_interactive_block"]
+SectionRole = Literal[
+    "orientation",
+    "exposition",
+    "reasoning",
+    "procedure",
+    "application",
+    "clarification",
+    "synthesis",
+]
+ContributionRole = Literal[
+    "mainline",
+    "supplement",
+    "clarification",
+    "example",
+    "rhetorical_check",
+    "transition",
+]
+AdaptiveBlockPlacement = Literal[
+    "inside_section",
+    "between_sections",
+    "period_supplement",
+    "derived_section",
+]
+InteractionType = Literal[
+    "faq",
+    "quiz",
+    "drawing_explanation",
+    "rhetorical_check",
+]
 
 
 class ContentCore(BaseModel):
@@ -70,6 +99,51 @@ class ContentBriefs(BaseModel):
     chunk_summaries: list[ChunkBrief] = Field(default_factory=list)
 
 
+class PlannedSection(BaseModel):
+    """period 内稳定 base section 规划项。
+
+    作用：
+        表示完成某个 period 学习目标过程中的一个主线锚点，
+        由 section planner 在普通策略填充前生成。
+
+    核心字段含义：
+        `section_id` 是稳定锚点标识；`section_role` 是粗粒度教学动作；
+        `source_subtitle_ids` 与 `source_slide_ids` 记录规划时参考的合法来源范围。
+
+    调用场景：
+        策略执行上下文、section 级 composition、viewer DTO 和后续个性化层都会读取。
+    """
+
+    section_id: str
+    period_id: str
+    order: int
+    title: str
+    learning_goal: str
+    section_role: SectionRole
+    topic_label: str | None = None
+    facets: list[str] = Field(default_factory=list)
+    source_subtitle_ids: list[str] = Field(default_factory=list)
+    source_slide_ids: list[str] = Field(default_factory=list)
+    boundary_rationale: str
+
+
+class PeriodSectionPlan(BaseModel):
+    """单个 period 的稳定 base section plan。
+
+    作用：
+        聚合同一 period 下的 planned sections，作为策略填充和最终组合的结构边界。
+
+    关键输入输出：
+        输入来自 section planner 的结构化输出；输出被写入图状态和最终学习材料。
+
+    调用场景：
+        `build_period_section_plan()` 生成后，普通策略、composer 和 viewer 均可复用。
+    """
+
+    period_id: str
+    sections: list[PlannedSection] = Field(default_factory=list)
+
+
 class PeriodBrief(BaseModel):
     """跨 period 浏览对象。
 
@@ -100,6 +174,7 @@ class SinglePeriodStrategyContext(BaseModel):
     raw_transcript: str | None = None
     subtitle_units: list[SubtitleUnit] = Field(default_factory=list)
     include_slide_images: bool = False
+    section_plan: PeriodSectionPlan | None = None
 
 
 class AllPeriodsStrategyContext(BaseModel):
@@ -212,6 +287,37 @@ class QuizStructuredPayload(BaseModel):
 StructuredPayload = FAQStructuredPayload | QuizStructuredPayload
 
 
+class AdaptivePeriodBlock(BaseModel):
+    """period 内非破坏性补充或交互 block。
+
+    作用：
+        承载 FAQ、quiz、drawing explanation、个性化澄清、derived section 等
+        不应直接改写 base section plan 的内容。
+
+    核心字段含义：
+        `placement` 决定挂载位置；`interaction_type` 标记交互类型；
+        `is_derived` 用于区分 derived section 与普通 base section。
+
+    调用场景：
+        composition 阶段从交互型策略片段或后续个性化层生成，viewer 按 placement 渲染。
+    """
+
+    block_id: str
+    period_id: str
+    placement: AdaptiveBlockPlacement
+    purpose: str
+    content: str
+    anchor_section_id: str | None = None
+    insertion_after_section_id: str | None = None
+    insertion_before_section_id: str | None = None
+    base_section_ids: list[str] = Field(default_factory=list)
+    interaction_type: InteractionType | None = None
+    is_derived: bool = False
+    source_subtitle_ids: list[str] = Field(default_factory=list)
+    source_slide_ids: list[str] = Field(default_factory=list)
+    source_fragment_ids: list[str] = Field(default_factory=list)
+
+
 class StrategySubtitleProvenance(BaseModel):
     """fragment 字幕来源快照对象。
 
@@ -248,6 +354,33 @@ class StrategySlideProvenance(BaseModel):
     extracted_text: str = ""
     visual_entities: list[str] = Field(default_factory=list)
     formula_notes: list[str] = Field(default_factory=list)
+
+
+class SectionContribution(BaseModel):
+    """策略对某个 planned section 的填充内容。
+
+    作用：
+        把原先 period 级 fragment 转换为可按 section 局部组合的策略贡献。
+
+    核心字段含义：
+        `section_id` 指向目标 planned section；`contribution_role` 表示贡献在 section
+        中的主要作用；`source_fragment_ids` 保留与旧 fragment/cite 的追踪链路。
+
+    调用场景：
+        策略执行层产出或兼容适配后写入，section composer 按 `section_id` 读取。
+    """
+
+    contribution_id: str
+    period_id: str
+    section_id: str
+    strategy_name: str
+    contribution_role: ContributionRole = "mainline"
+    content: str
+    source_subtitle_ids: list[str] = Field(default_factory=list)
+    source_slide_ids: list[str] = Field(default_factory=list)
+    source_subtitles: list[StrategySubtitleProvenance] = Field(default_factory=list)
+    source_slides: list[StrategySlideProvenance] = Field(default_factory=list)
+    source_fragment_ids: list[str] = Field(default_factory=list)
 
 
 class RawMaterialSubtitleExplanation(BaseModel):
@@ -339,6 +472,8 @@ class StrategyFragment(BaseModel):
     content_type: str
     source_tag: str | None = None
     content: str
+    target_section_id: str | None = None
+    contribution_role: ContributionRole | None = None
     source_subtitle_ids: list[str] = Field(default_factory=list)
     source_slide_ids: list[str] = Field(default_factory=list)
     source_subtitles: list[StrategySubtitleProvenance] = Field(default_factory=list)
@@ -385,8 +520,12 @@ class ComposedSection(BaseModel):
     source_strategy: str | None = None
     source_tag: str | None = None
     content_type: str | None = None
+    planned_section_id: str | None = None
+    section_role: SectionRole | None = None
+    learning_goal: str | None = None
     citation_spans: list[CitationSpan] = Field(default_factory=list)
     source_fragment_ids: list[str] = Field(default_factory=list)
+    source_contribution_ids: list[str] = Field(default_factory=list)
     source_strategies: list[str] = Field(default_factory=list)
     source_tags: list[str] = Field(default_factory=list)
 
@@ -427,6 +566,9 @@ class LearningMaterial(BaseModel):
     content_core: ContentCore
     strategy_plan: StrategyPlan
     fragments: list[StrategyFragment] = Field(default_factory=list)
+    period_section_plans: list[PeriodSectionPlan] = Field(default_factory=list)
+    section_contributions: list[SectionContribution] = Field(default_factory=list)
+    adaptive_period_blocks: list[AdaptivePeriodBlock] = Field(default_factory=list)
     sections: list[ComposedSection] = Field(default_factory=list)
     course_overview: CourseOverview | None = None
     raw_material_explanation_layer: RawMaterialExplanationLayer | None = None

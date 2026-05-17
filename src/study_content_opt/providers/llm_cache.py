@@ -1589,9 +1589,24 @@ def _should_try_google_genai_local_structured_repair(
     route: ResolvedModelRoute,
     error: Exception,
 ) -> bool:
-    """判断是否应启用 Gemini 本地 JSON 修复。"""
+    """判断是否应启用 provider 本地 JSON 修复。
 
-    return route.provider == "google_genai" and isinstance(error, OutputParserException)
+    作用：
+        Gemini 和 OpenAI-compatible 路由都可能在异常中带回 fenced JSON 文本；
+        当文本中混有 LaTeX 反斜杠时，LangChain parser 会先于 Pydantic 失败。
+
+    关键输入输出：
+        输入为当前路由和异常；输出为是否允许尝试从异常负载中恢复结构化对象。
+
+    调用场景：
+        结构化调用失败后，在切换路由或向外抛错前调用。
+    """
+
+    if not isinstance(error, OutputParserException):
+        return False
+    if route.provider == "google_genai":
+        return True
+    return route.provider == "openai" and getattr(error, "llm_output", None) is not None
 
 
 def _try_google_genai_markdown_single_section_fallback[StructuredResponseT: BaseModel](
@@ -1750,8 +1765,88 @@ def _build_google_genai_repair_candidates[StructuredResponseT: BaseModel](
     try:
         parsed_payload = json.loads(unfenced)
     except json.JSONDecodeError:
-        return []
+        repaired_unfenced = _escape_invalid_json_backslash_escapes(unfenced)
+        if repaired_unfenced == unfenced:
+            return []
+        try:
+            parsed_payload = json.loads(repaired_unfenced)
+        except json.JSONDecodeError:
+            return []
     return [_wrap_payload_for_single_list_field_schema(schema, parsed_payload)]
+
+
+def _escape_invalid_json_backslash_escapes(text: str) -> str:
+    r"""把 JSON 字符串中的非法反斜杠转义修正为字面量反斜杠。
+
+    作用：
+        LLM 偶尔会在 JSON 字符串正文中直接输出 LaTeX 片段，如 `\ge` 或 `\bar`。
+        这些对 Markdown/LaTeX 是合理文本，但对 JSON 属于非法 escape，需要在
+        本地解析前改成 `\\ge`、`\\bar` 这样的字面量。
+
+    关键输入输出：
+        输入为去掉 code fence 后的 JSON 文本；输出为仅修复非法反斜杠的 JSON 文本。
+
+    调用场景：
+        本地 structured output 修复在 `json.loads()` 首次失败后调用。
+    """
+
+    valid_escape_chars = {'"', "\\", "/", "b", "f", "n", "r", "t", "u"}
+    repaired_parts: list[str] = []
+    changed = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char != "\\":
+            repaired_parts.append(char)
+            index += 1
+            continue
+
+        next_char = text[index + 1] if index + 1 < len(text) else ""
+        if _looks_like_latex_command_escape(text, index):
+            repaired_parts.append("\\\\")
+            changed = True
+            index += 1
+        elif next_char in valid_escape_chars:
+            repaired_parts.append(char)
+            repaired_parts.append(next_char)
+            index += 2
+        else:
+            # JSON 只允许固定 escape 集合；LaTeX 命令应保留为正文中的反斜杠。
+            repaired_parts.append("\\\\")
+            changed = True
+            index += 1
+
+    if not changed:
+        return text
+    return "".join(repaired_parts)
+
+
+def _looks_like_latex_command_escape(text: str, slash_index: int) -> bool:
+    r"""判断当前位置的反斜杠是否更像 LaTeX 命令而不是真正 JSON escape。
+
+    作用：
+        JSON 允许 `\b`、`\f`、`\n` 等单字符 escape，但 LaTeX 命令经常以这些
+        字母开头，例如 `\bar`、`\frac`、`\nabla`。如果不在解析前修复，
+        `json.loads()` 会把它们误读成退格、换页或换行。
+
+    关键输入输出：
+        输入为完整 JSON 文本和反斜杠位置；输出为是否应把该反斜杠当字面量保留。
+
+    调用场景：
+        `_escape_invalid_json_backslash_escapes()` 扫描模型返回文本时调用。
+    """
+
+    command_start = slash_index + 1
+    if command_start >= len(text) or not text[command_start].isalpha():
+        return False
+
+    command_end = command_start
+    while command_end < len(text) and text[command_end].isalpha():
+        command_end += 1
+    command = text[command_start:command_end]
+
+    # 单字符命令与 JSON 原生 escape 无法可靠区分，保守交给 JSON parser。
+    return len(command) > 1
 
 
 def _extract_google_genai_repair_payload(raw_payload: Any) -> Any | None:

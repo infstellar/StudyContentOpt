@@ -18,7 +18,7 @@ import pytest
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import HumanMessage
 from loguru import logger
-from openai import APITimeoutError, InternalServerError
+from openai import APITimeoutError, InternalServerError, RateLimitError
 
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import (
@@ -263,10 +263,8 @@ def _build_openai_timeout_error() -> APITimeoutError:
     return APITimeoutError(request=request)
 
 
-def _build_openai_rate_limit_error() -> Exception:
+def _build_openai_rate_limit_error() -> RateLimitError:
     """构造最小的 OpenAI 429 异常对象。"""
-
-    from openai import RateLimitError
 
     request = httpx.Request("POST", "https://fallback-gateway.example/v1/responses")
     response = httpx.Response(429, request=request)
@@ -746,7 +744,7 @@ def test_route_failure_log_includes_error_message_and_writes_trace_snapshot(
 
     sink_id = logger.add(_capture_route_failure, level="WARNING")
     try:
-        with pytest.raises(Exception):
+        with pytest.raises(RateLimitError):
             invoke_structured_output_with_cache(
                 settings=settings,
                 schema=LLMStrategyFragmentResponse,
@@ -2987,6 +2985,67 @@ def test_image_request_semantic_validation_failure_does_not_use_fallback(tmp_pat
         )
 
     assert primary_model.invoke_calls == 1
+
+
+def test_openai_local_repair_recovers_fenced_json_with_latex_escapes(tmp_path: Path) -> None:
+    """OpenAI 兼容 structured 输出若带有未转义 LaTeX 反斜杠，应先本地修复。"""
+
+    class _LatexEscapedStructuredModel:
+        """模拟 provider 返回 fenced JSON，但正文里含有 JSON 非法 LaTeX 转义。"""
+
+        def __init__(self) -> None:
+            """记录 structured 调用次数。"""
+
+            self.invoke_calls = 0
+
+        def with_structured_output(self, schema, **kwargs):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt: str):
+            """抛出携带原始 fenced JSON 的解析异常。"""
+
+            self.invoke_calls += 1
+            raise OutputParserException(
+                "Invalid json output",
+                llm_output=(
+                    "```json\n"
+                    '{\n'
+                    '  "fragments": [\n'
+                    '    {\n'
+                    '      "content_type": "转换推导",\n'
+                    '      "content": "这里解释 \\\\(Ax \\ge b\\\\) 和 \\bar{A} 的含义。",\n'
+                    '      "source_subtitle_ids": ["sub_0019"],\n'
+                    '      "source_slide_ids": ["slide_0016"]\n'
+                    '    }\n'
+                    '  ]\n'
+                    '}\n'
+                    "```"
+                ),
+            )
+
+    model = _LatexEscapedStructuredModel()
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        llm_openai_streaming_structured_fallback=False,
+        _env_file=None,
+    )
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: model,
+        invoke_input="请输出策略 fragment",
+        operation_name="strategy_execution_text_statement",
+        model_role="text",
+        cache_input_payload={"prompt": "请输出策略 fragment"},
+    )
+
+    assert model.invoke_calls == 1
+    assert result.fragments[0].content == r"这里解释 \(Ax \ge b\) 和 \bar{A} 的含义。"
 
 
 def test_image_request_timeout_uses_fallback_route(tmp_path: Path) -> None:
