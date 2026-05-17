@@ -9,6 +9,11 @@
 
 from __future__ import annotations
 
+from study_content_opt.prompts.structured_output_examples import (
+    PROFILE_SUMMARY_EXAMPLE,
+    QUESTION_ANALYSIS_EXAMPLE,
+    render_structured_output_example,
+)
 from study_content_opt.system_b.models import (
     ConversationDetail,
     QuestionAnalysis,
@@ -103,6 +108,13 @@ def build_question_analysis_prompt(record: QuestionRecord) -> str:
         "3. 用户可能缺少的前置知识；\n"
         "4. 后续解释更适合采用的方向。\n"
         "不要把单次提问上升为长期能力标签。\n\n"
+        f"{render_structured_output_example(
+            title='结构化输出格式示例',
+            payload=QUESTION_ANALYSIS_EXAMPLE,
+            extra_notes=(
+                '请返回一个 JSON 对象，字段应包含 `involved_knowledge_points`、`possible_blockers`、`missing_knowledge`、`suggested_direction` 和 `summary`。',
+            ),
+        )}\n\n"
         f"{format_snapshot_context(record.context_snapshot)}\n\n"
         f"## 用户问题\n{record.question_text}"
     )
@@ -133,5 +145,12 @@ def build_profile_summary_prompt(analyses: list[QuestionAnalysis]) -> str:
         "请基于以下问题分析，生成当前材料版本范围内的自然语言学习者画像。"
         "画像应描述用户可能不理解的知识点、可能缺少的背景和后续优化建议，"
         "并在文字中保留证据 question_id。不要输出固定能力分数。\n\n"
+        f"{render_structured_output_example(
+            title='结构化输出格式示例',
+            payload=PROFILE_SUMMARY_EXAMPLE,
+            extra_notes=(
+                '请返回一个 JSON 对象，字段应包含 `summary` 和 `evidence_question_ids`。',
+            ),
+        )}\n\n"
         f"{analysis_text}"
     )

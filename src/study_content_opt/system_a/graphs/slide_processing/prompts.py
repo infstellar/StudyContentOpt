@@ -10,6 +10,11 @@
 from __future__ import annotations
 
 from study_content_opt.domain.models import Period, SlideUnit
+from study_content_opt.prompts.structured_output_examples import (
+    SLIDE_ALIGNMENT_EXAMPLE,
+    SLIDE_UNDERSTANDING_EXAMPLE,
+    render_structured_output_example,
+)
 
 
 def build_slide_understanding_prompt(slide: SlideUnit) -> str:
@@ -47,6 +52,11 @@ slide 元信息：
    - 如果只是普通文字排版或公式展示，而不是依赖图形关系表达含义，优先选择 `text_only`。
 6. `confidence` 返回 0 到 1 的小数。
 7. 只根据图片和给定文本层作答，不要臆造页面里不存在的内容。
+
+{render_structured_output_example(
+    title="结构化输出格式示例",
+    payload=SLIDE_UNDERSTANDING_EXAMPLE,
+)}
 """.strip()
 
 
@@ -92,4 +102,11 @@ slide 元信息：
 3. 如果这张 slide 与任何 period 都无明显关系，可以返回空列表。
 4. `score` 返回 0 到 1 的小数，`evidence` 用一句中文解释判断依据。
 5. 不要输出候选列表之外的 period_id。
+
+{render_structured_output_example(
+    title="结构化输出格式示例",
+    payload=SLIDE_ALIGNMENT_EXAMPLE,
+    empty_payload={"alignments": []},
+    empty_result_note="如果这张 slide 与任何候选 period 都无明显关系，请保留 JSON 外壳并返回空 alignments 列表。",
+)}
 """.strip()

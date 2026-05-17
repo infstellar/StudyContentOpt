@@ -42,16 +42,29 @@
 - **WHEN** slide alignment prompt 允许某页 slide 不匹配任何 period
 - **THEN** prompt 必须展示 `{"alignments": []}` 或等价的合法空结果对象
 
-### Requirement: 结构化输出示例必须集中维护或通过共享 helper 渲染
-系统 MUST 使用共享 helper、集中示例定义或等价机制维护结构化输出示例，避免每个 prompt 长期维护独立且措辞不一致的示例块。共享机制 MUST 支持统一免责声明、最小 JSON 示例和可选空结果说明。
+### Requirement: 结构化输出示例必须由独立模块集中维护并通过共享 helper 渲染
+系统 MUST 使用独立于 schema 文件和具体 prompt 函数的共享模块维护结构化输出示例，避免每个 prompt 长期维护独立且措辞不一致的示例块。共享机制 MUST 支持统一免责声明、最小 JSON 示例和可选空结果说明。
 
 #### Scenario: Prompt 复用共享示例渲染
 - **WHEN** 开发者为一个新的结构化 prompt 添加格式示例
 - **THEN** 应通过共享示例渲染机制生成示例块，而不是复制一段手写免责声明和 JSON 示例
 
+#### Scenario: 示例定义不放入 schema 文件
+- **WHEN** 开发者维护结构化输出示例
+- **THEN** 示例负载和示例文案必须放在独立 prompt 基础设施模块中
+- **AND** Pydantic schema 文件只负责结构化校验契约，不承载 prompt 示例内容
+
 #### Scenario: 已有手写示例迁移到共享机制
 - **WHEN** 已有 prompt 中存在 `period_summary` 或 quiz 等手写结构化输出示例
 - **THEN** 实现时必须把这些示例迁移到共享机制或与共享机制保持同等的集中维护能力
+
+### Requirement: 结构化输出示例行为必须与 provider 无关
+系统 MUST 对 OpenAI、Gemini 以及其它结构化输出 provider 使用同一套 prompt 示例约束。结构化示例用于说明 schema 形状，不得按 provider 分支决定是否添加。
+
+#### Scenario: OpenAI 与 Gemini 看到同一套示例约束
+- **WHEN** 同一个 operation 通过 OpenAI 路由或 Gemini 路由执行
+- **THEN** 构造出的 prompt 必须包含同一套结构化输出示例和免责声明
+- **AND** 系统不得只因为当前 provider 是 OpenAI 就省略示例块
 
 ### Requirement: 结构化 prompt 示例必须有回归测试覆盖
 系统 MUST 为结构化输出示例提供回归测试。测试 MUST 至少验证代表性 prompt 中包含目标顶层字段、关键易错字段和免责声明；对共享 helper，测试 MUST 覆盖免责声明、示例渲染和空结果说明。

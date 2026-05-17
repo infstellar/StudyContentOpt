@@ -10,6 +10,17 @@
 from __future__ import annotations
 
 from study_content_opt.domain.models import SlideUnit, SubtitleUnit
+from study_content_opt.prompts.structured_output_examples import (
+    COMPOSED_SECTION_EXAMPLE,
+    FAQ_FRAGMENT_EXAMPLE,
+    PERIOD_SUMMARY_EXAMPLE,
+    QUIZ_FRAGMENT_EXAMPLE,
+    RAW_MATERIAL_EXPLANATION_EXAMPLE,
+    RAW_MATERIAL_RESTATEMENT_EXAMPLE,
+    STRATEGY_FRAGMENT_EXAMPLE,
+    STRATEGY_PLAN_EXAMPLE,
+    render_structured_output_example,
+)
 from study_content_opt.system_a.graphs.assembly.models import (
     AllPeriodsStrategyContext,
     PeriodBrief,
@@ -52,13 +63,13 @@ def build_period_summary_prompt(context: SinglePeriodStrategyContext) -> str:
 5. 不要重复抄写标题，要把信息组织成适合阅读器直接展示的概括文本。
 6. 不要使用 Markdown 标题、引用标记或代码块。
 
-## 结构化输出格式示例
-示例只用于说明 JSON 外壳和字段名；不要沿用示例中的微积分主题、内容或表述。
-不要只返回裸摘要文本，必须返回一个 JSON 对象，且顶层只能包含 `summary` 字段。
-
-{{
-  "summary": "本段围绕微积分中导数的直观意义展开，先说明导数描述函数在某一点附近的瞬时变化率，再通过切线斜率帮助学生理解局部变化趋势。学生应理解导数不是函数值本身，而是刻画变化快慢与方向的工具，并能区分平均变化率和瞬时变化率。"
-}}
+{render_structured_output_example(
+    title="结构化输出格式示例",
+    payload=PERIOD_SUMMARY_EXAMPLE,
+    extra_notes=(
+        "不要只返回裸摘要文本，必须返回一个 JSON 对象，且顶层只能包含 `summary` 字段。",
+    ),
+)}
 """.strip()
 
 
@@ -300,6 +311,13 @@ def build_strategy_execution_prompt(
 
 {writing_style_block}
 
+{render_structured_output_example(
+    title="结构化输出格式示例",
+    payload=STRATEGY_FRAGMENT_EXAMPLE,
+    empty_payload={"fragments": []},
+    empty_result_note="如果当前 period 明确不适用该策略，请保留 JSON 外壳并返回空 fragments 列表。",
+)}
+
 ## 上下文
 {context_block}
 
@@ -353,6 +371,13 @@ def build_faq_strategy_execution_prompt(
 10. provenance 应尽量克制，只保留支撑当前问答的最小必要来源；如果没有使用某类来源，可以返回空列表。
 
 {writing_style_block}
+
+{render_structured_output_example(
+    title="结构化输出格式示例",
+    payload=FAQ_FRAGMENT_EXAMPLE,
+    empty_payload={"fragments": []},
+    empty_result_note="如果当前 period 不适合生成 FAQ，请保留 JSON 外壳并返回空 fragments 列表。",
+)}
 
 ## 上下文
 {context_block}
@@ -418,40 +443,17 @@ def build_quiz_strategy_execution_prompt(
 10. provenance 应尽量克制，只保留支撑当前练习卡的最小必要来源；如果没有使用某类来源，可以返回空列表。
 11. 不要在题干、选项、提示或解析中解释“这是 Quiz 策略产出”。
 
-## 结构化输出格式示例
-下面的微积分示例只用于说明 JSON 字段结构和字段含义；不要沿用示例中的微积分主题、题目内容、来源 id 或答案。
-真实输出必须基于当前 period 的材料生成，并且只能返回一个 JSON 对象，顶层字段必须是 `fragments`。
-如果当前 period 不适合出题，返回 `{{"fragments": []}}`。
-每个题目必须使用 `question_id`、`question_type`、`prompt`、`options`、`correct_option_id`、`hint`、`explanation` 这些字段；
-每个选项必须是包含 `option_id` 和 `text` 的对象，不要把选项写成字符串数组，也不要改用其他字段名表达同一含义。
-
-{{
-  "fragments": [
-    {{
-      "content_type": "快速理解检查",
-      "title": "导数概念快速检查",
-      "purpose": "确认学生是否理解导数表示瞬时变化率。",
-      "questions": [
-        {{
-          "question_id": "q1",
-          "question_type": "single_choice",
-          "prompt": "如果函数在某点的导数为正，通常说明什么？",
-          "options": [
-            {{"option_id": "A", "text": "函数在该点附近呈增加趋势"}},
-            {{"option_id": "B", "text": "函数值一定大于 0"}},
-            {{"option_id": "C", "text": "函数在该点一定有最大值"}},
-            {{"option_id": "D", "text": "函数在该点不可导"}}
-          ],
-          "correct_option_id": "A",
-          "hint": "导数描述的是变化趋势，不是函数值本身。",
-          "explanation": "导数为正表示函数在该点附近的瞬时变化率为正，通常可理解为局部增加趋势。常见误解是把导数符号和函数值符号混为一谈。"
-        }}
-      ],
-      "source_subtitle_ids": ["sub_example"],
-      "source_slide_ids": ["slide_example"]
-    }}
-  ]
-}}
+{render_structured_output_example(
+    title="结构化输出格式示例",
+    payload=QUIZ_FRAGMENT_EXAMPLE,
+    empty_payload={"fragments": []},
+    empty_result_note="如果当前 period 不适合出题，请保留 JSON 外壳并返回空 fragments 列表。",
+    extra_notes=(
+        "真实输出必须基于当前 period 的材料生成，并且只能返回一个 JSON 对象，顶层字段必须是 `fragments`。",
+        "每个题目必须使用 `question_id`、`question_type`、`prompt`、`options`、`correct_option_id`、`hint`、`explanation` 这些字段。",
+        "每个选项必须是包含 `option_id` 和 `text` 的对象，不要把选项写成字符串数组，也不要改用其他字段名表达同一含义。",
+    ),
+)}
 
 {writing_style_block}
 
@@ -511,6 +513,11 @@ def build_raw_material_restatement_prompt(
 
 {writing_style_block}
 
+{render_structured_output_example(
+    title="结构化输出格式示例",
+    payload=RAW_MATERIAL_RESTATEMENT_EXAMPLE,
+)}
+
 ## 字幕单元列表
 {render_subtitle_units_for_reference(context.subtitle_units)}
 
@@ -567,6 +574,11 @@ def build_raw_material_explanation_prompt(
 
 {writing_style_block}
 
+{render_structured_output_example(
+    title="结构化输出格式示例",
+    payload=RAW_MATERIAL_EXPLANATION_EXAMPLE,
+)}
+
 ## 字幕单元列表
 {render_subtitle_units_for_reference(context.subtitle_units)}
 """.strip()
@@ -596,6 +608,11 @@ def build_orchestration_prompt(
 5. 只有当某个 period 的内容极度单薄（如仅含过渡语）时，才考虑减少分配。
 6. 分配策略时要优先服务老师这一段真正强调的内容；对只是补充说明、背景铺垫或延伸例子的部分，可以分配，但不要让它们盖过主线。
 7. 如果某个策略更适合展开补充说明，也要保证输出仍然服务老师的主线，而不是把补充本身写成主旨。
+
+{render_structured_output_example(
+    title="结构化输出格式示例",
+    payload=STRATEGY_PLAN_EXAMPLE,
+)}
 
 课程摘要：
 {period_brief_text}
@@ -668,6 +685,13 @@ def build_within_period_composition_prompt(
 24. 保留直观解释时，应优先保留“像什么、如何在脑中想象、这个图景解释了什么”的内容；公式可以作为回扣，但不能替代直觉段落。
 
 {writing_style_block}
+
+{render_structured_output_example(
+    title="结构化输出格式示例",
+    payload=COMPOSED_SECTION_EXAMPLE,
+    empty_payload={"sections": []},
+    empty_result_note="如果输入片段没有可保留内容，请保留 JSON 外壳并返回空 sections 列表。",
+)}
 """.strip()
 
 

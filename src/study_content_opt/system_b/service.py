@@ -67,6 +67,50 @@ ProfileGenerator = Callable[[list[QuestionAnalysis]], str | LearnerProfile]
 DrawingExplanationProvider = Callable[..., DrawingExplanationPayload]
 
 
+def _parse_json_object_text(value: object) -> dict[str, Any] | None:
+    """尝试把模型返回的 JSON 对象文本解析为字典。
+
+    作用：
+        兼容画像相关 prompt 明确要求 JSON 对象后，普通文本模型返回字符串的情况。
+
+    关键输入输出：
+        输入为任意生成器返回值；若是 JSON 对象字符串则输出 dict，否则返回 None。
+
+    调用场景：
+        `_generate_analysis()` 和 `_generate_profile()` 在保留纯文本回退前调用。
+    """
+
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if stripped.startswith("```"):
+        stripped = stripped.removeprefix("```json").removeprefix("```").strip()
+        stripped = stripped.removesuffix("```").strip()
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _coerce_string_list(value: object) -> list[str]:
+    """把模型返回的列表字段规范化为非空字符串列表。
+
+    作用：
+        避免画像 JSON 中混入空值或非字符串元素导致后续存储字段不稳定。
+
+    关键输入输出：
+        输入为任意对象；输出为去空白后的字符串列表。
+
+    调用场景：
+        解析 `QuestionAnalysis` 与 `LearnerProfile` 的 JSON 文本结果时使用。
+    """
+
+    if not isinstance(value, list):
+        return []
+    return [str(item).strip() for item in value if str(item).strip()]
+
+
 class MaterialServiceProtocol(Protocol):
     """System B 依赖的材料读取服务协议。
 
@@ -578,6 +622,22 @@ class LearnerProfileService:
             )
         if isinstance(generated, QuestionAnalysis):
             return generated
+        parsed_generated = _parse_json_object_text(generated)
+        if parsed_generated is not None:
+            return QuestionAnalysis(
+                question_id=record.question_id,
+                material_key=record.material_key,
+                material_id=record.material_id,
+                material_fingerprint=record.material_fingerprint,
+                status="completed",
+                involved_knowledge_points=_coerce_string_list(
+                    parsed_generated.get("involved_knowledge_points")
+                ),
+                possible_blockers=_coerce_string_list(parsed_generated.get("possible_blockers")),
+                missing_knowledge=_coerce_string_list(parsed_generated.get("missing_knowledge")),
+                suggested_direction=str(parsed_generated.get("suggested_direction") or "").strip(),
+                summary=str(parsed_generated.get("summary") or "").strip(),
+            )
         return QuestionAnalysis(
             question_id=record.question_id,
             material_key=record.material_key,
@@ -602,6 +662,18 @@ class LearnerProfileService:
         if isinstance(generated, LearnerProfile):
             return generated
         first = analyses[0]
+        parsed_generated = _parse_json_object_text(generated)
+        if parsed_generated is not None:
+            return LearnerProfile(
+                material_key=first.material_key,
+                material_id=first.material_id,
+                material_fingerprint=first.material_fingerprint,
+                summary=str(parsed_generated.get("summary") or "").strip(),
+                evidence_question_ids=_coerce_string_list(
+                    parsed_generated.get("evidence_question_ids")
+                )
+                or [analysis.question_id for analysis in analyses],
+            )
         return LearnerProfile(
             material_key=first.material_key,
             material_id=first.material_id,

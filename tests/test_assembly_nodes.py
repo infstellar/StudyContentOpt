@@ -28,6 +28,9 @@ from study_content_opt.domain.models import (
     SlideVisualContentType,
     SubtitleUnit,
 )
+from study_content_opt.prompts.structured_output_examples import (
+    STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER,
+)
 from study_content_opt.system_a.graphs.assembly.composition import (
     CompositionFailureError,
     build_mechanical_sections,
@@ -62,6 +65,7 @@ from study_content_opt.system_a.graphs.assembly.prompts import (
     build_period_summary_prompt,
     build_quiz_strategy_execution_prompt,
     build_raw_material_explanation_prompt,
+    build_raw_material_restatement_prompt,
     build_orchestration_prompt,
     build_strategy_execution_prompt,
     build_within_period_composition_prompt,
@@ -1383,7 +1387,7 @@ def test_period_summary_prompt_includes_json_object_example() -> None:
     assert '"summary"' in prompt
     assert '{\n  "summary":' in prompt
     assert "不要只返回裸摘要文本" in prompt
-    assert "示例只用于说明 JSON 外壳" in prompt
+    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in prompt
 
 
 def test_faq_strategy_prompt_uses_same_provenance_contract() -> None:
@@ -1416,6 +1420,9 @@ def test_faq_strategy_prompt_uses_same_provenance_contract() -> None:
     assert "source_slide_ids" in prompt
     assert "subtitle_id: sub_0001" in prompt
     assert "slide_id: slide_001" in prompt
+    assert '"question"' in prompt
+    assert '"answer"' in prompt
+    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in prompt
 
 
 def test_faq_strategy_limits_fragment_count_in_prompt_and_schema() -> None:
@@ -1508,6 +1515,11 @@ def test_build_within_period_composition_prompt_includes_style_instruction() -> 
     assert "[cite:F0001]" in prompt
     assert "每个自然段至少以一个 cite 结尾" in prompt
     assert "禁止把公式放进 ```markdown```、```tex``` 或其他 fenced code block" in prompt
+    assert '"sections"' in prompt
+    assert '"fused"' in prompt
+    assert '"source_strategy"' in prompt
+    assert '"source_tag"' in prompt
+    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in prompt
 
 
 def test_build_within_period_composition_prompt_preserves_intuitive_explanations() -> None:
@@ -1544,6 +1556,9 @@ def test_build_orchestration_prompt_balances_richness_with_mainline() -> None:
     assert "丰富和多角度" in prompt
     assert "老师的主线" in prompt
     assert "避免把补充内容自动升级为重点" in prompt
+    assert '"period_assignments"' in prompt
+    assert '"global_strategy_names"' in prompt
+    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in prompt
 
 
 def test_sanitize_markdown_text_only_converts_pure_formula_fences() -> None:
@@ -1797,6 +1812,45 @@ def test_build_raw_material_explanation_prompt_requires_subtitle_coverage() -> N
     assert "要么给出解释，要么给出 omission_reason" in prompt
     assert "subtitle_id: sub_0001" in prompt
     assert "解释要平实、清楚。" in prompt
+    assert '"subtitle_coverages"' in prompt
+    assert '"explanation"' in prompt
+    assert '"omission_reason"' in prompt
+    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in prompt
+
+
+def test_build_raw_material_restatement_prompt_includes_subtitle_and_slide_examples() -> None:
+    """原始资料重述 prompt 应同时展示字幕和 PPT coverage 的 JSON 形态。"""
+
+    period = _build_periods()[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(
+                    slide_id="slide_001",
+                    page_index=1,
+                    vlm_summary="第一页摘要",
+                    extracted_text="第一页文字",
+                )
+            ]
+        }
+    )
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    context = build_single_period_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+
+    prompt = build_raw_material_restatement_prompt(context=context)
+
+    assert '"subtitle_coverages"' in prompt
+    assert '"slide_coverages"' in prompt
+    assert '"explanation"' in prompt
+    assert '"omission_reason"' in prompt
+    assert "subtitle_id: sub_0001" in prompt
+    assert "slide_id: slide_001" in prompt
+    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in prompt
 
 
 def test_render_artifacts_writes_raw_material_explanation_layer_and_ignores_it_in_metadata(
@@ -2861,7 +2915,7 @@ def test_llm_quiz_schema_validates_one_card_with_single_choice_questions() -> No
 
 
 def test_quiz_strategy_prompt_includes_schema_example_without_domain_reuse() -> None:
-    """Quiz prompt 应给出 schema 示例，并声明示例主题不可复用。"""
+    """Quiz prompt 应给出 schema 示例，并声明示例内容不可复用。"""
 
     period = _build_periods()[0]
     chunks = [item for item in _build_chunks() if item.period_id == period.period_id]
@@ -2889,8 +2943,10 @@ def test_quiz_strategy_prompt_includes_schema_example_without_domain_reuse() -> 
     assert '"option_id"' in prompt
     assert '"correct_option_id"' in prompt
     assert '"correct_answer"' not in prompt
-    assert "微积分" in prompt
-    assert "不要沿用示例中的微积分主题" in prompt
+    assert "sub_fake_example" in prompt
+    assert "slide_fake_example" in prompt
+    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in prompt
+    assert "不要沿用示例中的主题、内容、id、答案或来源" in prompt
 
 
 def test_quiz_strategy_emits_interactive_payload_without_answer_leakage(

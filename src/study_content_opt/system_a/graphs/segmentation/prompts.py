@@ -10,6 +10,11 @@
 from __future__ import annotations
 
 from study_content_opt.domain.models import BoundaryCandidate, Period, SubtitleUnit
+from study_content_opt.prompts.structured_output_examples import (
+    CHUNK_SEGMENTATION_EXAMPLE,
+    PERIOD_SEGMENTATION_EXAMPLE,
+    render_structured_output_example,
+)
 from study_content_opt.system_a.graphs.segmentation.constants import (
     ALLOWED_CHUNK_TYPES,
     CORE_TEACHING_CHUNK_TYPES,
@@ -112,6 +117,11 @@ def build_period_segmentation_prompt(
 3. title 用中文，尽量简洁。
 4. 如果遇到过短转场，可以并入前后主题，而不是强行单独成段。
 
+{render_structured_output_example(
+    title="结构化输出格式示例",
+    payload=PERIOD_SEGMENTATION_EXAMPLE,
+)}
+
 候选切点：
 {render_candidate_hints(candidates)}
 
@@ -177,6 +187,11 @@ chunk_type 的语义分两层：
 8. 任何 chunk 都不能回头覆盖前面已经覆盖过的 subtitle，也不能跳过中间任何一条 subtitle。
 9. 如果你发现两个相邻片段语义相近，应该把它们切成相邻 chunk 或合并成一个更大的 chunk，而不是输出重叠的时间范围。
 10. 例如：如果上一个 chunk 是 `sub_0085 -> sub_0088`，那么下一个 chunk 只能从 `sub_0089` 开始，绝不能从 `sub_0087` 或 `sub_0088` 重新开始。
+
+{render_structured_output_example(
+    title="结构化输出格式示例",
+    payload=CHUNK_SEGMENTATION_EXAMPLE,
+)}
 
 当前 period：
 - period_id: {period.period_id}

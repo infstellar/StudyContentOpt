@@ -21,10 +21,17 @@ from study_content_opt.course_cache import (
     build_course_cache_key,
 )
 from study_content_opt.domain.models import Period, SlideUnit, SlideVisualContentType
+from study_content_opt.prompts.structured_output_examples import (
+    STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER,
+)
 from study_content_opt.system_a.graphs.slide_processing.nodes import (
     UNDERSTANDING_CACHE_VERSION,
     align_slides_to_periods_or_chunks,
     understand_slides,
+)
+from study_content_opt.system_a.graphs.slide_processing.prompts import (
+    build_slide_alignment_prompt,
+    build_slide_understanding_prompt,
 )
 from study_content_opt.system_a.graphs.slide_processing.schemas import (
     SlideAlignmentItem,
@@ -120,6 +127,60 @@ def test_build_course_cache_key_depends_only_on_input_filenames() -> None:
 
     assert first_key == second_key
     assert third_key != first_key
+
+
+def test_slide_understanding_prompt_includes_structured_output_example(tmp_path: Path) -> None:
+    """slide understanding prompt 应展示单页理解结构化字段。"""
+
+    prompt = build_slide_understanding_prompt(
+        SlideUnit(
+            slide_id="slide_001",
+            page_index=1,
+            source_path=tmp_path / "sample.pdf",
+            extracted_text="Example text",
+        )
+    )
+
+    assert '"vlm_summary"' in prompt
+    assert '"visual_entities"' in prompt
+    assert '"formula_notes"' in prompt
+    assert '"slide_type"' in prompt
+    assert '"visual_content_type"' in prompt
+    assert '"confidence"' in prompt
+    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in prompt
+
+
+def test_slide_alignment_prompt_includes_structured_output_and_empty_examples(
+    tmp_path: Path,
+) -> None:
+    """slide alignment prompt 应展示 alignments 示例和空结果形态。"""
+
+    prompt = build_slide_alignment_prompt(
+        SlideUnit(
+            slide_id="slide_001",
+            page_index=1,
+            source_path=tmp_path / "sample.pdf",
+            extracted_text="Example text",
+        ),
+        [
+            Period(
+                period_id="period_001",
+                start_ts=0.0,
+                end_ts=10.0,
+                title="第一段",
+                teaching_goal="理解概念",
+                boundary_reason="test",
+                confidence=0.9,
+            )
+        ],
+    )
+
+    assert '"alignments"' in prompt
+    assert '"period_id"' in prompt
+    assert '"score"' in prompt
+    assert '"evidence"' in prompt
+    assert '{"alignments": []}' in prompt
+    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in prompt
 
 
 def test_understand_slides_uses_cache(monkeypatch, tmp_path: Path) -> None:

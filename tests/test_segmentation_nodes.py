@@ -13,6 +13,9 @@ import pytest
 
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import Chunk, ChunkType, Period, SubtitleUnit
+from study_content_opt.prompts.structured_output_examples import (
+    STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER,
+)
 from study_content_opt.system_a.graphs.segmentation.heuristics import (
     detect_chunk_type,
     normalize_chunk_type,
@@ -22,6 +25,10 @@ from study_content_opt.system_a.graphs.segmentation.llm_segmentation import (
     resolve_periods_from_llm,
     segment_periods_with_llm,
     segment_single_period_chunks_with_llm,
+)
+from study_content_opt.system_a.graphs.segmentation.prompts import (
+    build_chunk_segmentation_prompt,
+    build_period_segmentation_prompt,
 )
 from study_content_opt.system_a.graphs.segmentation.schemas import (
     LLMChunkItem,
@@ -153,6 +160,36 @@ def test_chunk_type_serializes_as_plain_string_in_json_mode() -> None:
     )
 
     assert chunk.model_dump(mode="json")["chunk_type"] == "example"
+
+
+def test_period_segmentation_prompt_includes_structured_output_example() -> None:
+    """period segmentation prompt 应展示 periods 顶层字段和关键边界字段。"""
+
+    prompt = build_period_segmentation_prompt(_build_subtitles(), [])
+
+    assert '"periods"' in prompt
+    assert '"start_subtitle_id"' in prompt
+    assert '"end_subtitle_id"' in prompt
+    assert '"title"' in prompt
+    assert '"teaching_goal"' in prompt
+    assert '"boundary_reason"' in prompt
+    assert '"confidence"' in prompt
+    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in prompt
+
+
+def test_chunk_segmentation_prompt_includes_structured_output_example() -> None:
+    """chunk segmentation prompt 应展示 chunks 顶层字段和局部摘要字段。"""
+
+    prompt = build_chunk_segmentation_prompt(_build_period(), _build_subtitles(), [])
+
+    assert '"chunks"' in prompt
+    assert '"start_subtitle_id"' in prompt
+    assert '"end_subtitle_id"' in prompt
+    assert '"chunk_type"' in prompt
+    assert '"micro_topic"' in prompt
+    assert '"speaker_intent"' in prompt
+    assert '"summary"' in prompt
+    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in prompt
 
 
 def test_resolve_periods_from_llm_accepts_contiguous_ranges() -> None:

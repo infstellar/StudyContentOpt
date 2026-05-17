@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,13 @@ from study_content_opt.system_b.models import (
     QuestionAnalysis,
     QuestionAnchor,
     QuestionSubmissionRequest,
+)
+from study_content_opt.prompts.structured_output_examples import (
+    STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER,
+)
+from study_content_opt.system_b.prompts import (
+    build_profile_summary_prompt,
+    build_question_analysis_prompt,
 )
 from study_content_opt.system_b.service import LearnerProfileService, compute_material_fingerprint
 from study_content_opt.system_b.storage import SystemBFileStorage
@@ -301,6 +309,109 @@ def test_background_analysis_uses_frozen_snapshot_and_updates_profile(
         )
         is None
     )
+
+
+def test_background_analysis_parses_json_text_outputs(tmp_path: Path) -> None:
+    """默认 LLM 生成 JSON 文本时，应映射到画像结构化字段而不是整段塞进 summary。"""
+
+    material_service = _MutableMaterialService()
+
+    def _answer(record, snapshot, conversation_detail):
+        """返回最小同步回答，避免本测试关注点落到答疑链路。"""
+
+        return "测试回答"
+
+    def _analysis(record, snapshot):
+        """模拟模型按 prompt 示例返回 JSON 对象字符串。"""
+
+        return json.dumps(
+            {
+                "involved_knowledge_points": ["自由度"],
+                "possible_blockers": ["混淆自由度和变量个数"],
+                "missing_knowledge": ["独立变量"],
+                "suggested_direction": "先解释独立变量再解释自由度。",
+                "summary": "用户可能不清楚自由度的判断方式。",
+            },
+            ensure_ascii=False,
+        )
+
+    def _profile(analyses):
+        """模拟画像汇总模型按 prompt 示例返回 JSON 对象字符串。"""
+
+        return json.dumps(
+            {
+                "summary": "用户在 question_json_example 中追问自由度，需要补充独立变量背景。",
+                "evidence_question_ids": [analyses[0].question_id],
+            },
+            ensure_ascii=False,
+        )
+
+    service = LearnerProfileService(
+        material_service=material_service,
+        storage=SystemBFileStorage(tmp_path / "system_b"),
+        answer_generator=_answer,
+        analysis_generator=_analysis,
+        profile_generator=_profile,
+    )
+    result = service.answer_question(
+        QuestionSubmissionRequest(
+            material_key="sample_course",
+            question_text="自由度为什么这样算？",
+            anchor=QuestionAnchor(anchor_type="section", section_id="section_001"),
+        )
+    )
+
+    profile = service.update_profile_for_question(result.question_id)
+
+    analysis = service.storage.get_analysis_for_question(result.question_id)
+    assert analysis.involved_knowledge_points == ["自由度"]
+    assert analysis.possible_blockers == ["混淆自由度和变量个数"]
+    assert analysis.missing_knowledge == ["独立变量"]
+    assert analysis.suggested_direction == "先解释独立变量再解释自由度。"
+    assert analysis.summary == "用户可能不清楚自由度的判断方式。"
+    assert profile.summary.startswith("用户在 question_json_example")
+    assert profile.evidence_question_ids == [result.question_id]
+
+
+def test_system_b_structured_prompts_include_examples(tmp_path: Path) -> None:
+    """System B 分析和画像 prompt 应包含统一 JSON 示例约束。"""
+
+    material_service = _MutableMaterialService()
+    service = _build_service(tmp_path, material_service)
+    result = service.answer_question(
+        QuestionSubmissionRequest(
+            material_key="sample_course",
+            question_text="自由度为什么这样算？",
+            anchor=QuestionAnchor(anchor_type="section", section_id="section_001"),
+        )
+    )
+    analysis_prompt = build_question_analysis_prompt(result.record)
+    profile_prompt = build_profile_summary_prompt(
+        [
+            QuestionAnalysis(
+                question_id=result.question_id,
+                material_key=result.record.material_key,
+                material_id=result.record.material_id,
+                material_fingerprint=result.record.material_fingerprint,
+                status="completed",
+                involved_knowledge_points=["自由度"],
+                possible_blockers=["混淆自由度"],
+                missing_knowledge=["独立变量"],
+                suggested_direction="先解释独立变量。",
+                summary="用户追问自由度。",
+            )
+        ]
+    )
+
+    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in analysis_prompt
+    assert '"involved_knowledge_points"' in analysis_prompt
+    assert '"possible_blockers"' in analysis_prompt
+    assert '"missing_knowledge"' in analysis_prompt
+    assert '"suggested_direction"' in analysis_prompt
+    assert '"summary"' in analysis_prompt
+    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in profile_prompt
+    assert '"summary"' in profile_prompt
+    assert '"evidence_question_ids"' in profile_prompt
 
 
 def test_answer_question_reuses_single_section_conversation_and_keeps_full_history(
