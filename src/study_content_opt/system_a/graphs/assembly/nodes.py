@@ -31,6 +31,7 @@ from study_content_opt.system_a.graphs.assembly.composition import (
 from study_content_opt.system_a.graphs.assembly.context_builders import (
     build_all_periods_context,
     build_chunk_lookup,
+    build_section_planning_context,
     build_single_period_context,
 )
 from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
@@ -346,30 +347,6 @@ def build_raw_material_explanation_layer(
     }
 
 
-def _build_raw_material_explanation_lookup(
-    layer: RawMaterialExplanationLayer | None,
-) -> dict[str, str]:
-    """按 period_id 提取原始资料解释层 companion 文本。
-
-    作用：
-        给 section planner 提供已有解释层语义，避免 planner 直接读取 slide 原始图片。
-
-    关键输入输出：
-        输入为可选解释层；输出为 period_id 到 companion 文本的映射。
-
-    调用场景：
-        `build_period_section_plan()` 构造 planner prompt 时调用。
-    """
-
-    if layer is None:
-        return {}
-    return {
-        item.period_id: item.companion_content or ""
-        for item in layer.periods
-        if item.companion_content
-    }
-
-
 def _normalize_period_section_plan(
     *,
     period: Period,
@@ -482,7 +459,7 @@ def build_period_section_plan(state: GraphState, settings: AppSettings) -> Graph
         同一组 base sections 工作。
 
     关键输入输出：
-        输入为 `content_core`、字幕索引和原始资料解释层；输出为 `period_section_plans`。
+        输入为 `content_core` 和字幕索引；输出为 `period_section_plans`。
 
     调用场景：
         assembly 子图在原始资料解释层之后、策略编排与执行之前调用。
@@ -491,22 +468,16 @@ def build_period_section_plan(state: GraphState, settings: AppSettings) -> Graph
     content_core = state["content_core"]
     subtitle_lookup = {item.subtitle_id: item for item in state.get("subtitle_units", [])}
     chunk_lookup = build_chunk_lookup(content_core.chunks)
-    explanation_lookup = _build_raw_material_explanation_lookup(
-        state.get("raw_material_explanation_layer")
-    )
     issues = list(state.get("validation_issues", []))
     plans: list[PeriodSectionPlan] = []
     for period in content_core.periods:
-        context = build_single_period_context(
+        context = build_section_planning_context(
             period=period,
             chunks=chunk_lookup.get(period.period_id, []),
             subtitle_lookup=subtitle_lookup,
-            include_raw_transcript=True,
-            include_slide_images=False,
         )
         prompt = build_period_section_planning_prompt(
             context=context,
-            raw_material_explanation=explanation_lookup.get(period.period_id, ""),
             style_instruction=settings.llm_writing_style_prompt,
         )
         response = invoke_structured_output_with_cache(

@@ -99,6 +99,58 @@ class ContentBriefs(BaseModel):
     chunk_summaries: list[ChunkBrief] = Field(default_factory=list)
 
 
+class SectionPlanningSubtitleReference(BaseModel):
+    """section planner 可引用字幕候选。
+
+    作用：
+        只暴露 planner 选取 provenance 所需的字幕标识和时间边界，
+        避免把原始字幕正文作为规划层输入。
+
+    调用场景：
+        `SectionPlanningContext` 中按 period 顺序携带，供 section planner
+        在生成 `source_subtitle_ids` 时选择合法来源。
+    """
+
+    subtitle_id: str
+    start_ts: float
+    end_ts: float
+
+
+class SectionPlanningSlideReference(BaseModel):
+    """section planner 可引用 PPT 候选。
+
+    作用：
+        只暴露 planner 选取 provenance 所需的 slide 标识、页码和粗类型，
+        不携带 VLM 摘要、抽取文字或逐页解释内容。
+
+    调用场景：
+        `SectionPlanningContext` 中按 period 关联 slide 顺序携带，
+        供 section planner 在生成 `source_slide_ids` 时选择合法来源。
+    """
+
+    slide_id: str
+    page_index: int
+    slide_type: str = "other"
+
+
+class SectionPlanningContext(BaseModel):
+    """period section planner 专用上下文。
+
+    作用：
+        把 base section planning 与普通策略生成上下文分离，只携带规划所需
+        的 period 元信息、摘要和合法来源候选。
+
+    调用场景：
+        `build_period_section_plan()` 构造 planner prompt 时使用，避免复用
+        `SinglePeriodStrategyContext` 时把原始字幕、课件参考或展示层解释带入。
+    """
+
+    period: Period
+    content_briefs: ContentBriefs
+    subtitle_references: list[SectionPlanningSubtitleReference] = Field(default_factory=list)
+    slide_references: list[SectionPlanningSlideReference] = Field(default_factory=list)
+
+
 class PlannedSection(BaseModel):
     """period 内稳定 base section 规划项。
 

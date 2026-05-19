@@ -17,6 +17,9 @@ from study_content_opt.system_a.graphs.assembly.models import (
     ContentCore,
     PeriodBrief,
     PeriodSectionPlan,
+    SectionPlanningContext,
+    SectionPlanningSlideReference,
+    SectionPlanningSubtitleReference,
     SinglePeriodStrategyContext,
 )
 
@@ -111,6 +114,50 @@ def build_single_period_context(
         subtitle_units=subtitle_units,
         include_slide_images=include_slide_images,
         section_plan=section_plan,
+    )
+
+
+def build_section_planning_context(
+    *,
+    period: Period,
+    chunks: list[Chunk],
+    subtitle_lookup: dict[str, SubtitleUnit],
+) -> SectionPlanningContext:
+    """构造 period section planner 专用上下文。
+
+    作用：
+        为 base section planning 提供最小必要输入，只携带 period 摘要、
+        chunk 摘要和可引用来源候选，避免把策略层原文或展示层解释带入。
+
+    关键输入输出：
+        输入为 period、当前 period 的 chunks 和字幕索引；
+        输出为 `SectionPlanningContext`，其中字幕和 slide 候选仅包含
+        planner 选源所需的稳定标识与轻量定位字段。
+
+    调用场景：
+        `build_period_section_plan()` 在调用 section planner 前使用。
+    """
+
+    return SectionPlanningContext(
+        period=period,
+        content_briefs=build_content_briefs(period, chunks),
+        subtitle_references=[
+            SectionPlanningSubtitleReference(
+                subtitle_id=subtitle_lookup[item_id].subtitle_id,
+                start_ts=subtitle_lookup[item_id].start_ts,
+                end_ts=subtitle_lookup[item_id].end_ts,
+            )
+            for item_id in period.subtitle_ids
+            if item_id in subtitle_lookup
+        ],
+        slide_references=[
+            SectionPlanningSlideReference(
+                slide_id=item.slide_id,
+                page_index=item.page_index,
+                slide_type=item.slide_type,
+            )
+            for item in period.slide_units
+        ],
     )
 
 

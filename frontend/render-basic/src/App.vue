@@ -81,6 +81,24 @@ interface DrawingExplanationComposerState {
   currentDraftEntryId: string | null;
 }
 
+interface QuestionComposerState {
+  anchor: SubmitQuestionPayload["anchor"];
+  conversationId: string | null;
+  conversationLoading: boolean;
+  messages: QuestionConversationMessage[];
+  contextExcerpt: string | null;
+  selectedText: string | null;
+  targetLabel: string;
+  periodLabel: string;
+  sectionLabel: string;
+}
+
+interface SelectionQuestionToolbarState {
+  sectionId: string;
+  selectedText: string;
+  style: Record<string, string>;
+}
+
 const materials = ref<ViewerMaterialSummary[]>([]);
 const currentMaterial = ref<ViewerMaterial | null>(null);
 const selectedMaterialKey = ref<string>("");
@@ -92,19 +110,13 @@ const loading = ref(false);
 const errorMessage = ref("");
 const readerFontSizePx = ref(16);
 const readerFontSizeInput = ref("16");
-const questionComposer = ref<{
-  anchor: SubmitQuestionPayload["anchor"];
-  conversationId: string | null;
-  conversationLoading: boolean;
-  messages: QuestionConversationMessage[];
-  contextExcerpt: string | null;
-  selectedText: string | null;
-  targetLabel: string;
-} | null>(null);
+const questionComposer = ref<QuestionComposerState | null>(null);
 const questionText = ref("");
 const questionSubmitting = ref(false);
 const questionStatusMessage = ref("");
 const questionAnswer = ref("");
+const selectionQuestionToolbar = ref<SelectionQuestionToolbarState | null>(null);
+const isCitationPinnedModalOpen = ref(false);
 const autoTextPolishingEnabled = ref(true);
 const textPolishingStateByKey = ref<Record<string, TextPolishingOverlayState>>({});
 const visibleSectionIds = ref<Record<string, boolean>>({});
@@ -298,6 +310,7 @@ async function loadMaterial(materialKey: string): Promise<void> {
     resetTextPolishingRuntimeState();
     resetDrawingExplanationRuntimeState();
     closeQuestionComposer();
+    closeSelectionQuestionToolbar();
     selectedMaterialKey.value = materialKey;
     activePeriodId.value = material.periods[0]?.period_id ?? "";
     selectedSlideInstanceId.value = material.periods[0]?.slides[0]?.slide_instance_id ?? "";
@@ -316,6 +329,8 @@ async function loadMaterial(materialKey: string): Promise<void> {
  *   用户点击 period 导航时调用。
  */
 function selectPeriod(periodId: string): void {
+  closeSelectionQuestionToolbar();
+  closeQuestionComposer();
   activePeriodId.value = periodId;
   selectedSlideInstanceId.value =
     currentMaterial.value?.periods.find((period) => period.period_id === periodId)?.slides[0]
@@ -399,6 +414,43 @@ function buildContextExcerpt(source: string): string {
 
 /**
  * 作用：
+ *   获取 section 所属 period 的可读标签，用于提问浮层显示上下文。
+ *
+ * 调用场景：
+ *   任意提问入口构造 question composer 时调用。
+ */
+function getSectionPeriodLabel(section: ViewerSection): string {
+  const periodId = section.interaction_context.period_id ?? section.period_id ?? activePeriodId.value;
+  const period = currentMaterial.value?.periods.find((item) => item.period_id === periodId);
+  return period?.title || periodId || "当前 period";
+}
+
+/**
+ * 作用：
+ *   获取 section 的可读标签，优先展示内容类型，回退到 section id。
+ *
+ * 调用场景：
+ *   提问浮层顶部展示上下文和构造 targetLabel 时调用。
+ */
+function getSectionLabel(section: ViewerSection): string {
+  return section.content_type || section.section_id;
+}
+
+/**
+ * 作用：
+ *   统一重置提问输入与提示状态，避免各入口重复维护。
+ *
+ * 调用场景：
+ *   section、cite、历史会话和选区提问入口打开 composer 时调用。
+ */
+function resetQuestionComposerDraft(): void {
+  questionText.value = "";
+  questionStatusMessage.value = "";
+  questionAnswer.value = "";
+}
+
+/**
+ * 作用：
  *   读取当前浏览器选中文本，作为可选问题上下文。
  *
  * 调用场景：
@@ -411,12 +463,136 @@ function getSelectedText(): string | null {
 
 /**
  * 作用：
+ *   清理浏览器当前选区，防止后续按钮入口误继承旧的选中文本。
+ *
+ * 调用场景：
+ *   选区提问冻结上下文后，以及关闭选区工具栏时调用。
+ */
+function clearBrowserSelection(): void {
+  window.getSelection()?.removeAllRanges();
+}
+
+/**
+ * 作用：
+ *   计算选区工具栏的 fixed 定位，保证工具栏尽量贴近选区且不溢出视口。
+ *
+ * 关键输入输出：
+ *   输入为浏览器 Range 矩形；输出为可直接绑定到工具栏的 style。
+ *
+ * 调用场景：
+ *   `updateSelectionQuestionToolbar()` 解析有效正文选区后调用。
+ */
+function buildSelectionToolbarStyle(rect: DOMRect): Record<string, string> {
+  const toolbarWidth = 92;
+  const toolbarHeight = 42;
+  const left = Math.min(
+    Math.max(12, rect.left + rect.width / 2 - toolbarWidth / 2),
+    window.innerWidth - toolbarWidth - 12
+  );
+  const preferredTop = rect.top - toolbarHeight - 8;
+  const top = preferredTop >= 12 ? preferredTop : Math.min(window.innerHeight - toolbarHeight - 12, rect.bottom + 8);
+  return {
+    left: `${left}px`,
+    top: `${Math.max(12, top)}px`,
+  };
+}
+
+/**
+ * 作用：
+ *   判断 DOM 节点是否位于当前 section 正文区域内。
+ *
+ * 调用场景：
+ *   校验 selection 起止点没有跨出 section 正文时调用。
+ */
+function isNodeInsideSectionContent(node: Node, sectionElement: HTMLElement): boolean {
+  const element = node instanceof HTMLElement ? node : node.parentElement;
+  return Boolean(element?.closest(".markdown-content") && sectionElement.contains(element));
+}
+
+/**
+ * 作用：
+ *   判断 cite 固定详情是否仍真实存在，避免组件间关闭动作留下过期状态。
+ *
+ * 调用场景：
+ *   正文选区变化时用于决定是否允许显示选区工具栏。
+ */
+function hasActiveCitationPinnedModal(): boolean {
+  if (!isCitationPinnedModalOpen.value) {
+    return false;
+  }
+  const isModalPresent = Boolean(document.querySelector(".inline-cite-modal-overlay"));
+  if (!isModalPresent) {
+    isCitationPinnedModalOpen.value = false;
+  }
+  return isModalPresent;
+}
+
+/**
+ * 作用：
+ *   从当前浏览器选区解析可提问的 section 与文本，忽略空选区和跨 section 选区。
+ *
+ * 调用场景：
+ *   selectionchange、mouseup 和键盘选择后更新选区工具栏时调用。
+ */
+function updateSelectionQuestionToolbar(): void {
+  if (!currentMaterial.value?.capabilities.question || hasActiveCitationPinnedModal()) {
+    closeSelectionQuestionToolbar(false);
+    return;
+  }
+  const selection = window.getSelection();
+  const selectedText = selection?.toString().trim() ?? "";
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed || !selectedText) {
+    closeSelectionQuestionToolbar(false);
+    return;
+  }
+  const range = selection.getRangeAt(0);
+  const commonNode = range.commonAncestorContainer;
+  const commonElement = commonNode instanceof HTMLElement ? commonNode : commonNode.parentElement;
+  const sectionElement = commonElement?.closest<HTMLElement>("[data-section-id]");
+  if (!sectionElement) {
+    closeSelectionQuestionToolbar(false);
+    return;
+  }
+  const sectionId = sectionElement.dataset.sectionId;
+  if (!sectionId || !isNodeInsideSectionContent(range.startContainer, sectionElement) || !isNodeInsideSectionContent(range.endContainer, sectionElement)) {
+    closeSelectionQuestionToolbar(false);
+    return;
+  }
+  const rect = range.getBoundingClientRect();
+  if (!Number.isFinite(rect.left) || (!rect.width && !rect.height)) {
+    closeSelectionQuestionToolbar(false);
+    return;
+  }
+  selectionQuestionToolbar.value = {
+    sectionId,
+    selectedText,
+    style: buildSelectionToolbarStyle(rect),
+  };
+}
+
+/**
+ * 作用：
+ *   关闭选区工具栏，并可选清理浏览器原生选区。
+ *
+ * 调用场景：
+ *   点击外部、Esc、打开提问面板、切换材料或切换 period 时调用。
+ */
+function closeSelectionQuestionToolbar(shouldClearSelection = true): void {
+  selectionQuestionToolbar.value = null;
+  if (shouldClearSelection) {
+    clearBrowserSelection();
+  }
+}
+
+/**
+ * 作用：
  *   打开 section 级提问面板，并记录 section 交互上下文。
  *
  * 调用场景：
  *   用户点击任意正文 section 的提问按钮时调用。
  */
 function openSectionQuestion(section: ViewerSection): void {
+  const selectedText = getSelectedText();
   questionComposer.value = {
     anchor: {
       anchor_type: "section",
@@ -427,12 +603,12 @@ function openSectionQuestion(section: ViewerSection): void {
     conversationLoading: false,
     messages: [],
     contextExcerpt: buildContextExcerpt(section.content),
-    selectedText: getSelectedText(),
-    targetLabel: section.content_type || section.section_id,
+    selectedText,
+    targetLabel: getSectionLabel(section),
+    periodLabel: getSectionPeriodLabel(section),
+    sectionLabel: getSectionLabel(section),
   };
-  questionText.value = "";
-  questionStatusMessage.value = "";
-  questionAnswer.value = "";
+  resetQuestionComposerDraft();
 }
 
 /**
@@ -454,6 +630,7 @@ function canInvokeDrawingExplanation(): boolean {
  *   用户点击 section 工具栏里的“绘图解释”按钮时调用。
  */
 function openSectionDrawingExplanation(section: ViewerSection): void {
+  const selectedText = getSelectedText();
   drawingExplanationComposerBySectionId.value = {
     [section.section_id]: {
       anchor: {
@@ -462,7 +639,7 @@ function openSectionDrawingExplanation(section: ViewerSection): void {
         section_id: section.interaction_context.section_id,
       },
       drawingInstructions: "",
-      selectedText: getSelectedText(),
+      selectedText,
       submitting: false,
       errorMessage: "",
       currentDraftEntryId: null,
@@ -571,6 +748,8 @@ function updateSectionDrawingExplanationEntry(
  *   MarkdownContent 中的 cite 详情提问按钮触发后调用。
  */
 function openCitationQuestion(section: ViewerSection, source: ViewerCitationSource): void {
+  isCitationPinnedModalOpen.value = false;
+  const selectedText = getSelectedText();
   questionComposer.value = {
     anchor: {
       anchor_type: "fragment",
@@ -583,14 +762,51 @@ function openCitationQuestion(section: ViewerSection, source: ViewerCitationSour
     conversationLoading: false,
     messages: [],
     contextExcerpt: buildContextExcerpt(source.full_text || source.preview_text),
-    selectedText: getSelectedText(),
+    selectedText,
     targetLabel: source.category_label
       ? `${source.category_label} ${source.cite_id}`
       : source.cite_id,
+    periodLabel: getSectionPeriodLabel(section),
+    sectionLabel: getSectionLabel(section),
   };
-  questionText.value = "";
-  questionStatusMessage.value = "";
-  questionAnswer.value = "";
+  resetQuestionComposerDraft();
+}
+
+/**
+ * 作用：
+ *   从选区工具栏打开 section 提问面板，并冻结用户划线时的选中文本。
+ *
+ * 调用场景：
+ *   用户在正文中划线后点击浮动工具栏的“提问”按钮时调用。
+ */
+function openSelectionQuestion(): void {
+  const toolbarState = selectionQuestionToolbar.value;
+  if (!toolbarState) {
+    return;
+  }
+  const section = renderedSections.value.find((item) => item.section_id === toolbarState.sectionId);
+  if (!section) {
+    closeSelectionQuestionToolbar();
+    return;
+  }
+  const selectedText = toolbarState.selectedText;
+  closeSelectionQuestionToolbar();
+  questionComposer.value = {
+    anchor: {
+      anchor_type: "section",
+      period_id: section.interaction_context.period_id,
+      section_id: section.interaction_context.section_id,
+    },
+    conversationId: null,
+    conversationLoading: false,
+    messages: [],
+    contextExcerpt: buildContextExcerpt(section.content),
+    selectedText,
+    targetLabel: getSectionLabel(section),
+    periodLabel: getSectionPeriodLabel(section),
+    sectionLabel: getSectionLabel(section),
+  };
+  resetQuestionComposerDraft();
 }
 
 /**
@@ -614,12 +830,12 @@ async function openSectionConversation(section: ViewerSection): Promise<void> {
     conversationLoading: true,
     messages: [],
     contextExcerpt: buildContextExcerpt(section.content),
-    selectedText: getSelectedText(),
-    targetLabel: section.content_type || section.section_id,
+    selectedText: null,
+    targetLabel: getSectionLabel(section),
+    periodLabel: getSectionPeriodLabel(section),
+    sectionLabel: getSectionLabel(section),
   };
-  questionText.value = "";
-  questionStatusMessage.value = "";
-  questionAnswer.value = "";
+  resetQuestionComposerDraft();
   try {
     const summary = await fetchSectionQuestionConversation(
       currentMaterial.value.material_key,
@@ -1210,6 +1426,8 @@ function handleCitationTextPolishingEnsure(source: ViewerCitationSource): void {
  *   `MarkdownContent` pinned cite modal 首次打开时调用。
  */
 function handleCitationOpened(source: ViewerCitationSource): void {
+  isCitationPinnedModalOpen.value = true;
+  closeSelectionQuestionToolbar(false);
   if (!autoTextPolishingEnabled.value) {
     return;
   }
@@ -1319,6 +1537,54 @@ function bindSectionCardElement(sectionId: string, element: Element | null): voi
     return;
   }
   setSectionVisibility(sectionId, true);
+}
+
+/**
+ * 作用：
+ *   处理全局鼠标按下事件，负责收起选区工具栏和浮动提问面板。
+ *
+ * 调用场景：
+ *   组件挂载后注册，用户点击浮层外部时触发。
+ */
+function handleGlobalMouseDown(event: MouseEvent): void {
+  const target = event.target;
+  if (!(target instanceof Node)) {
+    return;
+  }
+  const targetElement = target instanceof HTMLElement ? target : target.parentElement;
+  if (targetElement?.closest("[data-selection-question-toolbar='true']")) {
+    return;
+  }
+  if (targetElement?.closest("[data-floating-question-panel='true']")) {
+    return;
+  }
+  isCitationPinnedModalOpen.value = Boolean(document.querySelector(".inline-cite-modal-overlay"));
+  if (selectionQuestionToolbar.value) {
+    closeSelectionQuestionToolbar(false);
+  }
+  if (questionComposer.value) {
+    closeQuestionComposer();
+  }
+}
+
+/**
+ * 作用：
+ *   处理全局键盘快捷键，Esc 可关闭当前选区工具栏或提问浮层。
+ *
+ * 调用场景：
+ *   组件挂载后注册为全局 keydown 监听器。
+ */
+function handleGlobalKeyDown(event: KeyboardEvent): void {
+  if (event.key !== "Escape") {
+    return;
+  }
+  if (selectionQuestionToolbar.value) {
+    closeSelectionQuestionToolbar();
+    return;
+  }
+  if (questionComposer.value) {
+    closeQuestionComposer();
+  }
 }
 
 /**
@@ -1708,6 +1974,11 @@ onMounted(() => {
   const savedReaderFontSize = window.localStorage.getItem("viewer-reader-font-size");
   applyReaderFontSize(savedReaderFontSize);
   syncReaderTypographyVariablesToDocument(readerTypographyVariables.value);
+  document.addEventListener("selectionchange", updateSelectionQuestionToolbar);
+  document.addEventListener("mousedown", handleGlobalMouseDown);
+  document.addEventListener("keydown", handleGlobalKeyDown);
+  window.addEventListener("scroll", updateSelectionQuestionToolbar, true);
+  window.addEventListener("resize", updateSelectionQuestionToolbar);
   if ("IntersectionObserver" in window) {
     sectionVisibilityObserver = new IntersectionObserver(
       (entries) => {
@@ -1734,6 +2005,11 @@ onMounted(() => {
 onUnmounted(() => {
   sectionVisibilityObserver?.disconnect();
   sectionVisibilityObserver = null;
+  document.removeEventListener("selectionchange", updateSelectionQuestionToolbar);
+  document.removeEventListener("mousedown", handleGlobalMouseDown);
+  document.removeEventListener("keydown", handleGlobalKeyDown);
+  window.removeEventListener("scroll", updateSelectionQuestionToolbar, true);
+  window.removeEventListener("resize", updateSelectionQuestionToolbar);
   syncReaderTypographyVariablesToDocument(null);
 });
 
@@ -2437,54 +2713,6 @@ watch(
     </main>
 
     <aside class="right-panel">
-      <div v-if="questionComposer" class="panel-block question-panel">
-        <div class="panel-header">
-          <p class="panel-label">Question</p>
-          <button class="panel-toggle" @click="closeQuestionComposer">关闭</button>
-        </div>
-        <p class="question-target">{{ questionComposer.targetLabel }}</p>
-        <p
-          v-if="questionComposer.conversationLoading"
-          class="question-status"
-        >
-          正在读取历史会话…
-        </p>
-        <div
-          v-else-if="questionComposer.messages.length > 0"
-          class="question-thread"
-          data-testid="question-thread"
-        >
-          <div
-            v-for="message in questionComposer.messages"
-            :key="message.message_id"
-            class="question-message"
-            :class="`question-message-${message.role}`"
-          >
-            <p class="question-message-role">
-              {{ message.role === "user" ? "你" : "助手" }}
-            </p>
-            <p class="question-message-content">{{ message.content }}</p>
-          </div>
-        </div>
-        <textarea
-          v-model="questionText"
-          class="question-textarea"
-          data-testid="question-textarea"
-          rows="4"
-        ></textarea>
-        <button
-          type="button"
-          class="question-submit-button"
-          data-testid="question-submit-button"
-          :disabled="questionSubmitting"
-          @click="submitActiveQuestion"
-        >
-          {{ questionSubmitting ? "提交中" : "提交" }}
-        </button>
-        <p v-if="questionStatusMessage" class="question-status">{{ questionStatusMessage }}</p>
-        <p v-if="questionAnswer" class="question-answer">{{ questionAnswer }}</p>
-      </div>
-
       <div v-if="activePeriod" class="panel-block">
         <p class="panel-label">Period Summary</p>
         <div class="period-summary-block">
@@ -2601,4 +2829,84 @@ watch(
       </div>
     </div>
   </div>
+  <Teleport to="body">
+    <div
+      v-if="selectionQuestionToolbar"
+      class="selection-question-toolbar"
+      data-selection-question-toolbar="true"
+      :style="selectionQuestionToolbar.style"
+    >
+      <button
+        type="button"
+        class="selection-question-button"
+        data-testid="selection-question-button"
+        @click="openSelectionQuestion"
+      >
+        提问
+      </button>
+    </div>
+    <div
+      v-if="questionComposer"
+      class="floating-question-panel question-panel"
+      data-floating-question-panel="true"
+      data-testid="floating-question-panel"
+      role="dialog"
+      aria-modal="false"
+    >
+      <div class="panel-header">
+        <p class="panel-label">Question</p>
+        <button class="panel-toggle" @click="closeQuestionComposer">关闭</button>
+      </div>
+      <div class="question-context">
+        <p class="question-target">{{ questionComposer.targetLabel }}</p>
+        <p class="question-context-line">
+          <span>{{ questionComposer.periodLabel }}</span>
+          <span>{{ questionComposer.sectionLabel }}</span>
+        </p>
+        <p v-if="questionComposer.selectedText" class="question-selected-text">
+          {{ questionComposer.selectedText }}
+        </p>
+      </div>
+      <p
+        v-if="questionComposer.conversationLoading"
+        class="question-status"
+      >
+        正在读取历史会话…
+      </p>
+      <div
+        v-else-if="questionComposer.messages.length > 0"
+        class="question-thread"
+        data-testid="question-thread"
+      >
+        <div
+          v-for="message in questionComposer.messages"
+          :key="message.message_id"
+          class="question-message"
+          :class="`question-message-${message.role}`"
+        >
+          <p class="question-message-role">
+            {{ message.role === "user" ? "你" : "助手" }}
+          </p>
+          <p class="question-message-content">{{ message.content }}</p>
+        </div>
+      </div>
+      <textarea
+        v-model="questionText"
+        class="question-textarea"
+        data-testid="question-textarea"
+        rows="4"
+      ></textarea>
+      <button
+        type="button"
+        class="question-submit-button"
+        data-testid="question-submit-button"
+        :disabled="questionSubmitting"
+        @click="submitActiveQuestion"
+      >
+        {{ questionSubmitting ? "提交中" : "提交" }}
+      </button>
+      <p v-if="questionStatusMessage" class="question-status">{{ questionStatusMessage }}</p>
+      <p v-if="questionAnswer" class="question-answer">{{ questionAnswer }}</p>
+    </div>
+  </Teleport>
 </template>

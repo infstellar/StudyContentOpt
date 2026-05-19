@@ -46,4 +46,38 @@ describe("SlideTextContent", () => {
     expect(wrapper.html()).toContain("<code");
     expect(wrapper.html()).toContain("print('slide code')");
   });
+
+  it("会兼容 slide 文本中未加定界符的 TeX 公式和转义换行", async () => {
+    const wrapper = mount(SlideTextContent, {
+      props: {
+        content:
+          String.raw`基波角频率 \u03c9_0=2\pi/T\n谱线位于 k\omega_0，包络为 X(\omega)=\tau \operatorname{sinc}(\omega\tau/2)。`,
+      },
+    });
+
+    await vi.dynamicImportSettled();
+
+    expect(wrapper.html()).toContain("\\(");
+    expect(wrapper.html()).toContain("\\omega_0=2\\pi/T");
+    expect(wrapper.html()).toContain("<br>");
+    expect(wrapper.text()).not.toContain(String.raw`\n`);
+    expect(wrapper.html()).not.toContain("\\u03c9");
+  });
+
+  it("会修复只有起始定界符的历史行内公式", async () => {
+    const wrapper = mount(SlideTextContent, {
+      props: {
+        content:
+          String.raw`频率响应\(H(e^{j\omega}))对\(\omega)是以\(2\pi)为周期，\(\omega+2k\pi)等效。`,
+      },
+    });
+
+    await vi.dynamicImportSettled();
+
+    expect(wrapper.html()).toContain("\\(H(e^{j\\omega})\\)");
+    expect(wrapper.html()).toContain("\\(\\omega\\)");
+    expect(wrapper.html()).toContain("\\(2\\pi\\)");
+    expect(wrapper.html()).not.toContain("\\(H(e^{j\\omega}))对");
+    expect(wrapper.html()).not.toContain("\\(\\omega)是");
+  });
 });

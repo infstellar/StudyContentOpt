@@ -6,8 +6,9 @@
  *   前端调整 `App.vue` 中的 slide 展示逻辑后，通过 vitest 运行本文件做回归验证。
  */
 
-import { flushPromises, mount } from "@vue/test-utils";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { enableAutoUnmount, flushPromises, mount } from "@vue/test-utils";
+import { nextTick } from "vue";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,6 +49,8 @@ vi.mock("./api", () => ({
 vi.mock("./composables/useMathJax", () => ({
   typesetElement: typesetElementMock,
 }));
+
+enableAutoUnmount(afterEach);
 
 type IntersectionCallback = (
   entries: Array<Pick<IntersectionObserverEntry, "isIntersecting" | "target">>
@@ -97,6 +100,104 @@ function triggerSectionVisibility(sectionId: string, isIntersecting: boolean): v
   for (const observer of MockIntersectionObserver.instances) {
     observer.triggerBySectionId(sectionId, isIntersecting);
   }
+}
+
+/**
+ * 作用：
+ *   在 jsdom 中模拟一次正文选区，补齐 Range 定位能力以触发选区工具栏逻辑。
+ *
+ * 调用场景：
+ *   App 级选区提问交互测试需要绕过真实浏览器拖拽选择时复用。
+ */
+function mockReadingSelection(options: {
+  selectedText: string;
+  anchorElement: Element;
+  rect?: Partial<DOMRect>;
+}): () => void {
+  const rect = {
+    left: 120,
+    top: 180,
+    right: 240,
+    bottom: 206,
+    width: 120,
+    height: 26,
+    x: 120,
+    y: 180,
+    toJSON: () => ({}),
+    ...options.rect,
+  } as DOMRect;
+  const range = {
+    collapsed: false,
+    commonAncestorContainer: options.anchorElement,
+    startContainer: options.anchorElement,
+    endContainer: options.anchorElement,
+    getBoundingClientRect: vi.fn(() => rect),
+  } as unknown as Range;
+  const selection = {
+    rangeCount: 1,
+    isCollapsed: false,
+    toString: vi.fn(() => options.selectedText),
+    getRangeAt: vi.fn(() => range),
+    removeAllRanges: vi.fn(),
+  } as unknown as Selection;
+  const spy = vi.spyOn(window, "getSelection").mockReturnValue(selection);
+  return () => spy.mockRestore();
+}
+
+/**
+ * 作用：
+ *   读取浮动提问面板中的 textarea，适配面板脱离 Vue wrapper 常规查询范围的实现。
+ *
+ * 调用场景：
+ *   App 提问入口测试需要输入问题文本时复用。
+ */
+function getQuestionTextarea(container: ParentNode): HTMLTextAreaElement {
+  const textarea = container.querySelector(
+    "[data-testid='question-textarea']"
+  ) as HTMLTextAreaElement | null;
+  expect(textarea).not.toBeNull();
+  return textarea!;
+}
+
+/**
+ * 作用：
+ *   读取浮动提问面板中的提交按钮。
+ *
+ * 调用场景：
+ *   App 提问入口测试需要触发提交时复用。
+ */
+function getQuestionSubmitButton(container: ParentNode): HTMLButtonElement {
+  const button = container.querySelector(
+    "[data-testid='question-submit-button']"
+  ) as HTMLButtonElement | null;
+  expect(button).not.toBeNull();
+  return button!;
+}
+
+/**
+ * 作用：
+ *   在脱离 wrapper 的浮动提问面板中写入文本。
+ *
+ * 调用场景：
+ *   section、cite、选区和历史会话提问测试复用。
+ */
+function setFloatingQuestionText(container: ParentNode, value: string): void {
+  const textarea = getQuestionTextarea(container);
+  textarea.value = value;
+  textarea.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+/**
+ * 作用：
+ *   读取 Teleport 到 body 的选区提问按钮。
+ *
+ * 调用场景：
+ *   选区工具栏测试需要断言真实浮层位置时复用。
+ */
+function getSelectionQuestionButton(): HTMLButtonElement | null {
+  return document.body.querySelector(
+    "[data-testid='selection-question-button']"
+  ) as HTMLButtonElement | null;
 }
 
 /**
@@ -377,6 +478,7 @@ function buildDrawingExplanationResponse(payload: {
 
 describe("App slide rendering", () => {
   beforeEach(() => {
+    vi.restoreAllMocks();
     MockIntersectionObserver.instances = [];
     vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
     fetchMaterialSummariesMock.mockResolvedValue([
@@ -441,6 +543,7 @@ describe("App slide rendering", () => {
     typesetElementMock.mockClear();
     submitQuestionMock.mockReset();
     document.body.innerHTML = "";
+    window.getSelection()?.removeAllRanges();
     submitQuestionMock.mockResolvedValue({
       conversation_id: "conversation_001",
       question_id: "question_001",
@@ -650,6 +753,15 @@ describe("App slide rendering", () => {
     expect(Number(previewOverlayMatch?.[1])).toBeGreaterThan(Number(citeOverlayMatch?.[1]));
   });
 
+  it("默认不显示常驻提问面板", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    expect(wrapper.find("[data-testid='question-textarea']").exists()).toBe(false);
+    expect(document.body.querySelector("[data-testid='floating-question-panel']")).toBeNull();
+  });
+
   it("从 section 提问入口提交 section payload", async () => {
     const wrapper = mount(App);
 
@@ -657,8 +769,8 @@ describe("App slide rendering", () => {
 
     await wrapper.find("[data-testid='section-question-button']").trigger("click");
     await flushPromises();
-    await wrapper.find("[data-testid='question-textarea']").setValue("这里为什么这样定义？");
-    await wrapper.find("[data-testid='question-submit-button']").trigger("click");
+    setFloatingQuestionText(document.body, "这里为什么这样定义？");
+    getQuestionSubmitButton(document.body).click();
     await flushPromises();
 
     expect(submitQuestionMock).toHaveBeenCalledWith({
@@ -673,7 +785,150 @@ describe("App slide rendering", () => {
       selected_text: null,
       context_excerpt: "正文",
     });
-    expect(wrapper.text()).toContain("这是本次问题的回答。");
+    expect(document.body.textContent).toContain("这是本次问题的回答。");
+  });
+
+  it("选中 section 正文后显示工具栏，并打开带上下文的浮动提问面板", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    const markdownElement = wrapper.get(".section-card[data-section-id='section_001'] .markdown-content")
+      .element;
+    const restoreSelection = mockReadingSelection({
+      selectedText: "正文",
+      anchorElement: markdownElement,
+    });
+    document.dispatchEvent(new Event("selectionchange"));
+    await nextTick();
+    await flushPromises();
+
+    const toolbarButton = getSelectionQuestionButton();
+    expect(toolbarButton).not.toBeNull();
+    toolbarButton?.click();
+    await flushPromises();
+
+    const floatingPanel = document.body.querySelector(
+      "[data-testid='floating-question-panel']"
+    ) as HTMLElement | null;
+    expect(floatingPanel).not.toBeNull();
+    expect(floatingPanel?.textContent).toContain("Period 1");
+    expect(floatingPanel?.textContent).toContain("正文讲解");
+    expect(floatingPanel?.textContent).toContain("正文");
+
+    restoreSelection();
+  });
+
+  it("从选区提问入口提交 section payload，并携带冻结的 selected_text", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    const markdownElement = wrapper.get(".section-card[data-section-id='section_001'] .markdown-content")
+      .element;
+    const restoreSelection = mockReadingSelection({
+      selectedText: "正文",
+      anchorElement: markdownElement,
+    });
+    document.dispatchEvent(new Event("selectionchange"));
+    await nextTick();
+    await flushPromises();
+
+    const toolbarButton = getSelectionQuestionButton();
+    toolbarButton?.click();
+    await flushPromises();
+
+    setFloatingQuestionText(document.body, "这里为什么这样定义？");
+    getQuestionSubmitButton(document.body).click();
+    await flushPromises();
+
+    expect(submitQuestionMock).toHaveBeenCalledWith({
+      material_key: "sample-course",
+      question_text: "这里为什么这样定义？",
+      conversation_id: null,
+      anchor: {
+        anchor_type: "section",
+        period_id: "period_001",
+        section_id: "section_001",
+      },
+      selected_text: "正文",
+      context_excerpt: "正文",
+    });
+
+    restoreSelection();
+  });
+
+  it("空选区或跨 section 选区不会显示选区工具栏", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    const markdownElement = wrapper.get(".section-card[data-section-id='section_001'] .markdown-content")
+      .element;
+    const restoreEmptySelection = mockReadingSelection({
+      selectedText: "   ",
+      anchorElement: markdownElement,
+    });
+    document.dispatchEvent(new Event("selectionchange"));
+    await nextTick();
+    await flushPromises();
+    expect(getSelectionQuestionButton()).toBeNull();
+    restoreEmptySelection();
+
+    const outsideElement = wrapper.get(".hero").element;
+    const restoreOutsideSelection = mockReadingSelection({
+      selectedText: "跨区域文本",
+      anchorElement: outsideElement,
+    });
+    document.dispatchEvent(new Event("selectionchange"));
+    await nextTick();
+    await flushPromises();
+    expect(getSelectionQuestionButton()).toBeNull();
+    restoreOutsideSelection();
+  });
+
+  it("cite 固定详情打开时不会继续显示选区工具栏", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    await wrapper.find("[data-cite-token='true']").trigger("click");
+    await flushPromises();
+
+    const markdownElement = wrapper.get(".section-card[data-section-id='section_001'] .markdown-content")
+      .element;
+    const restoreSelection = mockReadingSelection({
+      selectedText: "正文",
+      anchorElement: markdownElement,
+    });
+    document.dispatchEvent(new Event("selectionchange"));
+    await nextTick();
+    await flushPromises();
+
+    expect(getSelectionQuestionButton()).toBeNull();
+    restoreSelection();
+  });
+
+  it("选区逻辑不会向 Markdown 或 MathJax 正文插入包装节点", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    const markdownWrapper = wrapper.get(
+      ".section-card[data-section-id='section_001'] .markdown-content"
+    );
+    const htmlBeforeSelection = markdownWrapper.html();
+    const restoreSelection = mockReadingSelection({
+      selectedText: "x^2 + y^2",
+      anchorElement: markdownWrapper.element,
+    });
+
+    document.dispatchEvent(new Event("selectionchange"));
+    await nextTick();
+    await flushPromises();
+
+    expect(markdownWrapper.html()).toBe(htmlBeforeSelection);
+    restoreSelection();
   });
 
   it("从 cite 详情提问入口提交 fragment payload", async () => {
@@ -690,8 +945,8 @@ describe("App slide rendering", () => {
     citationButton?.click();
     await flushPromises();
 
-    await wrapper.find("[data-testid='question-textarea']").setValue("这个来源是什么意思？");
-    await wrapper.find("[data-testid='question-submit-button']").trigger("click");
+    setFloatingQuestionText(document.body, "这个来源是什么意思？");
+    getQuestionSubmitButton(document.body).click();
     await flushPromises();
 
     expect(submitQuestionMock).toHaveBeenCalledWith({
@@ -737,8 +992,8 @@ describe("App slide rendering", () => {
       "section_001"
     );
     expect(fetchQuestionConversationDetailMock).toHaveBeenCalledWith("conversation_001");
-    expect(wrapper.text()).toContain("历史问题");
-    expect(wrapper.text()).toContain("历史回答");
+    expect(document.body.textContent).toContain("历史问题");
+    expect(document.body.textContent).toContain("历史回答");
   });
 
   it("继续追问时会携带 conversation_id 并把新回答追加到消息流", async () => {
@@ -762,8 +1017,8 @@ describe("App slide rendering", () => {
 
     await wrapper.find("[data-testid='section-conversation-button']").trigger("click");
     await flushPromises();
-    await wrapper.find("[data-testid='question-textarea']").setValue("继续问一个例子");
-    await wrapper.find("[data-testid='question-submit-button']").trigger("click");
+    setFloatingQuestionText(document.body, "继续问一个例子");
+    getQuestionSubmitButton(document.body).click();
     await flushPromises();
 
     expect(submitQuestionMock).toHaveBeenLastCalledWith({
@@ -778,8 +1033,8 @@ describe("App slide rendering", () => {
       selected_text: null,
       context_excerpt: "正文",
     });
-    expect(wrapper.text()).toContain("继续问一个例子");
-    expect(wrapper.text()).toContain("这是本次问题的回答。");
+    expect(document.body.textContent).toContain("继续问一个例子");
+    expect(document.body.textContent).toContain("这是本次问题的回答。");
   });
 
   it("会为 section 提供润色入口，并允许在原文和润色版之间切换", async () => {

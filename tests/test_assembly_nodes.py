@@ -34,9 +34,13 @@ from study_content_opt.prompts.structured_output_examples import (
 from study_content_opt.system_a.graphs.assembly.composition import (
     CompositionFailureError,
     build_mechanical_sections,
+    compose_section_contributions_with_llm,
     compose_within_period_fragments_with_llm,
 )
-from study_content_opt.system_a.graphs.assembly.context_builders import build_single_period_context
+from study_content_opt.system_a.graphs.assembly.context_builders import (
+    build_section_planning_context,
+    build_single_period_context,
+)
 from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
     sanitize_markdown_text,
 )
@@ -67,10 +71,12 @@ from study_content_opt.system_a.graphs.assembly.nodes import (
 from study_content_opt.system_a.graphs.assembly.orchestration import normalize_strategy_plan
 from study_content_opt.system_a.graphs.assembly.prompts import (
     build_orchestration_prompt,
+    build_period_section_planning_prompt,
     build_period_summary_prompt,
     build_quiz_strategy_execution_prompt,
     build_raw_material_explanation_prompt,
     build_raw_material_restatement_prompt,
+    build_section_composition_prompt,
     build_strategy_execution_prompt,
     build_within_period_composition_prompt,
 )
@@ -545,6 +551,128 @@ def test_build_single_period_context_can_include_raw_transcript() -> None:
     assert context.raw_transcript == "First part introduction. First part detail."
     assert [item.subtitle_id for item in context.subtitle_units] == ["sub_0001", "sub_0002"]
     assert context.include_slide_images is True
+
+
+def test_build_section_planning_context_uses_minimal_inputs() -> None:
+    """section planning 上下文应只携带规划必要信息和可引用来源边界。"""
+
+    period = _build_periods()[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(slide_id="slide_001", page_index=1, vlm_summary="第一页摘要。")
+            ]
+        }
+    )
+    context = build_section_planning_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup={item.subtitle_id: item for item in _build_subtitles()},
+    )
+
+    assert context.period.period_id == "period_001"
+    assert context.content_briefs.period_summary == period.title
+    assert [item.subtitle_id for item in context.subtitle_references] == [
+        "sub_0001",
+        "sub_0002",
+    ]
+    assert [item.slide_id for item in context.slide_references] == ["slide_001"]
+    assert not hasattr(context, "raw_transcript")
+    assert not hasattr(context, "section_plan")
+
+
+def test_period_section_planning_prompt_excludes_display_context() -> None:
+    """section planner prompt 不应包含展示层解释、课件参考或原始字幕拼接块。"""
+
+    period = _build_periods()[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(
+                    slide_id="slide_001",
+                    page_index=1,
+                    vlm_summary="第一页摘要。",
+                    extracted_text="第一页抽取文字。",
+                )
+            ]
+        }
+    )
+    context = build_section_planning_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup={item.subtitle_id: item for item in _build_subtitles()},
+    )
+
+    prompt = build_period_section_planning_prompt(context=context)
+
+    assert "subtitle_id: sub_0001" in prompt
+    assert "slide_id: slide_001" in prompt
+    assert "source_subtitle_ids" in prompt
+    assert "source_slide_ids" in prompt
+    assert "## 原始资料解释层" not in prompt
+    assert "课件参考：" not in prompt
+    assert "原始字幕：" not in prompt
+    assert "First part introduction. First part detail." not in prompt
+    assert "第一页摘要。" not in prompt
+    assert "第一页抽取文字。" not in prompt
+
+
+def test_build_period_section_plan_does_not_inject_raw_material_explanation(
+    monkeypatch,
+) -> None:
+    """section plan 节点不应把原始资料解释层 companion 注入 planner prompt。"""
+
+    captured_prompt = ""
+    period = _build_periods()[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(slide_id="slide_001", page_index=1, vlm_summary="第一页摘要。")
+            ]
+        }
+    )
+
+    def _fake_invoke(**kwargs):
+        nonlocal captured_prompt
+        captured_prompt = kwargs["invoke_input"]
+        return LLMPeriodSectionPlanResponse(
+            sections=[
+                {
+                    "period_id": "period_001",
+                    "order": 1,
+                    "title": "概念导入",
+                    "learning_goal": "理解本段的核心概念入口。",
+                    "section_role": "orientation",
+                    "source_subtitle_ids": ["sub_0001"],
+                    "source_slide_ids": ["slide_001"],
+                    "boundary_rationale": "先建立学习目标，再进入后续解释。",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    build_period_section_plan(
+        {
+            "content_core": ContentCore(periods=[period], chunks=_build_chunks()[:1]),
+            "subtitle_units": _build_subtitles()[:2],
+            "raw_material_explanation_layer": RawMaterialExplanationLayer(
+                periods=[
+                    RawMaterialPeriodExplanation(
+                        period_id="period_001",
+                        companion_content="### 原始资料解释\n\n这里是给用户看的解释。",
+                    )
+                ]
+            ),
+            "validation_issues": [],
+        },
+        AppSettings(llm_model="test-model", llm_cache_enabled=False),
+    )
+
+    assert "这里是给用户看的解释" not in captured_prompt
+    assert "## 原始资料解释层" not in captured_prompt
+    assert "subtitle_id: sub_0001" in captured_prompt
+    assert "slide_id: slide_001" in captured_prompt
 
 
 def test_build_raw_material_explanation_layer_builds_subtitle_units_and_companion_markdown(
@@ -1836,6 +1964,101 @@ def test_build_within_period_composition_prompt_preserves_intuitive_explanations
     assert "直观解释片段不能只被压缩成公式讲解" in prompt
     assert "至少保留一个可见的直观图景、心理模型、物理画面或合理类比" in prompt
     assert "如果输入包含 `strategy_name: intuitive_explanation`" in prompt
+
+
+def test_build_section_composition_prompt_requires_information_point_preservation() -> None:
+    """section 润色 prompt 应要求保留所有独立信息点，只允许去重。"""
+
+    prompt = build_section_composition_prompt(
+        period_id="period_001",
+        period_title="第一段",
+        planned_section_text="- section_id: section_period_001_001",
+        contribution_text="- cite_id: F0001\n  content:\n解释 A",
+        integration_hint_text="- 保持主线",
+        style_instruction="保持口语化。",
+    )
+
+    assert "润色器不是摘要器" in prompt
+    assert "每个 contribution 的独立信息点都必须在最终正文中可见" in prompt
+    assert "只允许删除重复或近重复表达" in prompt
+    assert "禁止把多个具体信息点压缩成一句泛泛总结" in prompt
+    assert "每个输入 contribution 对应的 cite id 都必须至少出现一次" in prompt
+    assert "保持口语化。" in prompt
+
+
+def test_compose_section_contributions_warns_when_input_cite_is_not_covered(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """section 润色缺少输入 cite 覆盖时应记录告警但不中断流程。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    planned_section = PlannedSection(
+        section_id="section_period_001_001",
+        period_id=period.period_id,
+        order=1,
+        title="第一锚点",
+        learning_goal="理解第一步。",
+        section_role="exposition",
+        source_subtitle_ids=["sub_0001", "sub_0002"],
+        boundary_rationale="第一步展开主体解释。",
+    )
+    contributions = [
+        SectionContribution(
+            contribution_id="C0001",
+            period_id=period.period_id,
+            section_id=planned_section.section_id,
+            strategy_name="statement",
+            contribution_role="mainline",
+            content="第一段贡献。",
+            source_fragment_ids=["F0001"],
+        ),
+        SectionContribution(
+            contribution_id="C0002",
+            period_id=period.period_id,
+            section_id=planned_section.section_id,
+            strategy_name="intuitive_explanation",
+            contribution_role="supplement",
+            content="第二段贡献有独立直观图景。",
+            source_fragment_ids=["F0002"],
+        ),
+    ]
+    issues: list[str] = []
+
+    def _fake_invoke(**kwargs):
+        """模拟 LLM-B 漏掉一个输入 cite 的输出。"""
+
+        return LLMComposedSectionResponse(
+            sections=[
+                {
+                    "content": "### 第一锚点\n\n只保留第一段贡献。[cite:F0001]",
+                    "content_type": "正文",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.composition.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    section = compose_section_contributions_with_llm(
+        period=period,
+        planned_section=planned_section,
+        contributions=contributions,
+        registry=build_default_strategy_registry(settings),
+        settings=settings,
+        issues=issues,
+    )
+
+    assert section.source_fragment_ids == ["F0001"]
+    assert any(
+        "Section composition did not cite all input fragments" in item
+        and "section_period_001_001" in item
+        and "F0002" in item
+        for item in issues
+    )
 
 
 def test_build_orchestration_prompt_balances_richness_with_mainline() -> None:

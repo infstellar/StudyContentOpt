@@ -25,6 +25,7 @@ from study_content_opt.system_a.graphs.assembly.models import (
     AllPeriodsStrategyContext,
     PeriodBrief,
     PeriodSectionPlan,
+    SectionPlanningContext,
     SinglePeriodStrategyContext,
     StrategyFragment,
 )
@@ -263,6 +264,44 @@ def render_fragment_provenance_reference_block(context: SinglePeriodStrategyCont
 
 ## 可引用 PPT 列表
 {render_slide_units_for_reference(context.period.slide_units)}
+    """.strip()
+
+
+def render_section_planning_reference_block(context: SectionPlanningContext) -> str:
+    """渲染 section planner 可引用来源边界。
+
+    作用：
+        只展示 planner 选择 `source_subtitle_ids` 与 `source_slide_ids` 所需的
+        稳定标识和轻量定位信息，避免把原始字幕正文或 PPT 逐页语义重复带入。
+
+    关键输入输出：
+        输入为 `SectionPlanningContext`；输出为可直接拼入 planner prompt 的
+        可引用来源列表。
+
+    调用场景：
+        `build_period_section_planning_prompt()` 构造 base section plan prompt 时使用。
+    """
+
+    subtitle_lines = "\n".join(
+        (
+            f"- subtitle_id: {item.subtitle_id} | "
+            f"time: {_format_timestamp(item.start_ts)}-{_format_timestamp(item.end_ts)}"
+        )
+        for item in context.subtitle_references
+    )
+    slide_lines = "\n".join(
+        (
+            f"- slide_id: {item.slide_id} | "
+            f"page_index: {item.page_index} | slide_type: {item.slide_type}"
+        )
+        for item in context.slide_references
+    )
+    return f"""
+## 可引用字幕列表
+{subtitle_lines or "无可引用字幕。"}
+
+## 可引用 PPT 列表
+{slide_lines or "无可引用 PPT 页。"}
 """.strip()
 
 
@@ -632,8 +671,7 @@ def build_raw_material_explanation_prompt(
 
 def build_period_section_planning_prompt(
     *,
-    context: SinglePeriodStrategyContext,
-    raw_material_explanation: str = "",
+    context: SectionPlanningContext,
     style_instruction: str = "",
 ) -> str:
     """构造 period section plan 生成 prompt。
@@ -643,17 +681,21 @@ def build_period_section_planning_prompt(
         并明确来源范围和划分依据。
 
     关键输入输出：
-        输入为单 period 上下文、原始资料解释层摘要和文风要求；
-        输出为送入结构化模型的 prompt 字符串。
+        输入为 section planner 专用上下文和文风要求；输出为送入结构化模型的
+        prompt 字符串。
 
     调用场景：
         `build_period_section_plan()` 节点逐个 period 调用。
     """
 
     writing_style_block = render_writing_style_requirements(style_instruction)
-    context_block = render_single_period_context(context)
-    provenance_reference_block = render_fragment_provenance_reference_block(context)
-    explanation_block = raw_material_explanation.strip() or "无独立原始资料解释层。"
+    chunk_lines = "\n".join(
+        (
+            f"- {item.chunk_id} | type={item.chunk_type.value} | summary={item.summary}"
+        )
+        for item in context.content_briefs.chunk_summaries
+    )
+    provenance_reference_block = render_section_planning_reference_block(context)
     return f"""
 你是一名课程结构规划 Agent。你的任务是为当前 period 规划稳定的 base section plan。
 
@@ -675,16 +717,19 @@ base section 不是字幕、slide 或策略 fragment 的机械切分，而是完
 3. `section_id` 可以留空；系统会按 period 和 order 生成稳定 id。
 4. `source_subtitle_ids` 和 `source_slide_ids` 只能从可引用列表中选择，禁止编造。
 5. `boundary_rationale` 说明为什么这个锚点足以承载学习过程中的这一段，而不是按时长或字幕数量机械切分。
-6. 不要读取或要求 slide 原始图片，只能使用字幕、period summary、chunk 摘要、原始资料解释层和 canonical slide semantics。
+6. 不要读取或要求 slide 原始图片，只能使用 period summary、chunk 摘要和可引用来源 id 边界。
 7. `facets` 可选，用来标记视觉直觉、分类、边界条件、作图规范、质量检查等次级特征。
 
 {writing_style_block}
 
 ## 当前 period 上下文
-{context_block}
+- period_id: {context.period.period_id}
+- title: {context.period.title}
+- teaching_goal: {context.period.teaching_goal}
+- period_summary: {context.content_briefs.period_summary}
 
-## 原始资料解释层
-{explanation_block}
+## chunk 摘要
+{chunk_lines or "无 chunk 摘要。"}
 
 {provenance_reference_block}
 """.strip()
@@ -715,6 +760,7 @@ def build_section_composition_prompt(
     writing_style_block = render_writing_style_requirements(style_instruction)
     return f"""
 你是教学内容 section 内润色器。你只能组合当前 planned section 和其 contributions，不得新增、删除、合并、拆分或重排 base sections。
+润色器不是摘要器，目标是保留全部独立信息点，只做去重与结构整理。
 
 当前 period：
 - period_id: {period_id}
@@ -731,12 +777,17 @@ def build_section_composition_prompt(
 
 输出要求：
 1. 只输出当前 planned section 的正文，不要输出其他 section。
-2. 可以重写、压缩、去重和补充少量过渡句，但必须服务当前 planned section 的 `learning_goal`。
-3. 不要把 FAQ、quiz、drawing explanation 等交互内容融合进正文。
-4. 每个自然段末尾使用输入中已有的 cite id，格式为 `[cite:F0001]`。
-5. cite 只能引用输入 contributions 中给出的 cite id，禁止编造。
-6. 如果没有可用 contribution，请围绕 planned section 的标题和学习目标生成一段简洁占位正文，不要编造来源 cite。
-7. Markdown 层次要清晰，建议以 `###` 标题开始。
+2. 可以重写和整理结构，但只允许删除重复或近重复表达。
+3. 不能缩写独立信息点，禁止把多个具体信息点压缩成一句泛泛总结。
+4. 不要把 FAQ、quiz、drawing explanation 等交互内容融合进正文。
+5. 每个自然段末尾使用输入中已有的 cite id，格式为 `[cite:F0001]`。
+6. cite 只能引用输入 contributions 中给出的 cite id，禁止编造。
+7. 每个输入 contribution 的独立信息点都必须在最终正文中可见。
+8. 只有重复或近重复表达可以合并。
+9. 每个输入 contribution 对应的 cite id 都必须至少出现一次。
+10. 每个 contribution 的独立信息点都必须在最终正文中可见，不能只靠 cite 提示存在。
+11. 如果没有可用 contribution，请围绕 planned section 的标题和学习目标生成一段占位正文，不要编造来源 cite。
+12. Markdown 层次要清晰，建议以 `###` 标题开始。
 
 {writing_style_block}
 

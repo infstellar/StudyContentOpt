@@ -13,6 +13,7 @@ import MarkdownIt from "markdown-it";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 
 import { typesetElement } from "../composables/useMathJax";
+import { normalizeMarkdownForMathRendering } from "../utils/markdownMath";
 import CitationFaqContent from "./CitationFaqContent.vue";
 import type { ViewerCitationSlideSource, ViewerCitationSource } from "../types";
 
@@ -128,69 +129,6 @@ function buildCitePlaceholder(index: number): string {
  */
 function buildMathPlaceholder(index: number): string {
   return `MATHTOKENX${index}X`;
-}
-
-/**
- * 作用：
- *   在前端渲染前做一层保守清洗，兼容历史产物中的控制字符和“纯公式 code fence”。
- *
- * 关键输入输出：
- *   输入为原始 Markdown；输出为更接近 MathJax 预期定界格式的 Markdown。
- *
- * 调用场景：
- *   `renderMarkdownWithProtectedMath()` 在提取数学占位符前调用。
- */
-function normalizeMarkdownForMathRendering(source: string): string {
-  const sanitizedSource = source.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "");
-  return sanitizedSource.replace(
-    /(^|\n)```([A-Za-z0-9_-]*)[ \t]*\n([\s\S]*?)\n```(?=\n|$)/g,
-    (
-      matched: string,
-      prefix: string,
-      rawLanguage: string,
-      body: string
-    ) => {
-      const language = rawLanguage.trim().toLowerCase();
-      if (!["", "markdown", "tex", "latex"].includes(language)) {
-        return matched;
-      }
-      if (!looksLikePureFormulaBlock(body)) {
-        return matched;
-      }
-      return `${prefix}\\[\n${body.trim()}\n\\]`;
-    }
-  );
-}
-
-/**
- * 作用：
- *   用与后端一致的保守规则判断 fenced block 是否几乎可以肯定是纯公式展示块。
- *
- * 关键输入输出：
- *   输入为 fenced block 内部正文；输出为布尔值，表示是否应改写为 display math。
- *
- * 调用场景：
- *   `normalizeMarkdownForMathRendering()` 在尝试兼容历史产物时调用。
- */
-function looksLikePureFormulaBlock(body: string): boolean {
-  const lines = body
-    .trim()
-    .split(/\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (lines.length === 0) {
-    return false;
-  }
-  if (!lines.some((line) => /\\[A-Za-z]+/.test(line))) {
-    return false;
-  }
-  return lines.every(
-    (line) =>
-      !line.includes("[cite:") &&
-      !line.includes("```") &&
-      !/[\u4e00-\u9fff]/u.test(line) &&
-      /^[A-Za-z0-9\\{}_^=+\-*/().,|<>\[\]&:;'%\s]+$/.test(line)
-  );
 }
 
 /**
@@ -371,6 +309,32 @@ const activeCitationSubtitles = computed(
  *   历史产物或 FAQ cite 未携带 provenance 字段时，模板层通过该计算属性安全回退为空数组。
  */
 const activeCitationSlides = computed(() => activeCitationSource.value?.source_slides ?? []);
+
+/**
+ * 作用：
+ *   将当前 cite 的 PPT provenance 转成面向学习者的页号摘要。
+ *
+ * 关键输入输出：
+ *   输入为 `source_slides` 中的 `page_index`；输出为形如 `PPT 第 1、3 页` 的短文本。
+ *
+ * 调用场景：
+ *   hover 来源预览只需要说明关联到哪些 PPT 页，不提前渲染完整证据卡。
+ */
+const activeCitationSlidePageSummary = computed(() => {
+  const pageIndexes = Array.from(
+    new Set(
+      activeCitationSlides.value
+        .map((slide) => slide.page_index)
+        .filter((pageIndex) => Number.isFinite(pageIndex))
+    )
+  ).sort((left, right) => left - right);
+
+  if (pageIndexes.length === 0) {
+    return "";
+  }
+
+  return `PPT 第 ${pageIndexes.join("、")} 页`;
+});
 
 const hasActiveProvenance = computed(
   () =>
@@ -843,8 +807,8 @@ onUnmounted(() => {
           <span v-if="activeCitationSubtitles.length">
             字幕 {{ activeCitationSubtitles.length }} 条
           </span>
-          <span v-if="activeCitationSlides.length">
-            PPT {{ activeCitationSlides.length }} 页
+          <span v-if="activeCitationSlidePageSummary">
+            {{ activeCitationSlidePageSummary }}
           </span>
         </div>
       </div>

@@ -570,6 +570,7 @@ def compose_section_contributions_with_llm(
             reason="Section composition returned no usable content.",
             issues=issues,
         )
+    expected_fragment_ids = [item.cite_id for item in fragments if item.cite_id]
     section_issues: list[str] = []
     section_warnings: list[str] = []
     section = _build_composed_section(
@@ -587,6 +588,16 @@ def compose_section_contributions_with_llm(
         issues=section_issues,
         warnings=section_warnings,
     )
+    missing_fragment_ids = [
+        cite_id for cite_id in expected_fragment_ids if cite_id not in section.source_fragment_ids
+    ]
+    if missing_fragment_ids:
+        warning = (
+            "Section composition did not cite all input fragments: "
+            f"period_id={period.period_id}, section_id={planned_section.section_id}, "
+            f"missing_cite_ids={', '.join(missing_fragment_ids)}"
+        )
+        section_warnings.append(warning)
     if issues is not None:
         issues.extend(section_warnings)
     if section_issues:

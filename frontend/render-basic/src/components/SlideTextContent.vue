@@ -12,6 +12,7 @@ import MarkdownIt from "markdown-it";
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 
 import { typesetElement } from "../composables/useMathJax";
+import { normalizeMarkdownForMathRendering } from "../utils/markdownMath";
 
 const props = defineProps<{
   content: string;
@@ -60,64 +61,6 @@ function escapeHtml(value: string): string {
  */
 function buildMathPlaceholder(index: number): string {
   return `SLIDEMATHTOKENX${index}X`;
-}
-
-/**
- * 作用：
- *   对 slide 文本做保守清洗，兼容历史数据中的控制字符和纯公式 code fence。
- *
- * 关键输入输出：
- *   输入为原始 slide Markdown；输出为更接近 MathJax 期望定界格式的文本。
- *
- * 调用场景：
- *   `renderMarkdownWithProtectedMath()` 在正式渲染前调用。
- */
-function normalizeMarkdownForMathRendering(source: string): string {
-  const sanitizedSource = source.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "");
-  return sanitizedSource.replace(
-    /(^|\n)```([A-Za-z0-9_-]*)[ \t]*\n([\s\S]*?)\n```(?=\n|$)/g,
-    (matched: string, prefix: string, rawLanguage: string, body: string) => {
-      const language = rawLanguage.trim().toLowerCase();
-      if (!["", "markdown", "tex", "latex"].includes(language)) {
-        return matched;
-      }
-      if (!looksLikePureFormulaBlock(body)) {
-        return matched;
-      }
-      return `${prefix}\\[\n${body.trim()}\n\\]`;
-    }
-  );
-}
-
-/**
- * 作用：
- *   用保守启发式判断 fenced block 是否几乎可以肯定是纯公式展示块。
- *
- * 关键输入输出：
- *   输入为 fenced block 内部正文；输出为布尔值，表示是否应转换为展示公式。
- *
- * 调用场景：
- *   `normalizeMarkdownForMathRendering()` 在执行兼容改写前调用。
- */
-function looksLikePureFormulaBlock(body: string): boolean {
-  const lines = body
-    .trim()
-    .split(/\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (lines.length === 0) {
-    return false;
-  }
-  if (!lines.some((line) => /\\[A-Za-z]+/.test(line))) {
-    return false;
-  }
-  return lines.every(
-    (line) =>
-      !line.includes("[cite:") &&
-      !line.includes("```") &&
-      !/[\u4e00-\u9fff]/u.test(line) &&
-      /^[A-Za-z0-9\\{}_^=+\-*/().,|<>\[\]&:;'%\s]+$/.test(line)
-  );
 }
 
 /**

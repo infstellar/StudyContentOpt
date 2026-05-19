@@ -494,7 +494,118 @@ describe("MarkdownContent cite companion", () => {
     expect(document.body.querySelector(".inline-cite-evidence-card img")).toBeNull();
   });
 
-  it("会让 hover cite 预览保持轻量摘要，而不是提前展开证据卡", async () => {
+  it("会兼容 PPT 证据中未加定界符的 TeX 公式摘要", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content: "正文",
+        contentWithCite: "正文[cite:F7199]",
+        citationSources: [
+          {
+            cite_id: "F7199",
+            strategy_name: "statement",
+            source_tag: "exposition",
+            content_type: "正文讲解",
+            preview_text: "证据预览",
+            full_text: "来源正文。",
+            source_subtitle_ids: [],
+            source_slide_ids: ["slide_71998_8"],
+            source_subtitles: [],
+            source_slides: [
+              {
+                slide_id: "slide_71998_8",
+                page_index: 8,
+                image_url: null,
+                vlm_summary:
+                  String.raw`基波角频率 \u03c9_0=2\pi/T，谱线位于 k\omega_0，系数服从 sinc 形包络。`,
+                extracted_text: String.raw`a_k = \frac{\tau}{T}\operatorname{sinc}\left(\frac{k\omega_0\tau}{2}\right)`,
+                visual_entities: [],
+                formula_notes: [
+                  String.raw`envelope function: X(\omega)=\tau \operatorname{sinc}\left(\omega\tau/2\right)`,
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    await flushPromises();
+    await wrapper.get("[data-cite-token='true']").trigger("click");
+    await flushPromises();
+
+    const evidenceHtml = document.body.querySelector(
+      ".inline-cite-evidence-card--slide"
+    )?.innerHTML;
+    expect(evidenceHtml).toContain("\\(");
+    expect(evidenceHtml).toContain("\\omega_0=2\\pi/T");
+    expect(evidenceHtml).toContain("\\operatorname{sinc}");
+    expect(evidenceHtml).not.toContain("\\u03c9");
+  });
+
+  it("会把 fragment 证据中的字面量换行转成真实换行", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content: "正文",
+        contentWithCite: "正文[cite:F7198]",
+        citationSources: [
+          {
+            cite_id: "F7198",
+            strategy_name: "statement",
+            source_tag: "exposition",
+            content_type: "正文讲解",
+            preview_text: "证据预览",
+            full_text: "来源正文。",
+            source_subtitle_ids: ["sub_71998"],
+            source_slide_ids: [],
+            source_subtitles: [
+              {
+                subtitle_id: "sub_71998",
+                start_ts: 0,
+                end_ts: 8,
+                text: String.raw`第一行\n第二行`,
+                explanation: String.raw`解释第一行\n解释第二行`,
+                omission_reason: null,
+              },
+            ],
+            source_slides: [],
+          },
+        ],
+      },
+    });
+
+    await flushPromises();
+    await wrapper.get("[data-cite-token='true']").trigger("click");
+    await flushPromises();
+
+    const evidenceHtml = document.body.querySelector(
+      ".inline-cite-evidence-card--subtitle"
+    )?.innerHTML;
+    expect(evidenceHtml).toContain("第一行<br>");
+    expect(evidenceHtml).toContain("解释第一行<br>");
+    expect(document.body.textContent).not.toContain(String.raw`\n`);
+  });
+
+  it("会修复正文中只有起始定界符的历史行内公式", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content:
+          String.raw`离散时间频率响应\(H(e^{j\omega}))对\(\omega)是以\(2\pi)为周期。`,
+      },
+    });
+
+    await flushPromises();
+
+    expect(wrapper.html()).toContain("\\(H(e^{j\\omega})\\)");
+    expect(wrapper.html()).toContain("\\(\\omega\\)");
+    expect(wrapper.html()).toContain("\\(2\\pi\\)");
+    expect(wrapper.text()).not.toContain(String.raw`\(H(e^{j\omega}))`);
+    expect(wrapper.text()).not.toContain(String.raw`\(\omega)`);
+  });
+
+  it("hover 预览会展示具体 PPT 页号且不提前展开证据卡", async () => {
     const wrapper = mount(MarkdownContent, {
       attachTo: document.body,
       props: {
@@ -509,7 +620,7 @@ describe("MarkdownContent cite companion", () => {
             preview_text: "这是轻量预览。",
             full_text: "来源正文。",
             source_subtitle_ids: ["sub_0201"],
-            source_slide_ids: ["slide_0201"],
+            source_slide_ids: ["slide_0201", "slide_0203", "slide_0201_copy"],
             source_subtitles: [
               {
                 subtitle_id: "sub_0201",
@@ -523,10 +634,28 @@ describe("MarkdownContent cite companion", () => {
             source_slides: [
               {
                 slide_id: "slide_0201",
-                page_index: 1,
+                page_index: 3,
                 image_url: "/api/assets?path=.cache/slide_0201.png",
                 vlm_summary: "slide 摘要",
                 extracted_text: "slide 原文",
+                visual_entities: [],
+                formula_notes: [],
+              },
+              {
+                slide_id: "slide_0203",
+                page_index: 1,
+                image_url: "/api/assets?path=.cache/slide_0203.png",
+                vlm_summary: "另一页 slide 摘要",
+                extracted_text: "另一页 slide 原文",
+                visual_entities: [],
+                formula_notes: [],
+              },
+              {
+                slide_id: "slide_0201_copy",
+                page_index: 3,
+                image_url: "/api/assets?path=.cache/slide_0201_copy.png",
+                vlm_summary: "重复页号 slide 摘要",
+                extracted_text: "重复页号 slide 原文",
                 visual_entities: [],
                 formula_notes: [],
               },
@@ -542,7 +671,8 @@ describe("MarkdownContent cite companion", () => {
 
     expect(document.body.textContent).toContain("这是轻量预览。");
     expect(document.body.textContent).toContain("字幕 1 条");
-    expect(document.body.textContent).toContain("PPT 1 页");
+    expect(document.body.textContent).toContain("PPT 第 1、3 页");
+    expect(document.body.textContent).not.toContain("PPT 3 页");
     expect(document.body.querySelector(".inline-cite-evidence-card")).toBeNull();
     expect(document.body.textContent).not.toContain("字幕解释");
   });
