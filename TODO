@@ -3,3 +3,13 @@
 - 优化输出润色系统
 - 实验知识点提取系统
 - 构建基本用户画像的反馈优化
+
+build period section plan层带上了太多冗余信息：不要传原始资料解释层和PPT 逐页解说，这个是给用户看的；不需要传课件参考和原始字幕，和后面的可引用字幕/PPT重复了。
+
+现在fragment的来源预览里只会显示PPT页码数量，我希望改为显示具体的PPT编号。
+
+build period section plan层没有写入config/llm_route_chains.yaml；添加规则，以后每次都要写入。
+
+orchestrate_strategies应当逐period执行，而不是一次性执行。  
+
+不要传入候选切点。

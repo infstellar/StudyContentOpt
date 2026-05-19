@@ -52,12 +52,38 @@ class _DummyGraph:
 
     def __init__(self) -> None:
         self.captured_state: dict[str, str] | None = None
+        self.captured_config: dict[str, object] | None = None
 
-    def invoke(self, state: dict[str, str]) -> dict[str, object]:
-        """记录 CLI 传入状态并返回最小成功结果。"""
+    def invoke(
+        self,
+        state: dict[str, str],
+        config: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        """记录 CLI 传入状态和可选 config，并返回最小成功结果。"""
 
         self.captured_state = state
+        self.captured_config = config
         return {"artifact_paths": [], "validation_issues": []}
+
+
+class _FailingGraph:
+    """测试用失败图对象。
+
+    作用：
+        模拟系统 A 主图在执行期间抛出业务异常，验证 CLI 仍会刷新 Langfuse。
+
+    调用场景：
+        Langfuse flush finally 语义测试中使用。
+    """
+
+    def invoke(
+        self,
+        state: dict[str, str],
+        config: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        """抛出固定异常，模拟主图失败。"""
+
+        raise RuntimeError("graph failed")
 
 
 def _patch_cli_runtime(monkeypatch) -> _DummyGraph:
@@ -82,6 +108,25 @@ def _patch_cli_runtime(monkeypatch) -> _DummyGraph:
     return dummy_graph
 
 
+def _patch_langfuse_cli_runtime(
+    monkeypatch,
+    *,
+    invoke_config: dict[str, object] | None = None,
+) -> list[str]:
+    """替换 CLI 中的 Langfuse helper，避免测试依赖真实 Langfuse 服务。"""
+
+    flush_calls: list[str] = []
+    monkeypatch.setattr(
+        "study_content_opt.cli.build_langfuse_invoke_config",
+        lambda *_args, **_kwargs: invoke_config or {},
+    )
+    monkeypatch.setattr(
+        "study_content_opt.cli.flush_langfuse_traces",
+        lambda _logger: flush_calls.append("flushed"),
+    )
+    return flush_calls
+
+
 def test_run_accepts_course_dir_and_resolves_single_txt_and_pdf(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -95,6 +140,7 @@ def test_run_accepts_course_dir_and_resolves_single_txt_and_pdf(
     slide_path.write_bytes(b"%PDF-1.4\n")
     output_dir = tmp_path / "artifacts" / "demo_course"
     dummy_graph = _patch_cli_runtime(monkeypatch)
+    flush_calls = _patch_langfuse_cli_runtime(monkeypatch)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -113,44 +159,8 @@ def test_run_accepts_course_dir_and_resolves_single_txt_and_pdf(
     assert dummy_graph.captured_state["transcript_path"] == str(transcript_path)
     assert dummy_graph.captured_state["slide_path"] == str(slide_path)
     assert dummy_graph.captured_state["output_dir"] == str(output_dir)
-
-
-def test_run_initializes_phoenix_tracing_before_graph_invoke(tmp_path: Path, monkeypatch) -> None:
-    """验证 `run` 命令在执行图之前会触发 Phoenix tracing 初始化。"""
-
-    transcript_path = tmp_path / "transcript.txt"
-    slide_path = tmp_path / "slides.pdf"
-    transcript_path.write_text("demo transcript", encoding="utf-8")
-    slide_path.write_bytes(b"%PDF-1.4\n")
-    dummy_graph = _patch_cli_runtime(monkeypatch)
-    setup_calls: list[object] = []
-
-    def fake_setup_tracing(settings) -> bool:
-        """记录 tracing 初始化时收到的 settings。"""
-
-        setup_calls.append(settings)
-        return True
-
-    monkeypatch.setattr("study_content_opt.cli.setup_tracing", fake_setup_tracing)
-    monkeypatch.setenv("SCO_LLM_MODEL", "test-model")
-    monkeypatch.setenv("SCO_PHOENIX_TRACING_ENABLED", "true")
-
-    runner = CliRunner()
-    result = runner.invoke(
-        app,
-        [
-            "run",
-            "--transcript",
-            str(transcript_path),
-            "--slides",
-            str(slide_path),
-        ],
-    )
-
-    assert result.exit_code == 0
-    assert len(setup_calls) == 1
-    assert setup_calls[0].phoenix_tracing_enabled is True
-    assert dummy_graph.captured_state is not None
+    assert dummy_graph.captured_config is None
+    assert flush_calls == ["flushed"]
 
 
 def test_run_rejects_course_dir_with_multiple_txt_files(tmp_path: Path, monkeypatch) -> None:
@@ -162,6 +172,7 @@ def test_run_rejects_course_dir_with_multiple_txt_files(tmp_path: Path, monkeypa
     (course_dir / "b.txt").write_text("b", encoding="utf-8")
     (course_dir / "slides.pdf").write_bytes(b"%PDF-1.4\n")
     _patch_cli_runtime(monkeypatch)
+    _patch_langfuse_cli_runtime(monkeypatch)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -211,3 +222,67 @@ def test_webapp_uses_8174_as_default_port(monkeypatch) -> None:
     assert captured["settings"].llm_model
     assert captured["host"] == "0.0.0.0"
     assert captured["port"] == 8174
+
+
+def test_run_passes_langfuse_config_to_graph(tmp_path: Path, monkeypatch) -> None:
+    """验证启用 Langfuse tracing 时 CLI 会把 callbacks config 传给主图。"""
+
+    transcript_path = tmp_path / "lesson.txt"
+    transcript_path.write_text("demo transcript", encoding="utf-8")
+    output_dir = tmp_path / "artifacts"
+    dummy_graph = _patch_cli_runtime(monkeypatch)
+    fake_callback = object()
+    flush_calls = _patch_langfuse_cli_runtime(
+        monkeypatch,
+        invoke_config={
+            "callbacks": [fake_callback],
+            "metadata": {"langfuse_session_id": "course-key"},
+            "tags": ["study-content-opt"],
+        },
+    )
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            "--transcript",
+            str(transcript_path),
+            "--output-dir",
+            str(output_dir),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert dummy_graph.captured_config is not None
+    assert dummy_graph.captured_config["callbacks"] == [fake_callback]
+    assert flush_calls == ["flushed"]
+
+
+def test_run_flushes_langfuse_when_graph_fails(tmp_path: Path, monkeypatch) -> None:
+    """验证主图失败时 CLI 仍刷新 Langfuse，并保留原始异常。"""
+
+    transcript_path = tmp_path / "lesson.txt"
+    transcript_path.write_text("demo transcript", encoding="utf-8")
+    monkeypatch.setenv("SCO_LLM_MODEL", "test-model")
+    monkeypatch.setattr(
+        "study_content_opt.cli.setup_logging",
+        lambda *_args, **_kwargs: _DummyLogger(),
+    )
+    monkeypatch.setattr("study_content_opt.cli.build_graph", lambda _settings: _FailingGraph())
+    flush_calls = _patch_langfuse_cli_runtime(monkeypatch)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            "--transcript",
+            str(transcript_path),
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert isinstance(result.exception, RuntimeError)
+    assert str(result.exception) == "graph failed"
+    assert flush_calls == ["flushed"]

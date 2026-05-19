@@ -132,8 +132,6 @@ class AppSettings(BaseSettings):
     cache_dir: Path = Path(".cache")
     log_json: bool = False
     log_to_file: bool = True
-    phoenix_tracing_enabled: bool = False
-    phoenix_project_name: str = "study-content-opt"
 
     llm_provider: str = "openai"
     llm_model: str
@@ -170,6 +168,8 @@ class AppSettings(BaseSettings):
     llm_openai_use_previous_response_id: bool = False
     llm_openai_structured_output_strategy: str = "fallback"
     llm_openai_streaming_structured_fallback: bool = True
+    # None 表示按标准 LANGFUSE_* 凭据自动探测是否启用；False 则强制关闭 tracing。
+    langfuse_tracing_enabled: bool | None = None
 
     openai_api_key: str | None = None
     openai_base_url: str | None = None

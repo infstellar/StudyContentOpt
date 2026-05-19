@@ -2132,8 +2132,6 @@ def _invoke_openai_structured_output_via_stream[StructuredResponseT: BaseModel](
                 model=route.model,
                 input=openai_input,
                 temperature=0,
-                tool_choice="auto",
-                truncation="disabled",
                 stream=True,
                 text=_build_openai_response_text_format(schema),
                 **_build_openai_request_kwargs_for_route(route),

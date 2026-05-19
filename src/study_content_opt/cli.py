@@ -18,9 +18,12 @@ from rich.console import Console
 from study_content_opt.config import AppSettings
 from study_content_opt.course_cache import build_course_cache_key
 from study_content_opt.course_inputs import CourseInputError, resolve_course_dir_inputs
+from study_content_opt.langfuse_tracing import (
+    build_langfuse_invoke_config,
+    flush_langfuse_traces,
+)
 from study_content_opt.logging import setup_logging, summarize_mapping_for_logging
 from study_content_opt.system_a.builder import build_graph
-from study_content_opt.tracing import setup_tracing
 from study_content_opt.webapp.main import create_webapp
 
 app = typer.Typer(add_completion=False)
@@ -68,18 +71,12 @@ def run(
         raise typer.BadParameter("请提供 `--transcript`，或使用 `--course-dir` 自动解析输入文件。")
 
     settings = AppSettings()
-    tracing_started = setup_tracing(settings)
     chosen_output_dir = output_dir or settings.output_dir
     course_cache_key = build_course_cache_key(
         transcript_path=transcript,
         slide_path=slides,
     )
     logger = setup_logging(settings, chosen_output_dir)
-    if tracing_started:
-        logger.info(
-            "Phoenix tracing enabled",
-            phoenix_project_name=settings.phoenix_project_name,
-        )
     logger.info(
         "Starting pipeline",
         transcript=str(transcript),
@@ -117,14 +114,24 @@ def run(
         "Invoking compiled graph",
         initial_state=summarize_mapping_for_logging(initial_state),
     )
+    langfuse_config = build_langfuse_invoke_config(
+        settings,
+        transcript=transcript,
+        slides=slides,
+        output_dir=chosen_output_dir,
+        course_cache_key=course_cache_key,
+        logger=logger,
+    )
     try:
-        state = graph.invoke(initial_state)
+        state = graph.invoke(initial_state, config=langfuse_config or None)
     except Exception:
         logger.exception(
             "Pipeline execution failed",
             initial_state=summarize_mapping_for_logging(initial_state),
         )
         raise
+    finally:
+        flush_langfuse_traces(logger)
     logger.info(
         "Pipeline completed",
         artifacts=len(state.get("artifact_paths", [])),

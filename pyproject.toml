@@ -10,6 +10,8 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.115.0",
+  "langfuse>=4.0.0",
+  "langchain>=0.3.0",
   "langgraph>=0.6.0",
   "langchain-google-genai>=3.0.0",
   "langchain-openai>=0.3.0",
@@ -23,9 +25,6 @@ dependencies = [
   "rich>=13.9.0",
   "typer>=0.15.0",
   "uvicorn>=0.34.0",
-  "arize-phoenix-otel>=0.16.0",
-  "openinference-instrumentation-langchain>=0.1.63",
-  "openinference-instrumentation-openai>=0.1.46",
 ]
 
 [project.optional-dependencies]

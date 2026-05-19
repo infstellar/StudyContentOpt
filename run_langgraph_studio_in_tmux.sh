@@ -5,7 +5,7 @@
 #   使用专用 tmux 会话启动 `langgraph dev` 本地 Agent Server。
 #
 # 调用场景：
-#   该脚本保留为历史入口；当前仓库已改用本地 Phoenix 观察 trace，
+#   该脚本保留为历史入口；当前仓库已停用 LangSmith Studio 流程，
 #   这里只保留帮助信息与停用提示，避免误用旧的 LangSmith Studio 流程。
 
 set -euo pipefail
@@ -20,7 +20,6 @@ SERVER_HOST="127.0.0.1"
 SERVER_PORT=2024
 NO_ATTACH=false
 STUDIO_URL="https://smith.langchain.com/studio/?baseUrl=http://${SERVER_HOST}:${SERVER_PORT}"
-PHOENIX_URL="http://127.0.0.1:6006"
 
 # 作用：
 #   校验关键外部命令是否存在，避免进入 tmux 后才发现依赖缺失。
@@ -41,11 +40,9 @@ usage() {
 
 说明:
   1. 该 LangSmith Studio 调试入口已停用，仅保留为历史脚本。
-  2. 当前推荐方式是先启动本地 Phoenix，再直接运行：
+  2. 当前推荐方式是直接运行课程处理脚本：
      ./run_course_in_tmux.sh <course_id> <lesson_id>
-  3. Phoenix UI：
-     ${PHOENIX_URL}
-  4. 历史上这里会使用 tmux 会话 \`${SESSION_NAME}\` 启动 langgraph dev，
+  3. 历史上这里会使用 tmux 会话 \`${SESSION_NAME}\` 启动 langgraph dev，
      但现在默认不再推荐这条链路。
 
 示例:
@@ -120,5 +117,5 @@ attach_or_switch_session() {
 }
 
 parse_args "$@"
-echo "该 LangSmith Studio 入口已停用，请改用 Phoenix: ${PHOENIX_URL}" >&2
+echo "该 LangSmith Studio 入口已停用，请直接运行 ./run_course_in_tmux.sh。" >&2
 exit 1

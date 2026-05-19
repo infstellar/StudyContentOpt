@@ -5,7 +5,7 @@
 #   读取课程 ID 与课次编号后向本地 LangGraph Agent Server 提交 system_a run。
 #
 # 调用场景：
-#   该脚本保留为历史入口；当前仓库已改用 Phoenix 自动埋点，
+#   该脚本保留为历史入口；当前仓库已停用 LangSmith Studio 提交流程，
 #   这里只保留帮助信息与停用提示，避免继续走旧的 LangSmith Studio 提交流程。
 
 set -euo pipefail
@@ -18,7 +18,6 @@ COURSE_ID="${1:-}"
 LESSON_ID="${2:-}"
 SERVER_URL="http://127.0.0.1:2024"
 STUDIO_URL="https://smith.langchain.com/studio/?baseUrl=${SERVER_URL}"
-PHOENIX_URL="http://127.0.0.1:6006"
 
 # 作用：
 #   校验关键外部命令是否存在，避免运行到一半才发现本地环境缺失。
@@ -58,11 +57,9 @@ usage() {
 
 说明:
   1. 该 LangSmith Studio 课程提交入口已停用。
-  2. 当前推荐方式是启动本地 Phoenix 后，直接运行：
+  2. 当前推荐方式是直接运行课程处理脚本：
      ./run_course_in_tmux.sh <course_id> <lesson_id>
-  3. Phoenix UI：
-     ${PHOENIX_URL}
-  4. 历史上这里会把课程输入提交到：
+  3. 历史上这里会把课程输入提交到：
      ${SERVER_URL}
      并在 ${STUDIO_URL} 观察运行，但现在默认不再推荐。
 
@@ -83,5 +80,5 @@ if [[ "$#" -gt 2 ]]; then
   exit 1
 fi
 
-echo "该 LangSmith Studio 入口已停用，请改用 Phoenix: ${PHOENIX_URL}" >&2
+echo "该 LangSmith Studio 入口已停用，请直接运行 ./run_course_in_tmux.sh。" >&2
 exit 1

@@ -1985,6 +1985,8 @@ def test_openai_streaming_fallback_carries_reasoning_payload_for_alias(
     assert raw_text == '{"fragments":[{"content":"alias fallback 结果。","content_type":"总结"}]}'
     assert captured_create_kwargs["model"] == "gpt-5.4"
     assert captured_create_kwargs["reasoning"] == {"effort": "high"}
+    assert "tool_choice" not in captured_create_kwargs
+    assert "truncation" not in captured_create_kwargs
 
 
 def test_deepseek_structured_output_uses_function_calling_method(tmp_path: Path) -> None:
