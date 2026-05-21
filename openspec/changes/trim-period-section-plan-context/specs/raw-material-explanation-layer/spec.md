@@ -16,4 +16,4 @@
 #### Scenario: section planner 不得把解释层当作必需输入
 - **WHEN** 系统为某个 period 生成 base section plan
 - **THEN** 系统不得把原始资料解释层作为 section planner 的必要输入
-- **AND** planner 仍然可以通过字幕和 slide 的结构化可引用边界完成规划
+- **AND** planner 仍然可以通过字幕和 slide 的结构化可引用证据清单完成规划

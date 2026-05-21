@@ -118,6 +118,16 @@ button {
   background: #eaf2ff;
 }
 
+.auxiliary-nav-button {
+  border-color: rgba(47, 125, 109, 0.14);
+  background: #f7fbfa;
+}
+
+.auxiliary-nav-button.active {
+  border-color: #2f7d6d;
+  background: #eaf7f3;
+}
+
 .content-panel {
   display: flex;
   flex-direction: column;
@@ -185,6 +195,97 @@ button {
 
 .section-card {
   padding: 18px;
+}
+
+.auxiliary-entry-card {
+  border-left: 4px solid #2f7d6d;
+  background: #f6fbf9;
+}
+
+.auxiliary-entry-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.auxiliary-entry-item {
+  padding-top: 12px;
+  border-top: 1px solid rgba(41, 86, 171, 0.1);
+}
+
+.auxiliary-entry-item:first-of-type {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.auxiliary-entry-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.auxiliary-entry-time {
+  margin: 8px 0 0;
+  color: #5b6a82;
+}
+
+.auxiliary-entry-text,
+.auxiliary-entry-summary {
+  margin: 8px 0 0;
+  color: #24364a;
+}
+
+.section-source-box {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid rgba(41, 86, 171, 0.14);
+  border-radius: 12px;
+  background: #f7faff;
+}
+
+.section-source-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  color: #234f89;
+  font-weight: 700;
+}
+
+.section-source-count {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #e9f1ff;
+  color: #2a5aa1;
+  font-size: 0.78rem;
+}
+
+.section-source-item {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(41, 86, 171, 0.1);
+}
+
+.section-source-item:first-of-type {
+  border-top: 0;
+  padding-top: 8px;
+}
+
+.section-source-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: #5b6a82;
+  font-size: 0.82rem;
+}
+
+.section-source-text,
+.section-source-explanation {
+  margin: 8px 0 0;
+  color: #24364a;
 }
 
 .section-summary {
@@ -351,7 +452,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 320px;
+  max-height: 180px;
   overflow-y: auto;
 }
 
@@ -390,6 +491,14 @@ button {
   border-radius: 8px;
   color: #17355e;
   line-height: 1.5;
+}
+
+.question-deep-chat {
+  display: block;
+  overflow: hidden;
+  border: 1px solid rgba(41, 86, 171, 0.14);
+  border-radius: 10px;
+  background: #fbfcff;
 }
 
 .question-submit-button:disabled {

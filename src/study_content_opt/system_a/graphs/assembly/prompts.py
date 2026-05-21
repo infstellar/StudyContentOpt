@@ -79,10 +79,10 @@ def render_writing_style_requirements(style_instruction: str) -> str:
     """渲染写作风格约束文本。
 
     作用：
-        将环境配置中的文风提示整理成 prompt 中可直接拼接的独立段落。
+        将 resolver 解析后的文风提示整理成 prompt 中可直接拼接的独立段落。
 
     关键输入输出：
-        输入为原始配置字符串；若为空则返回空串，否则返回带标题的约束块。
+        输入为最终文风字符串；若为空则返回空串，否则返回带标题的约束块。
 
     调用场景：
         正文生成和结构润色阶段都会复用，确保模型遵循统一文风。
@@ -271,12 +271,12 @@ def render_section_planning_reference_block(context: SectionPlanningContext) -> 
     """渲染 section planner 可引用来源边界。
 
     作用：
-        只展示 planner 选择 `source_subtitle_ids` 与 `source_slide_ids` 所需的
-        稳定标识和轻量定位信息，避免把原始字幕正文或 PPT 逐页语义重复带入。
+        展示 planner 选择 `source_subtitle_ids` 与 `source_slide_ids` 所需的
+        稳定标识、轻量定位信息和原始证据内容，避免额外重复注入自由文本块。
 
     关键输入输出：
         输入为 `SectionPlanningContext`；输出为可直接拼入 planner prompt 的
-        可引用来源列表。
+        可引用来源证据列表。
 
     调用场景：
         `build_period_section_planning_prompt()` 构造 base section plan prompt 时使用。
@@ -285,23 +285,29 @@ def render_section_planning_reference_block(context: SectionPlanningContext) -> 
     subtitle_lines = "\n".join(
         (
             f"- subtitle_id: {item.subtitle_id} | "
-            f"time: {_format_timestamp(item.start_ts)}-{_format_timestamp(item.end_ts)}"
+            f"time: {_format_timestamp(item.start_ts)}-{_format_timestamp(item.end_ts)} | "
+            f"text: {item.text.strip() or '（空字幕）'}"
         )
         for item in context.subtitle_references
     )
-    slide_lines = "\n".join(
-        (
+    slide_blocks: list[str] = []
+    for item in context.slide_references:
+        slide_blocks.append(
             f"- slide_id: {item.slide_id} | "
             f"page_index: {item.page_index} | slide_type: {item.slide_type}"
         )
-        for item in context.slide_references
-    )
+        slide_blocks.append(f"  vlm_summary: {item.vlm_summary.strip() or '无 VLM 摘要。'}")
+        slide_blocks.append(f"  extracted_text: {item.extracted_text.strip() or '无抽取文字。'}")
+        if item.visual_entities:
+            slide_blocks.append(f"  visual_entities: {', '.join(item.visual_entities)}")
+        if item.formula_notes:
+            slide_blocks.append(f"  formula_notes: {', '.join(item.formula_notes)}")
     return f"""
 ## 可引用字幕列表
 {subtitle_lines or "无可引用字幕。"}
 
 ## 可引用 PPT 列表
-{slide_lines or "无可引用 PPT 页。"}
+{chr(10).join(slide_blocks) or "无可引用 PPT 页。"}
 """.strip()
 
 
@@ -717,7 +723,7 @@ base section 不是字幕、slide 或策略 fragment 的机械切分，而是完
 3. `section_id` 可以留空；系统会按 period 和 order 生成稳定 id。
 4. `source_subtitle_ids` 和 `source_slide_ids` 只能从可引用列表中选择，禁止编造。
 5. `boundary_rationale` 说明为什么这个锚点足以承载学习过程中的这一段，而不是按时长或字幕数量机械切分。
-6. 不要读取或要求 slide 原始图片，只能使用 period summary、chunk 摘要和可引用来源 id 边界。
+6. 不要读取或要求 slide 原始图片，只能使用 period summary、chunk 摘要和下方可引用来源证据。
 7. `facets` 可选，用来标记视觉直觉、分类、边界条件、作图规范、质量检查等次级特征。
 
 {writing_style_block}
@@ -759,8 +765,8 @@ def build_section_composition_prompt(
 
     writing_style_block = render_writing_style_requirements(style_instruction)
     return f"""
-你是教学内容 section 内润色器。你只能组合当前 planned section 和其 contributions，不得新增、删除、合并、拆分或重排 base sections。
-润色器不是摘要器，目标是保留全部独立信息点，只做去重与结构整理。
+你是教学内容 section 内组合器。你只能处理当前 planned section 和其 contributions，不得新增、删除、合并、拆分或重排 base sections。
+你的任务不是改写文风，也不是重新摘要，而是在不改动 fragment 原文内容的前提下，按照阅读顺序把材料组织顺畅。
 
 当前 period：
 - period_id: {period_id}
@@ -777,17 +783,17 @@ def build_section_composition_prompt(
 
 输出要求：
 1. 只输出当前 planned section 的正文，不要输出其他 section。
-2. 可以重写和整理结构，但只允许删除重复或近重复表达。
-3. 不能缩写独立信息点，禁止把多个具体信息点压缩成一句泛泛总结。
-4. 不要把 FAQ、quiz、drawing explanation 等交互内容融合进正文。
-5. 每个自然段末尾使用输入中已有的 cite id，格式为 `[cite:F0001]`。
-6. cite 只能引用输入 contributions 中给出的 cite id，禁止编造。
-7. 每个输入 contribution 的独立信息点都必须在最终正文中可见。
-8. 只有重复或近重复表达可以合并。
-9. 每个输入 contribution 对应的 cite id 都必须至少出现一次。
-10. 每个 contribution 的独立信息点都必须在最终正文中可见，不能只靠 cite 提示存在。
+2. 只允许做三类操作：重排现有片段、增加过渡句、补充必要的连接性说明。
+3. 不得改写、压缩、删减、替换或重述任何 fragment 原文内容；fragment 的信息点、措辞顺序和表达密度都要原样保留。
+4. 如果需要插入新内容，只能用于承上启下、解释段落关系或补足阅读衔接，不能改变 fragment 的原意。
+5. 不要把 FAQ、quiz、drawing explanation 等交互内容融合进正文。
+6. 每个自然段末尾使用输入中已有的 cite id，格式为 `[cite:F0001]`。
+7. cite 只能引用输入 contributions 中给出的 cite id，禁止编造。
+8. 每个 contribution 的独立信息点都必须在最终正文中可见，不能因为重排就丢失；也就是说，正文里不能只剩骨架，信息点本身要还在。
+9. 只有重复或近重复表达可以通过并列排列来减少重复感，但不能把其中一条改写成另一条。
+10. 每个输入 contribution 对应的 cite id 都必须至少出现一次。
 11. 如果没有可用 contribution，请围绕 planned section 的标题和学习目标生成一段占位正文，不要编造来源 cite。
-12. Markdown 层次要清晰，建议以 `###` 标题开始。
+12. Markdown 层次要清晰，建议以 `###` 标题开始，但标题本身也不要改写 fragment 的原意。
 
 {writing_style_block}
 

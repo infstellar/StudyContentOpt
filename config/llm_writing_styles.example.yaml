@@ -1,0 +1,38 @@
+# LLM 文风提示配置示例。
+# 作用：
+#   用多行 YAML 为不同 provider、精确模型和少数 operation 配置不同文风提示。
+# 使用方式：
+#   复制为 config/llm_writing_styles.yaml，并在 .env 中设置：
+#   SCO_LLM_WRITING_STYLE_PROMPTS_FILE=config/llm_writing_styles.yaml
+#
+# 注意：
+#   这里不放 API key。空字符串表示显式关闭文风提示，并会阻止继续回退。
+#   第一版只支持精确键，不支持 openai:gpt-5.* 这类通配符或模式匹配。
+#   route chain fallback 通常应配置为同类模型或同类文风策略；第一版不会为
+#   跨 provider fallback 的每一次真实尝试重新生成 prompt。
+
+version: 1
+
+# 全局默认。留空表示默认不注入文风提示。
+default: ""
+
+# provider 级配置适合覆盖大部分调用。
+providers:
+  openai: |
+    写作时保持自然、清楚、克制。优先直接表达观点、解释和结论，减少铺垫和自我重复。
+  google_genai: ""
+
+# model 级配置使用 provider:model 精确键。
+models:
+  openai:gpt-5.4: |
+    写作时保持自然、清楚、克制。回复写成有层次的连贯文字，除非任务明确要求列表。
+  google_genai:gemini-3.1-pro: ""
+
+# operation 级配置是可选覆盖层，不需要列出所有 operation。
+operations:
+  within_period_composition:
+    openai:gpt-5.5: |
+      正文应自然连贯，围绕当前 period 的学习主线组织内容。
+    google_genai: ""
+  period_section_plan:
+    default: ""

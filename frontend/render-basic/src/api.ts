@@ -1,6 +1,7 @@
 import type {
   QuestionConversationDetail,
   QuestionConversationSummary,
+  QuestionChatStreamEvent,
   ManualStrategyInvocationRequest,
   ManualStrategyInvocationResponse,
   SubmitQuestionPayload,
@@ -96,6 +97,81 @@ export function submitQuestion(
   payload: SubmitQuestionPayload
 ): Promise<SubmitQuestionResponse> {
   return postJson<SubmitQuestionResponse>("/api/questions", payload);
+}
+
+/**
+ * 作用：
+ *   调用流式提问接口，并把 SSE 事件解析成前端可逐步消费的异步序列。
+ *
+ * 调用场景：
+ *   deep-chat 自定义 handler 提交问题时调用，用增量事件驱动消息流更新。
+ */
+export async function* streamQuestionChat(
+  payload: SubmitQuestionPayload
+): AsyncGenerator<QuestionChatStreamEvent> {
+  const response = await fetch("/api/question-chat/stream", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => null);
+    throw new Error(
+      detail && typeof detail === "object" && "detail" in detail
+        ? String(detail.detail)
+        : `${response.status} ${response.statusText}`
+    );
+  }
+  if (!response.body) {
+    return;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done });
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() ?? "";
+      for (const part of parts) {
+        const event = parseQuestionChatSseEvent(part);
+        if (event) {
+          yield event;
+        }
+      }
+      if (done) {
+        break;
+      }
+    }
+    const finalEvent = parseQuestionChatSseEvent(buffer);
+    if (finalEvent) {
+      yield finalEvent;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/**
+ * 作用：
+ *   从单个 SSE event block 中提取 JSON data。
+ *
+ * 调用场景：
+ *   `streamQuestionChat()` 读取网络流后解析服务端事件时调用。
+ */
+function parseQuestionChatSseEvent(rawEvent: string): QuestionChatStreamEvent | null {
+  const dataLines = rawEvent
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice("data:".length).trimStart());
+  if (dataLines.length === 0) {
+    return null;
+  }
+  return JSON.parse(dataLines.join("\n")) as QuestionChatStreamEvent;
 }
 
 /**

@@ -16,8 +16,9 @@ from loguru import logger
 
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import Period
-from study_content_opt.providers.llm import build_text_model
+from study_content_opt.providers.llm import build_text_model, resolve_model_route
 from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
+from study_content_opt.providers.llm_writing_styles import resolve_llm_writing_style
 from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
     sanitize_markdown_text,
 )
@@ -348,6 +349,8 @@ def _build_composed_section(
     planned_section_id: str | None = None,
     section_role: str | None = None,
     learning_goal: str | None = None,
+    source_subtitle_ids: list[str] | None = None,
+    source_slide_ids: list[str] | None = None,
     source_contribution_ids: list[str] | None = None,
     issues: list[str] | None = None,
     warnings: list[str] | None = None,
@@ -376,10 +379,18 @@ def _build_composed_section(
         warnings=warnings,
     )
     source_fragment_ids = [cite_id for cite_id in referenced_ids if cite_id in fragment_lookup]
+    aggregated_subtitle_ids: list[str] = []
+    aggregated_slide_ids: list[str] = []
     source_strategies: list[str] = []
     source_tags: list[str] = []
     for cite_id in source_fragment_ids:
         fragment = fragment_lookup[cite_id]
+        for subtitle_id in fragment.source_subtitle_ids:
+            if subtitle_id not in aggregated_subtitle_ids:
+                aggregated_subtitle_ids.append(subtitle_id)
+        for slide_id in fragment.source_slide_ids:
+            if slide_id not in aggregated_slide_ids:
+                aggregated_slide_ids.append(slide_id)
         if fragment.strategy_name not in source_strategies:
             source_strategies.append(fragment.strategy_name)
         if fragment.source_tag and fragment.source_tag not in source_tags:
@@ -400,6 +411,8 @@ def _build_composed_section(
         section_role=section_role,  # type: ignore[arg-type]
         learning_goal=learning_goal,
         citation_spans=citation_spans,
+        source_subtitle_ids=list(source_subtitle_ids or aggregated_subtitle_ids),
+        source_slide_ids=list(source_slide_ids or aggregated_slide_ids),
         source_fragment_ids=source_fragment_ids,
         source_contribution_ids=list(source_contribution_ids or []),
         source_strategies=source_strategies,
@@ -519,6 +532,8 @@ def compose_section_contributions_with_llm(
             planned_section_id=planned_section.section_id,
             section_role=planned_section.section_role,
             learning_goal=planned_section.learning_goal,
+            source_subtitle_ids=list(planned_section.source_subtitle_ids),
+            source_slide_ids=list(planned_section.source_slide_ids),
             source_contribution_ids=source_contribution_ids,
         )
 
@@ -535,6 +550,17 @@ def compose_section_contributions_with_llm(
         if hint not in integration_hints:
             integration_hints.append(hint)
 
+    route = resolve_model_route(
+        settings,
+        model_role="text",
+        operation_name="section_contribution_composition",
+    )
+    writing_style = resolve_llm_writing_style(
+        settings,
+        operation_name="section_contribution_composition",
+        model_role="text",
+        route_override=route,
+    )
     prompt = build_section_composition_prompt(
         period_id=period.period_id,
         period_title=period.title,
@@ -543,7 +569,7 @@ def compose_section_contributions_with_llm(
         integration_hint_text=(
             "\n".join(f"- {item}" for item in integration_hints) or "- 无额外提示。"
         ),
-        style_instruction=settings.llm_writing_style_prompt,
+        style_instruction=writing_style.style_instruction,
     )
     response = invoke_structured_output_with_cache(
         settings=settings,
@@ -556,6 +582,7 @@ def compose_section_contributions_with_llm(
             "period_id": period.period_id,
             "section_id": planned_section.section_id,
             "prompt": prompt,
+            "writing_style": writing_style.to_cache_payload(),
         },
         response_validator=_validate_non_empty_composition_response,
     )
@@ -584,6 +611,8 @@ def compose_section_contributions_with_llm(
         planned_section_id=planned_section.section_id,
         section_role=planned_section.section_role,
         learning_goal=planned_section.learning_goal,
+        source_subtitle_ids=list(planned_section.source_subtitle_ids),
+        source_slide_ids=list(planned_section.source_slide_ids),
         source_contribution_ids=source_contribution_ids,
         issues=section_issues,
         warnings=section_warnings,
@@ -786,6 +815,17 @@ def compose_within_period_fragments_with_llm(
         if hint not in integration_hints:
             integration_hints.append(hint)
 
+    route = resolve_model_route(
+        settings,
+        model_role="text",
+        operation_name="within_period_composition",
+    )
+    writing_style = resolve_llm_writing_style(
+        settings,
+        operation_name="within_period_composition",
+        model_role="text",
+        route_override=route,
+    )
     prompt = build_within_period_composition_prompt(
         period_id=period.period_id,
         period_title=period.title,
@@ -794,7 +834,7 @@ def compose_within_period_fragments_with_llm(
         integration_hint_text=(
             "\n".join(f"- {item}" for item in integration_hints) or "- 无额外提示。"
         ),
-        style_instruction=settings.llm_writing_style_prompt,
+        style_instruction=writing_style.style_instruction,
     )
     logger.info(
         "Invoking LLM for within-period composition",
@@ -814,6 +854,7 @@ def compose_within_period_fragments_with_llm(
             cache_input_payload={
                 "period_id": period.period_id,
                 "prompt": prompt,
+                "writing_style": writing_style.to_cache_payload(),
             },
             response_validator=_validate_non_empty_composition_response,
         )

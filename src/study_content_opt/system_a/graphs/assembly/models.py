@@ -103,34 +103,39 @@ class SectionPlanningSubtitleReference(BaseModel):
     """section planner 可引用字幕候选。
 
     作用：
-        只暴露 planner 选取 provenance 所需的字幕标识和时间边界，
-        避免把原始字幕正文作为规划层输入。
+        暴露 planner 判断 section 边界与选取 provenance 所需的字幕证据，
+        避免额外再传一份拼接后的原始字幕全文。
 
     调用场景：
         `SectionPlanningContext` 中按 period 顺序携带，供 section planner
-        在生成 `source_subtitle_ids` 时选择合法来源。
+        在生成 `source_subtitle_ids` 时基于原始字幕内容选择合法来源。
     """
 
     subtitle_id: str
     start_ts: float
     end_ts: float
+    text: str
 
 
 class SectionPlanningSlideReference(BaseModel):
     """section planner 可引用 PPT 候选。
 
     作用：
-        只暴露 planner 选取 provenance 所需的 slide 标识、页码和粗类型，
-        不携带 VLM 摘要、抽取文字或逐页解释内容。
+        暴露 planner 判断 section 边界与选取 provenance 所需的课件证据，
+        避免额外再传普通课件参考块或面向用户的逐页解说。
 
     调用场景：
         `SectionPlanningContext` 中按 period 关联 slide 顺序携带，
-        供 section planner 在生成 `source_slide_ids` 时选择合法来源。
+        供 section planner 在生成 `source_slide_ids` 时基于课件内容选择合法来源。
     """
 
     slide_id: str
     page_index: int
     slide_type: str = "other"
+    extracted_text: str = ""
+    vlm_summary: str = ""
+    visual_entities: list[str] = Field(default_factory=list)
+    formula_notes: list[str] = Field(default_factory=list)
 
 
 class SectionPlanningContext(BaseModel):
@@ -557,6 +562,8 @@ class ComposedSection(BaseModel):
     作用：
         表示已经完成机械归组和结构性润色的最终内容段落，
         是渲染层直接消费的统一对象。
+        `source_subtitle_ids` 与 `source_slide_ids` 表示该 section 覆盖的原始资料范围；
+        `source_fragment_ids` 表示正文 cite 实际引用的策略 fragment，二者语义不同。
 
     调用场景：
         `compose_fragments()` 产出后写入图状态，渲染层遍历该对象生成 JSON 与 Markdown。
@@ -576,6 +583,8 @@ class ComposedSection(BaseModel):
     section_role: SectionRole | None = None
     learning_goal: str | None = None
     citation_spans: list[CitationSpan] = Field(default_factory=list)
+    source_subtitle_ids: list[str] = Field(default_factory=list)
+    source_slide_ids: list[str] = Field(default_factory=list)
     source_fragment_ids: list[str] = Field(default_factory=list)
     source_contribution_ids: list[str] = Field(default_factory=list)
     source_strategies: list[str] = Field(default_factory=list)

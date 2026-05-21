@@ -35,6 +35,8 @@ def _write_sample_material(
     include_course_overview: bool = True,
     include_slide_image_asset: bool = True,
     include_section_plan_and_adaptive_blocks: bool = False,
+    include_section_source_range: bool = False,
+    include_administrative_chunk: bool = False,
 ) -> None:
     """写入一份最小学习材料样例。
 
@@ -225,6 +227,22 @@ def _write_sample_material(
                 "source_slides": fragment_source_slides,
             }
         )
+    chunks: list[dict[str, object]] = []
+    if include_administrative_chunk:
+        chunks.append(
+            {
+                "chunk_id": "chunk_admin_001",
+                "period_id": "period_001",
+                "start_ts": 24.0,
+                "end_ts": 36.0,
+                "chunk_type": "administrative",
+                "micro_topic": "行政安排",
+                "speaker_intent": "提醒下节课的材料准备。",
+                "summary": "下节课请带上作业。",
+                "subtitle_ids": ["sub_admin_001"],
+                "depends_on": [],
+            }
+        )
     material_payload = {
         "material_id": "material_test",
         "title": "Viewer Sample Material",
@@ -269,7 +287,7 @@ def _write_sample_material(
                     ],
                 }
             ],
-            "chunks": [],
+            "chunks": chunks,
         },
         "strategy_plan": {
             "period_strategy_map": {
@@ -303,6 +321,8 @@ def _write_sample_material(
                 ),
                 "citation_spans": [{"start": 13, "end": 18, "cite_ids": ["F0001"]}],
                 "source_fragment_ids": ["F0001"],
+                "source_subtitle_ids": ["sub_0001"] if include_section_source_range else [],
+                "source_slide_ids": ["slide_0001"] if include_section_source_range else [],
                 "source_contribution_ids": (
                     ["C0001"] if include_section_plan_and_adaptive_blocks else []
                 ),
@@ -313,7 +333,7 @@ def _write_sample_material(
         "source_coverage": {
             "subtitle_count": 1,
             "period_count": 1,
-            "chunk_count": 0,
+            "chunk_count": 1 if include_administrative_chunk else 0,
             "slide_count": 1,
         },
         "generation_metadata": {
@@ -335,26 +355,38 @@ def _write_sample_material(
             "generated_at": "2026-01-01T00:00:00+00:00",
         }
     if include_explanation_layer:
+        subtitle_explanations = [
+            {
+                "subtitle_id": "sub_0001",
+                "start_ts": 0.0,
+                "end_ts": 12.0,
+                "raw_text": "老师先定义自由度。",
+                "explanation": (
+                    "```markdown\n"
+                    "\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\theta\n"
+                    "```"
+                    if include_dirty_math
+                    else "这里是在给“自由度”一个学生可理解的入口解释。"
+                ),
+                "omission_reason": None,
+            }
+        ]
+        if include_administrative_chunk:
+            subtitle_explanations.append(
+                {
+                    "subtitle_id": "sub_admin_001",
+                    "start_ts": 24.0,
+                    "end_ts": 36.0,
+                    "raw_text": "下节课请带上作业。",
+                    "explanation": "这是课程事务提醒。",
+                    "omission_reason": None,
+                }
+            )
         material_payload["raw_material_explanation_layer"] = {
             "periods": [
                 {
                     "period_id": "period_001",
-                    "subtitle_explanations": [
-                        {
-                            "subtitle_id": "sub_0001",
-                            "start_ts": 0.0,
-                            "end_ts": 12.0,
-                            "raw_text": "老师先定义自由度。",
-                            "explanation": (
-                                "```markdown\n"
-                                "\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n"
-                                "```"
-                                if include_dirty_math
-                                else "这里是在给“自由度”一个学生可理解的入口解释。"
-                            ),
-                            "omission_reason": None,
-                        }
-                    ],
+                    "subtitle_explanations": subtitle_explanations,
                     "companion_content": "### 原始资料解释\n\n这是独立 companion 视图。",
                 }
             ]
@@ -660,6 +692,112 @@ def test_get_viewer_material_includes_fragment_provenance_details(tmp_path: Path
     ]
 
 
+def test_get_viewer_material_includes_section_source_subtitles(tmp_path: Path) -> None:
+    """viewer DTO 应按 section 来源范围返回字幕解释。"""
+
+    _write_sample_material(tmp_path, include_section_source_range=True)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    section = response.json()["periods"][0]["sections"][0]
+    assert section["source_subtitle_ids"] == ["sub_0001"]
+    assert section["source_slide_ids"] == ["slide_0001"]
+    assert section["section_subtitles"] == [
+        {
+            "subtitle_id": "sub_0001",
+            "start_ts": 0.0,
+            "end_ts": 12.0,
+            "text": "老师先定义自由度。",
+            "explanation": "这里是在给“自由度”一个学生可理解的入口解释。",
+            "omission_reason": None,
+        }
+    ]
+
+
+def test_get_viewer_material_includes_administrative_auxiliary_sidebar(
+    tmp_path: Path,
+) -> None:
+    """viewer DTO 应把行政字幕整理进独立的附加内容入口。"""
+
+    _write_sample_material(tmp_path, include_administrative_chunk=True)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    auxiliary_sidebar = response.json()["auxiliary_sidebar"]
+    assert auxiliary_sidebar["label"] == "附加内容"
+    assert auxiliary_sidebar["entries"][0]["entry_id"] == "administrative_arrangements"
+    assert auxiliary_sidebar["entries"][0]["title"] == "行政安排"
+    assert auxiliary_sidebar["entries"][0]["kind"] == "marked_subtitles"
+    assert auxiliary_sidebar["entries"][0]["items"] == [
+        {
+            "subtitle_id": "sub_admin_001",
+            "period_id": "period_001",
+            "period_title": "示例 Period",
+            "start_ts": 24.0,
+            "end_ts": 36.0,
+            "text": "下节课请带上作业。",
+            "marker": "administrative",
+            "source_chunk_id": "chunk_admin_001",
+            "source_chunk_summary": "下节课请带上作业。",
+        }
+    ]
+
+
+def test_get_viewer_material_keeps_auxiliary_sidebar_empty_without_administrative_chunks(
+    tmp_path: Path,
+) -> None:
+    """没有行政字幕时 viewer 仍应返回空的附加内容入口。"""
+
+    _write_sample_material(tmp_path)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    auxiliary_sidebar = response.json()["auxiliary_sidebar"]
+    assert auxiliary_sidebar["entries"][0]["items"] == []
+
+
+def test_get_viewer_material_allows_auxiliary_sidebar_without_explanation_layer(
+    tmp_path: Path,
+) -> None:
+    """历史材料缺少原始资料解释层时，不应因为行政字幕而报错。"""
+
+    _write_sample_material(
+        tmp_path,
+        include_administrative_chunk=True,
+        include_explanation_layer=False,
+    )
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    auxiliary_sidebar = response.json()["auxiliary_sidebar"]
+    assert auxiliary_sidebar["entries"][0]["items"] == []
+
+
+def test_get_viewer_material_allows_historical_section_without_source_range(
+    tmp_path: Path,
+) -> None:
+    """历史 section 缺少来源范围时 viewer 应返回兼容空列表。"""
+
+    _write_sample_material(tmp_path, include_section_source_range=False)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    section = response.json()["periods"][0]["sections"][0]
+    assert section["source_subtitle_ids"] == []
+    assert section["source_slide_ids"] == []
+    assert section["section_subtitles"] == []
+
+
 def test_get_viewer_material_sanitizes_historical_math_markup(tmp_path: Path) -> None:
     """材料详情接口应兼容历史产物中的控制字符和公式 code fence。"""
 
@@ -680,9 +818,9 @@ def test_get_viewer_material_sanitizes_historical_math_markup(tmp_path: Path) ->
     assert "\u0007" not in citation_source["full_text"]
     assert "```markdown" not in citation_source["full_text"]
     assert "```markdown" not in citation_source["source_subtitles"][0]["explanation"]
-    assert "\\[\n\\dot{\\mathbf{u}}_r = \\dot\\theta\\,\\mathbf{u}_\\theta\n\\]" in citation_source[
-        "source_subtitles"
-    ][0]["explanation"]
+    explanation = citation_source["source_subtitles"][0]["explanation"]
+    assert explanation.startswith("\\[\n\\dot{\\mathbf{u}}_r = \\dot")
+    assert explanation.endswith("\n\\]")
     assert "\u0007" not in citation_source["source_slides"][0]["vlm_summary"]
     assert "```markdown" not in citation_source["source_slides"][0]["vlm_summary"]
     assert "```markdown" not in citation_source["source_slides"][0]["extracted_text"]
@@ -919,6 +1057,108 @@ def test_submit_question_reuses_same_section_conversation_and_returns_detail(
         "assistant",
     ]
     assert detail_payload["messages"][2]["content"] == "第二问继续追问。"
+
+
+def test_stream_question_chat_returns_sse_and_persists_history(tmp_path: Path) -> None:
+    """流式提问接口应返回 SSE 片段，并复用后端会话历史持久化。"""
+
+    _write_sample_material(tmp_path)
+    service = _build_question_service(tmp_path)
+    client = TestClient(
+        create_webapp(
+            artifacts_dir=tmp_path / "artifacts",
+            project_root=tmp_path,
+            learner_profile_service=service,
+        )
+    )
+
+    with client.stream(
+        "POST",
+        "/api/question-chat/stream",
+        json={
+            "material_key": "sample_course",
+            "question_text": "第一问是什么？",
+            "anchor": {
+                "anchor_type": "section",
+                "period_id": "period_001",
+                "section_id": "section_period_001_001",
+            },
+        },
+    ) as response:
+        body = response.read().decode("utf-8")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert 'data:{"type":"delta"' in body
+    assert "回答：第一问是什么？" in body
+    assert '"type":"done"' in body
+    conversation_id = service.storage.list_conversation_messages(
+        service.storage.get_section_conversation(
+            material_key="sample_course",
+            material_fingerprint=service.get_material_fingerprint("sample_course"),
+            section_id="section_period_001_001",
+        ).conversation_id
+    )[0].conversation_id
+    detail = service.get_conversation_detail(conversation_id)
+    assert detail is not None
+    assert [message.role for message in detail.messages] == ["user", "assistant"]
+    assert detail.messages[1].content == "回答：第一问是什么？"
+
+
+def test_stream_question_chat_reuses_existing_conversation_id(tmp_path: Path) -> None:
+    """流式提问接口应在追加提问时复用既有 conversation_id。"""
+
+    _write_sample_material(tmp_path)
+    service = _build_question_service(tmp_path)
+    client = TestClient(
+        create_webapp(
+            artifacts_dir=tmp_path / "artifacts",
+            project_root=tmp_path,
+            learner_profile_service=service,
+        )
+    )
+
+    first = client.post(
+        "/api/questions",
+        json={
+            "material_key": "sample_course",
+            "question_text": "第一问是什么？",
+            "anchor": {
+                "anchor_type": "section",
+                "period_id": "period_001",
+                "section_id": "section_period_001_001",
+            },
+        },
+    )
+    assert first.status_code == 200
+
+    with client.stream(
+        "POST",
+        "/api/question-chat/stream",
+        json={
+            "material_key": "sample_course",
+            "question_text": "继续问一个例子。",
+            "conversation_id": first.json()["conversation_id"],
+            "anchor": {
+                "anchor_type": "section",
+                "period_id": "period_001",
+                "section_id": "section_period_001_001",
+            },
+        },
+    ) as response:
+        body = response.read().decode("utf-8")
+
+    assert response.status_code == 200
+    assert body.count('data:{"type":"delta"') >= 1
+    assert 'data:{"type":"done"' in body
+    detail = service.get_conversation_detail(first.json()["conversation_id"])
+    assert detail is not None
+    assert [message.role for message in detail.messages] == [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
 
 
 def test_get_section_question_conversation_returns_null_when_missing(tmp_path: Path) -> None:

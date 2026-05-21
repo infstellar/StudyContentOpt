@@ -10,10 +10,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 
 from study_content_opt.config import AppSettings
 from study_content_opt.system_b.models import QuestionAnchor, QuestionSubmissionRequest
@@ -27,6 +29,8 @@ from study_content_opt.webapp.models import (
     LearnerProfileResponse,
     ManualStrategyInvocationRequestDTO,
     ManualStrategyInvocationResponseDTO,
+    QuestionChatStreamEventResponse,
+    QuestionChatStreamRequest,
     QuestionAnswerResponse,
     QuestionAnchorDTO,
     SubmitQuestionRequest,
@@ -219,6 +223,55 @@ def create_webapp(
                 error_message=result.answer.error_message,
             ),
         )
+
+    @app.post("/api/question-chat/stream")
+    def stream_question_chat(
+        request: QuestionChatStreamRequest,
+        background_tasks: BackgroundTasks,
+    ) -> StreamingResponse:
+        """以 SSE 方式返回适合 deep-chat 的流式问答事件。
+
+        作用：
+            让前端可以在同一会话内发送问题、消费增量文本，并在结束后拿到定稿元数据。
+
+        关键输入输出：
+            输入为材料 key、问题文本、会话 ID 和锚点；输出为 text/event-stream。
+
+        调用场景：
+            deep-chat 自定义 handler 提交消息时调用。
+        """
+
+        result_events = system_b_service.stream_question_chat(
+            QuestionSubmissionRequest(
+                material_key=request.material_key,
+                question_text=request.question_text,
+                conversation_id=request.conversation_id,
+                anchor=QuestionAnchor.model_validate(request.anchor.model_dump()),
+                selected_text=request.selected_text,
+                context_excerpt=request.context_excerpt,
+            )
+        )
+        if result_events:
+            background_tasks.add_task(
+                system_b_service.update_profile_for_question,
+                result_events[-1].question_id or "",
+            )
+
+        def event_stream():
+            for event in result_events:
+                payload = QuestionChatStreamEventResponse(
+                    type=event.type,
+                    text=event.text,
+                    conversation_id=event.conversation_id,
+                    question_id=event.question_id,
+                    content=event.content,
+                    answer_status=event.answer_status,
+                    error_message=event.error_message,
+                    created_at=event.created_at,
+                ).model_dump(mode="json")
+                yield f"data:{json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")
 
     @app.get(
         "/api/materials/{material_key:path}/sections/{section_id:path}/question-conversation",

@@ -16,4 +16,25 @@ build period section plan层没有写入config/llm_route_chains.yaml；添加规
 
 orchestrate_strategies应当逐period执行，而不是一次性执行。  
 
+解决缓存不在trace里显示的问题
+
 不要传入候选切点。
+
+提取行政安排字幕并统一向用户展示。
+
+历史会话改为课程全局，而不是逐section
+
+提问改为浮窗，不要一下就关掉了。
+
+分配section时，关键是老师强调的内容。老师花费时间越多的地方，需要分配更多的section。
+
+Langfuse tracing 最小修法备忘：
+- 当前 `execute_strategies` / `compose_fragments` 的 LLM 调用在并发线程中执行，LangChain/Langfuse callback 上下文没有稳定传播到 worker 线程，因此 Langfuse 里只能看到节点 span，看不到这些节点内部的 generation。
+- 先做低侵入修复：在 `src/study_content_opt/providers/parallel.py` 的 `run_parallel()` 中为每个 task 单独复制 `contextvars.copy_context()`，并用对应 context 执行 worker task。
+- 验证点：新增 provider 并发工具单测，确认并发 worker 能读取主线程设置的 contextvar；保留现有顺序归并语义；运行 assembly/slide_processing 相关并发回归测试。
+- 风险点：不能把同一个 Context 对象复用于多个并发 task；每个 task 必须独立 copy，否则 contextvars 会有并发进入限制。
+
+Langfuse tracing 完整修法备忘：
+- 后续再考虑让 `invoke_structured_output_with_cache()` 显式接收/获取 LangChain RunnableConfig，并在 `model.invoke()` 时传入带 `run_name=operation_name` 的 config。
+- 目标是让 Langfuse UI 中的 generation 不只显示 `ChatOpenAI` / `ChatGoogleGenerativeAI`，还能显示 `section_contribution_composition`、`raw_material_subtitle_explanations` 等业务 operation 名。
+- 需要单独设计 streaming fallback、Gemini local repair、缓存命中等非标准 LangChain 路径如何进入 trace；这部分不纳入最小修法。

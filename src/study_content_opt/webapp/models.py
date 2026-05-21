@@ -194,6 +194,59 @@ class ViewerCompanionBlock(BaseModel):
     default_collapsed: bool = True
 
 
+class ViewerAuxiliarySubtitleItem(BaseModel):
+    """viewer 辅助入口中的字幕条目对象。
+
+    作用：
+        表示一个可直接展示的标记字幕条目，保留原始字幕、时间范围、
+        所属 period 与来源 chunk 信息，供辅助侧栏和主内容区统一消费。
+
+    调用场景：
+        行政安排这类辅助入口在 viewer 详情接口中逐条返回时使用。
+    """
+
+    subtitle_id: str
+    period_id: str
+    period_title: str
+    start_ts: float
+    end_ts: float
+    text: str
+    marker: str
+    source_chunk_id: str
+    source_chunk_summary: str | None = None
+
+
+class ViewerAuxiliaryEntry(BaseModel):
+    """viewer 辅助侧栏入口对象。
+
+    作用：
+        描述左侧辅助区中的一个入口，例如“行政安排”，并携带该入口下的条目列表。
+
+    调用场景：
+        `ViewerMaterial.auxiliary_sidebar.entries` 用于前端渲染左侧辅助导航和主内容区。
+    """
+
+    entry_id: str
+    title: str
+    kind: Literal["marked_subtitles"]
+    items: list[ViewerAuxiliarySubtitleItem] = Field(default_factory=list)
+
+
+class ViewerAuxiliarySidebar(BaseModel):
+    """viewer 辅助侧栏对象。
+
+    作用：
+        为左侧栏提供独立于 period 的附加内容入口区，当前首版承载行政安排，
+        后续可继续扩展课程资料或其它非主线内容入口。
+
+    调用场景：
+        `ViewerMaterial` 详情接口返回时附带该对象，前端按入口列表渲染辅助导航。
+    """
+
+    label: str = "附加内容"
+    entries: list[ViewerAuxiliaryEntry] = Field(default_factory=list)
+
+
 class ViewerCourseOverview(BaseModel):
     """viewer 课程梗概对象。
 
@@ -324,7 +377,9 @@ class ViewerSection(BaseModel):
 
     作用：
         表示前端正文阅读区使用的单个 section，
-        除正文外还补充渲染提示和交互上下文。
+        除正文外还补充渲染提示、交互上下文和 section 级原始资料覆盖范围。
+        `source_subtitle_ids`/`source_slide_ids` 是 section 覆盖范围，
+        `citation_sources` 仍表示正文 cite 的 fragment 级来源。
 
     调用场景：
         材料详情接口中的前置段落、period 段落和后置段落都会使用该对象。
@@ -345,6 +400,9 @@ class ViewerSection(BaseModel):
     learning_goal: str | None = None
     citation_spans: list[ViewerCitationSpan] = Field(default_factory=list)
     citation_sources: list[ViewerCitationSource] = Field(default_factory=list)
+    source_subtitle_ids: list[str] = Field(default_factory=list)
+    source_slide_ids: list[str] = Field(default_factory=list)
+    section_subtitles: list[ViewerCitationSubtitleSource] = Field(default_factory=list)
     source_fragment_ids: list[str] = Field(default_factory=list)
     source_contribution_ids: list[str] = Field(default_factory=list)
     source_strategies: list[str] = Field(default_factory=list)
@@ -459,6 +517,7 @@ class ViewerMaterial(BaseModel):
     title: str
     capabilities: ViewerCapabilities = Field(default_factory=ViewerCapabilities)
     course_overview: ViewerCourseOverview | None = None
+    auxiliary_sidebar: ViewerAuxiliarySidebar = Field(default_factory=ViewerAuxiliarySidebar)
     before_all_sections: list[ViewerSection] = Field(default_factory=list)
     periods: list[ViewerPeriod] = Field(default_factory=list)
     after_all_sections: list[ViewerSection] = Field(default_factory=list)
@@ -534,6 +593,37 @@ class SubmitQuestionResponse(BaseModel):
     conversation_id: str
     question_id: str
     answer: QuestionAnswerResponse
+
+
+class QuestionChatStreamRequest(SubmitQuestionRequest):
+    """流式提问请求 DTO。
+
+    作用：
+        复用普通提问的材料、问题、会话和锚点字段，作为 deep-chat 流式入口请求体。
+
+    调用场景：
+        `POST /api/question-chat/stream` 路由读取后转换为 system_b 请求。
+    """
+
+
+class QuestionChatStreamEventResponse(BaseModel):
+    """流式提问 SSE 事件 DTO。
+
+    作用：
+        约束后端写入 SSE `data:` 的 JSON 形状，包含增量文本和最终会话元数据。
+
+    调用场景：
+        question chat 流式路由序列化每个事件时使用。
+    """
+
+    type: Literal["delta", "done", "error"]
+    text: str | None = None
+    conversation_id: str | None = None
+    question_id: str | None = None
+    content: str | None = None
+    answer_status: Literal["answered", "failed"] | None = None
+    error_message: str | None = None
+    created_at: str | None = None
 
 
 class ManualStrategyInvocationRequestDTO(BaseModel):

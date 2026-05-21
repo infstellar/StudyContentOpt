@@ -19,7 +19,7 @@ from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import HumanMessage
 from pydantic import ValidationError
 
-from study_content_opt.config import AppSettings
+from study_content_opt.config import AppSettings, LLMOperationOverride, LLMWritingStylePrompts
 from study_content_opt.domain.models import (
     Chunk,
     ChunkType,
@@ -51,6 +51,9 @@ from study_content_opt.system_a.graphs.assembly.models import (
     LearningMaterial,
     PeriodSectionPlan,
     PlannedSection,
+    QuizOptionPayload,
+    QuizQuestionPayload,
+    QuizStructuredPayload,
     RawMaterialExplanationLayer,
     RawMaterialPeriodExplanation,
     RawMaterialSubtitleExplanation,
@@ -554,7 +557,7 @@ def test_build_single_period_context_can_include_raw_transcript() -> None:
 
 
 def test_build_section_planning_context_uses_minimal_inputs() -> None:
-    """section planning 上下文应只携带规划必要信息和可引用来源边界。"""
+    """section planning 上下文应携带规划必要信息和可引用来源证据。"""
 
     period = _build_periods()[0].model_copy(
         update={
@@ -575,13 +578,15 @@ def test_build_section_planning_context_uses_minimal_inputs() -> None:
         "sub_0001",
         "sub_0002",
     ]
+    assert context.subtitle_references[0].text == "First part introduction."
     assert [item.slide_id for item in context.slide_references] == ["slide_001"]
+    assert context.slide_references[0].vlm_summary == "第一页摘要。"
     assert not hasattr(context, "raw_transcript")
     assert not hasattr(context, "section_plan")
 
 
 def test_period_section_planning_prompt_excludes_display_context() -> None:
-    """section planner prompt 不应包含展示层解释、课件参考或原始字幕拼接块。"""
+    """section planner prompt 应包含引用证据但不包含展示层或重复块。"""
 
     period = _build_periods()[0].model_copy(
         update={
@@ -604,15 +609,16 @@ def test_period_section_planning_prompt_excludes_display_context() -> None:
     prompt = build_period_section_planning_prompt(context=context)
 
     assert "subtitle_id: sub_0001" in prompt
+    assert "text: First part introduction." in prompt
     assert "slide_id: slide_001" in prompt
+    assert "vlm_summary: 第一页摘要。" in prompt
+    assert "extracted_text: 第一页抽取文字。" in prompt
     assert "source_subtitle_ids" in prompt
     assert "source_slide_ids" in prompt
     assert "## 原始资料解释层" not in prompt
     assert "课件参考：" not in prompt
     assert "原始字幕：" not in prompt
     assert "First part introduction. First part detail." not in prompt
-    assert "第一页摘要。" not in prompt
-    assert "第一页抽取文字。" not in prompt
 
 
 def test_build_period_section_plan_does_not_inject_raw_material_explanation(
@@ -1429,6 +1435,35 @@ def test_compose_fragments_uses_planned_sections_without_recutting(monkeypatch) 
     ]
 
 
+def test_compose_empty_planned_section_preserves_section_source_range() -> None:
+    """空 contribution 的 planned section 仍应保留 section 级来源范围。"""
+
+    period = _build_periods()[0]
+    planned_section = PlannedSection(
+        section_id="section_period_001_001",
+        period_id=period.period_id,
+        order=1,
+        title="非连续字幕锚点",
+        learning_goal="理解规划 section 覆盖的原始资料。",
+        section_role="orientation",
+        source_subtitle_ids=["sub_0001", "sub_0003"],
+        source_slide_ids=["slide_0001"],
+        boundary_rationale="测试显式来源列表不能被空 contribution 丢弃。",
+    )
+
+    section = compose_section_contributions_with_llm(
+        period=period,
+        planned_section=planned_section,
+        contributions=[],
+        registry=build_default_strategy_registry(AppSettings(llm_model="test-model")),
+        settings=AppSettings(llm_model="test-model"),
+    )
+
+    assert section.source_subtitle_ids == ["sub_0001", "sub_0003"]
+    assert section.source_slide_ids == ["slide_0001"]
+    assert section.source_fragment_ids == []
+
+
 def test_compose_fragments_records_unassigned_section_contribution(monkeypatch) -> None:
     """无法归属 planned section 的 contribution 应记录 validation issue。"""
 
@@ -1490,7 +1525,7 @@ def test_compose_fragments_records_unassigned_section_contribution(monkeypatch) 
 
 
 def test_compose_fragments_turns_interactive_fragments_into_adaptive_blocks() -> None:
-    """交互型 fragment 应进入 adaptive block 通道，而不是正文 section。"""
+    """结构化 quiz fragment 应只保留给 interactive block 通道。"""
 
     period = _build_periods()[0]
     quiz_fragment = StrategyFragment(
@@ -1501,6 +1536,21 @@ def test_compose_fragments_turns_interactive_fragments_into_adaptive_blocks() ->
         source_tag="quiz",
         content="练习卡内容。",
         composition_mode="preserve_as_interactive_block",
+        structured_payload=QuizStructuredPayload(
+            title="检查自由度理解",
+            questions=[
+                QuizQuestionPayload(
+                    question_id="q1",
+                    prompt="自由度主要描述什么？",
+                    options=[
+                        QuizOptionPayload(option_id="A", text="独立变量个数"),
+                        QuizOptionPayload(option_id="B", text="样本总数"),
+                    ],
+                    correct_option_id="A",
+                    explanation="自由度描述系统状态所需的独立变量个数。",
+                )
+            ],
+        ),
     )
 
     state = compose_fragments(
@@ -1513,8 +1563,7 @@ def test_compose_fragments_turns_interactive_fragments_into_adaptive_blocks() ->
     )
 
     assert state["composed_sections"] == []
-    assert state["adaptive_period_blocks"][0].interaction_type == "quiz"
-    assert state["adaptive_period_blocks"][0].placement == "period_supplement"
+    assert state["adaptive_period_blocks"] == []
 
 
 def test_compose_fragments_marks_composition_failure_unacceptable(monkeypatch) -> None:
@@ -1760,6 +1809,68 @@ def test_build_strategy_execution_prompt_includes_style_instruction() -> None:
     assert "subtitle_id: sub_0001" in prompt
 
 
+def test_faq_strategy_uses_model_specific_writing_style_configuration() -> None:
+    """FAQ 策略应按路由解析文风，Gemini 显式空配置不注入文风。"""
+
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    period = _build_periods()[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(
+                    slide_id="slide_001",
+                    page_index=1,
+                    vlm_summary="第一页摘要",
+                    extracted_text="第一页文字",
+                )
+            ]
+        }
+    )
+    context = build_single_period_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+    settings = AppSettings(
+        llm_model="gpt-5.4-high",
+        llm_writing_style_prompt="不要分点回复，写成有层次的一段话。",
+        llm_writing_style_prompts=LLMWritingStylePrompts(
+            providers={
+                "openai": "不要分点回复，写成有层次的一段话。",
+                "google_genai": "",
+            }
+        ),
+        llm_operation_overrides={
+            "strategy_execution_text_faq": LLMOperationOverride(
+                provider="google_genai",
+                model="gemini-3.1-pro",
+            )
+        },
+        _env_file=None,
+    )
+
+    prompt = FAQStrategy(settings).build_prompt(context)
+
+    assert "## 文风要求" not in prompt
+    assert "不要分点回复，写成有层次的一段话。" not in prompt
+
+    openai_prompt = FAQStrategy(
+        AppSettings(
+            llm_model="gpt-5.4-high",
+            llm_writing_style_prompts=LLMWritingStylePrompts(
+                providers={
+                    "openai": "不要分点回复，写成有层次的一段话。",
+                    "google_genai": "",
+                }
+            ),
+            _env_file=None,
+        )
+    ).build_prompt(context)
+    assert "## 文风要求" in openai_prompt
+    assert "不要分点回复，写成有层次的一段话。" in openai_prompt
+
+
 def test_period_summary_is_preserved_in_period_and_context() -> None:
     """period 摘要应作为稳定字段保留，并进入策略上下文。"""
 
@@ -1900,6 +2011,7 @@ def test_default_strategy_limits_fragment_count_in_prompt_and_schema() -> None:
 
     assert "返回 1 到 3 个 fragments" in prompt
     assert "返回 1 到 8 个 fragments" not in prompt
+
     with pytest.raises(ValidationError):
         LLMStrategyFragmentResponse(
             fragments=[
@@ -1978,10 +2090,11 @@ def test_build_section_composition_prompt_requires_information_point_preservatio
         style_instruction="保持口语化。",
     )
 
-    assert "润色器不是摘要器" in prompt
+    assert "你的任务不是改写文风，也不是重新摘要" in prompt
+    assert "只允许做三类操作：重排现有片段、增加过渡句、补充必要的连接性说明" in prompt
+    assert "不得改写、压缩、删减、替换或重述任何 fragment 原文内容" in prompt
     assert "每个 contribution 的独立信息点都必须在最终正文中可见" in prompt
-    assert "只允许删除重复或近重复表达" in prompt
-    assert "禁止把多个具体信息点压缩成一句泛泛总结" in prompt
+    assert "只有重复或近重复表达可以通过并列排列来减少重复感" in prompt
     assert "每个输入 contribution 对应的 cite id 都必须至少出现一次" in prompt
     assert "保持口语化。" in prompt
 
@@ -1992,7 +2105,10 @@ def test_compose_section_contributions_warns_when_input_cite_is_not_covered(
 ) -> None:
     """section 润色缺少输入 cite 覆盖时应记录告警但不中断流程。"""
 
-    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    settings = AppSettings(
+        llm_model="test-model",
+        cache_dir=tmp_path / ".cache",
+    )
     period = _build_periods()[0]
     planned_section = PlannedSection(
         section_id="section_period_001_001",
@@ -2243,7 +2359,14 @@ def test_compose_within_period_fragments_accepts_short_valid_llm_output(
 ) -> None:
     """短于输入的有效 LLM-B 结果不应再被压缩阈值拒绝。"""
 
-    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    settings = AppSettings(
+        llm_model="test-model",
+        cache_dir=tmp_path / ".cache",
+        llm_writing_style_prompts=LLMWritingStylePrompts(
+            providers={"openai": "组合正文要自然清楚。"}
+        ),
+        _env_file=None,
+    )
     period = _build_periods()[0]
     registry = build_default_strategy_registry(settings)
     fragments = [
@@ -3209,7 +3332,14 @@ def test_compose_within_period_skips_interactive_quiz_fragments(
 ) -> None:
     """正文融合输入应跳过 interactive block，避免 quiz 答案解析泄露给 LLM-B。"""
 
-    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    settings = AppSettings(
+        llm_model="test-model",
+        cache_dir=tmp_path / ".cache",
+        llm_writing_style_prompts=LLMWritingStylePrompts(
+            providers={"openai": "组合正文要自然清楚。"}
+        ),
+        _env_file=None,
+    )
     period = _build_periods()[0]
     registry = build_default_strategy_registry(settings)
     fragments = [
@@ -3234,8 +3364,14 @@ def test_compose_within_period_skips_interactive_quiz_fragments(
 
     def _fake_invoke(**kwargs):
         prompt = kwargs["cache_input_payload"]["prompt"]
+        writing_style = kwargs["cache_input_payload"]["writing_style"]
         assert "需要 LLM-B 组合的正文" in prompt
         assert "QUIZ_ANSWER_LEAK" not in prompt
+        assert "组合正文要自然清楚。" in prompt
+        assert writing_style["injected"] is True
+        assert writing_style["source"] == "providers.openai"
+        assert writing_style["length"] == len("组合正文要自然清楚。")
+        assert writing_style["hash"]
         return LLMComposedSectionResponse(
             sections=[
                 {

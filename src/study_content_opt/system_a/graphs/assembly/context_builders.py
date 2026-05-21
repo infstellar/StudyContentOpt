@@ -127,12 +127,12 @@ def build_section_planning_context(
 
     作用：
         为 base section planning 提供最小必要输入，只携带 period 摘要、
-        chunk 摘要和可引用来源候选，避免把策略层原文或展示层解释带入。
+        chunk 摘要和可引用来源证据，避免把策略层自由文本块或展示层解释带入。
 
     关键输入输出：
         输入为 period、当前 period 的 chunks 和字幕索引；
         输出为 `SectionPlanningContext`，其中字幕和 slide 候选仅包含
-        planner 选源所需的稳定标识与轻量定位字段。
+        planner 规划边界与选源所需的稳定标识、定位字段和原始证据内容。
 
     调用场景：
         `build_period_section_plan()` 在调用 section planner 前使用。
@@ -146,6 +146,7 @@ def build_section_planning_context(
                 subtitle_id=subtitle_lookup[item_id].subtitle_id,
                 start_ts=subtitle_lookup[item_id].start_ts,
                 end_ts=subtitle_lookup[item_id].end_ts,
+                text=subtitle_lookup[item_id].text,
             )
             for item_id in period.subtitle_ids
             if item_id in subtitle_lookup
@@ -155,6 +156,10 @@ def build_section_planning_context(
                 slide_id=item.slide_id,
                 page_index=item.page_index,
                 slide_type=item.slide_type,
+                extracted_text=item.extracted_text,
+                vlm_summary=item.vlm_summary,
+                visual_entities=item.visual_entities,
+                formula_notes=item.formula_notes,
             )
             for item in period.slide_units
         ],

@@ -31,6 +31,9 @@ from study_content_opt.system_a.graphs.assembly.models import (
 from study_content_opt.system_b.service import compute_material_fingerprint
 from study_content_opt.webapp.models import (
     InteractionContext,
+    ViewerAuxiliaryEntry,
+    ViewerAuxiliarySidebar,
+    ViewerAuxiliarySubtitleItem,
     ViewerAdaptivePeriodBlock,
     ViewerCitationSlideSource,
     ViewerCitationSource,
@@ -187,6 +190,10 @@ class ArtifactMaterialService:
             item.period_id: ViewerPeriodMetadata.model_validate(item.model_dump(mode="json"))
             for item in learning_material.period_metadata
         }
+        auxiliary_sidebar = self._build_viewer_auxiliary_sidebar(
+            learning_material=learning_material,
+            explanation_lookup=explanation_lookup,
+        )
         before_all_sections = [
             self._build_viewer_section(
                 section=section,
@@ -276,6 +283,7 @@ class ArtifactMaterialService:
                 if learning_material.course_overview is not None
                 else None
             ),
+            auxiliary_sidebar=auxiliary_sidebar,
             before_all_sections=before_all_sections,
             periods=periods,
             after_all_sections=after_all_sections,
@@ -406,6 +414,94 @@ class ArtifactMaterialService:
             return {}
         return {item.period_id: item for item in explanation_layer.periods}
 
+    def _build_viewer_auxiliary_sidebar(
+        self,
+        *,
+        learning_material: LearningMaterial,
+        explanation_lookup: dict[str, RawMaterialPeriodExplanation],
+    ) -> ViewerAuxiliarySidebar:
+        """构造 viewer 辅助侧栏数据。
+
+        作用：
+            从 content_core.chunks 中筛选行政类 chunk，并结合原始资料解释层
+            反查字幕正文与时间范围，组装成前端可直接渲染的附加内容入口。
+
+        关键输入输出：
+            输入为完整学习材料和 period 解释查找表；输出为包含“行政安排”入口的侧栏对象。
+
+        调用场景：
+            `load_viewer_material()` 在构造 `ViewerMaterial` 详情时调用。
+        """
+
+        period_lookup = {
+            period.period_id: period.title for period in learning_material.content_core.periods
+        }
+        period_order_lookup = {
+            period.period_id: index for index, period in enumerate(learning_material.content_core.periods)
+        }
+        administrative_items: list[ViewerAuxiliarySubtitleItem] = []
+        seen_subtitle_ids: set[str] = set()
+        administrative_chunks = [
+            chunk
+            for chunk in learning_material.content_core.chunks
+            if chunk.chunk_type == "administrative"
+        ]
+        administrative_chunks.sort(
+            key=lambda chunk: (
+                period_order_lookup.get(chunk.period_id, len(period_order_lookup)),
+                chunk.start_ts,
+                chunk.end_ts,
+                chunk.chunk_id,
+            )
+        )
+        for chunk in administrative_chunks:
+            explanation_period = explanation_lookup.get(chunk.period_id)
+            if explanation_period is None:
+                continue
+            subtitle_lookup = {
+                item.subtitle_id: item for item in explanation_period.subtitle_explanations
+            }
+            for subtitle_id in chunk.subtitle_ids:
+                if subtitle_id in seen_subtitle_ids:
+                    continue
+                subtitle = subtitle_lookup.get(subtitle_id)
+                if subtitle is None:
+                    continue
+                seen_subtitle_ids.add(subtitle_id)
+                administrative_items.append(
+                    ViewerAuxiliarySubtitleItem(
+                        subtitle_id=subtitle.subtitle_id,
+                        period_id=chunk.period_id,
+                        period_title=period_lookup.get(chunk.period_id, chunk.period_id),
+                        start_ts=subtitle.start_ts,
+                        end_ts=subtitle.end_ts,
+                        text=sanitize_markdown_text(subtitle.raw_text),
+                        marker=str(chunk.chunk_type.value),
+                        source_chunk_id=chunk.chunk_id,
+                        source_chunk_summary=(
+                            sanitize_markdown_text(chunk.summary) if chunk.summary else None
+                        ),
+                    )
+                )
+        administrative_items.sort(
+            key=lambda item: (
+                period_order_lookup.get(item.period_id, len(period_order_lookup)),
+                item.start_ts,
+                item.end_ts,
+                item.subtitle_id,
+            )
+        )
+        return ViewerAuxiliarySidebar(
+            entries=[
+                ViewerAuxiliaryEntry(
+                    entry_id="administrative_arrangements",
+                    title="行政安排",
+                    kind="marked_subtitles",
+                    items=administrative_items,
+                )
+            ]
+        )
+
     def _build_viewer_section(
         self,
         *,
@@ -444,71 +540,22 @@ class ArtifactMaterialService:
             fragment = fragment_lookup.get(fragment_id)
             if fragment is None:
                 continue
-            resolved_period_id = fragment.period_id or section.period_id
-            explanation_period = explanation_lookup.get(resolved_period_id)
-            subtitle_explanation_lookup = (
-                {
-                    item.subtitle_id: item
-                    for item in explanation_period.subtitle_explanations
-                }
-                if explanation_period is not None
-                else {}
-            )
-            sanitized_full_text = sanitize_markdown_text(fragment.content)
             citation_sources.append(
-                ViewerCitationSource(
-                    cite_id=fragment_id,
-                    strategy_name=fragment.strategy_name,
-                    source_tag=fragment.source_tag,
-                    content_type=fragment.content_type,
-                    category_label=_resolve_citation_category_label(fragment),
-                    preview_text=self._build_preview_text(sanitized_full_text),
-                    full_text=sanitized_full_text,
-                    structured_payload=self._build_viewer_structured_payload(fragment),
-                    source_subtitle_ids=list(fragment.source_subtitle_ids),
-                    source_slide_ids=list(fragment.source_slide_ids),
-                    source_subtitles=[
-                        ViewerCitationSubtitleSource(
-                            subtitle_id=item.subtitle_id,
-                            start_ts=item.start_ts,
-                            end_ts=item.end_ts,
-                            text=sanitize_markdown_text(item.text),
-                            explanation=(
-                                sanitize_markdown_text(
-                                    subtitle_explanation_lookup[item.subtitle_id].explanation or ""
-                                )
-                                if item.subtitle_id in subtitle_explanation_lookup
-                                and subtitle_explanation_lookup[item.subtitle_id].explanation
-                                else None
-                            ),
-                            omission_reason=(
-                                subtitle_explanation_lookup[item.subtitle_id].omission_reason
-                                if item.subtitle_id in subtitle_explanation_lookup
-                                else None
-                            ),
-                        )
-                        for item in fragment.source_subtitles
-                    ],
-                    source_slides=[
-                        ViewerCitationSlideSource(
-                            slide_id=item.slide_id,
-                            page_index=item.page_index,
-                            image_url=(
-                                slide_image_lookup.get((resolved_period_id, item.slide_id))
-                                if resolved_period_id is not None
-                                else None
-                            ),
-                            vlm_summary=sanitize_markdown_text(item.vlm_summary),
-                            extracted_text=sanitize_markdown_text(item.extracted_text),
-                            visual_entities=list(item.visual_entities),
-                            formula_notes=[
-                                sanitize_markdown_text(note) for note in item.formula_notes
-                            ],
-                        )
-                        for item in fragment.source_slides
-                    ],
+                self._build_viewer_citation_source(
+                    fragment_id=fragment_id,
+                    fragment=fragment,
+                    fallback_period_id=section.period_id,
+                    explanation_lookup=explanation_lookup,
+                    slide_image_lookup=slide_image_lookup,
                 )
             )
+        section_subtitle_ids = list(getattr(section, "source_subtitle_ids", []) or [])
+        section_slide_ids = list(getattr(section, "source_slide_ids", []) or [])
+        section_subtitles = self._build_viewer_section_subtitles(
+            period_id=section.period_id,
+            source_subtitle_ids=section_subtitle_ids,
+            explanation_lookup=explanation_lookup,
+        )
         return ViewerSection(
             section_id=section.section_id,
             period_id=section.period_id,
@@ -532,6 +579,9 @@ class ArtifactMaterialService:
                 for item in section.citation_spans
             ],
             citation_sources=citation_sources,
+            source_subtitle_ids=section_subtitle_ids,
+            source_slide_ids=section_slide_ids,
+            section_subtitles=section_subtitles,
             source_fragment_ids=list(section.source_fragment_ids),
             source_contribution_ids=list(section.source_contribution_ids),
             source_strategies=list(section.source_strategies),
@@ -543,6 +593,54 @@ class ArtifactMaterialService:
                 anchor_type="section",
             ),
         )
+
+    def _build_viewer_section_subtitles(
+        self,
+        *,
+        period_id: str | None,
+        source_subtitle_ids: list[str],
+        explanation_lookup: dict[str, RawMaterialPeriodExplanation],
+    ) -> list[ViewerCitationSubtitleSource]:
+        """按 section 来源范围组装字幕解释列表。
+
+        作用：
+            复用原始资料解释层，为没有正文 cite 的 section 也提供可展开的字幕与解释。
+
+        关键输入输出：
+            输入为 section 的 period 和字幕 id 列表；输出为按 id 顺序排列的 viewer 字幕来源。
+
+        调用场景：
+            `_build_viewer_section()` 构造 section 级来源框 DTO 时调用。
+        """
+
+        if period_id is None or not source_subtitle_ids:
+            return []
+        explanation_period = explanation_lookup.get(period_id)
+        if explanation_period is None:
+            return []
+        subtitle_lookup = {
+            item.subtitle_id: item for item in explanation_period.subtitle_explanations
+        }
+        subtitles: list[ViewerCitationSubtitleSource] = []
+        for subtitle_id in source_subtitle_ids:
+            item = subtitle_lookup.get(subtitle_id)
+            if item is None:
+                continue
+            subtitles.append(
+                ViewerCitationSubtitleSource(
+                    subtitle_id=item.subtitle_id,
+                    start_ts=item.start_ts,
+                    end_ts=item.end_ts,
+                    text=sanitize_markdown_text(item.raw_text),
+                    explanation=(
+                        sanitize_markdown_text(item.explanation)
+                        if item.explanation
+                        else None
+                    ),
+                    omission_reason=item.omission_reason,
+                )
+            )
+        return subtitles
 
     def _build_viewer_citation_source(
         self,

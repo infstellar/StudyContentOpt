@@ -4,12 +4,12 @@
 
 ## What Changes
 
-- 收紧 period section planner 的输入契约：planner 只接收 period 元信息、period summary、chunk 摘要、结构化规划要求和可引用来源 id 清单。
+- 收紧 period section planner 的输入契约：planner 只接收 period 元信息、period summary、chunk 摘要、结构化规划要求和带内容的可引用来源证据清单。
 - 从 section planning prompt 中移除原始资料解释层 companion 内容，避免用户展示层反向影响 base section plan。
 - 从 section planning prompt 中移除普通“课件参考”块和原始字幕拼接文本，避免与后续可引用字幕 / PPT 列表重复。
 - 拆出 planner 专用的 `SectionPlanningContext`，不再复用偏策略生成语义的 `SinglePeriodStrategyContext` 作为 section planner 输入。
-- 保留可引用字幕 / PPT 列表作为合法 provenance 边界，但不再额外传一份同语义的自由文本上下文。
-- 更新相关测试，确保 planner prompt 不包含原始资料解释层、PPT 逐页解说、课件参考和原始字幕拼接块，同时仍能看到合法 `subtitle_id` / `slide_id` 候选。
+- 保留可引用字幕 / PPT 列表作为合法 provenance 边界，并在清单内携带字幕文本与 PPT 轻量内容；不再额外传一份同语义的自由文本上下文。
+- 更新相关测试，确保 planner prompt 不包含原始资料解释层、PPT 逐页解说、课件参考和原始字幕拼接块，同时仍能看到合法 `subtitle_id` / `slide_id` 候选及其证据内容。
 
 ## Capabilities
 

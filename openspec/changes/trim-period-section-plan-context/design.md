@@ -10,7 +10,7 @@
 - 让 period section planner 只接收规划所需的最小上下文。
 - 拆出 `SectionPlanningContext`，用类型边界区分 section planning 与普通策略生成上下文。
 - 去掉原始资料解释层、PPT 逐页解说、课件参考和原始字幕拼接文本这类重复或面向展示的输入。
-- 保留合法 provenance 白名单，让模型仍能基于 `subtitle_id` / `slide_id` 做受限规划。
+- 保留带内容的合法 provenance 证据清单，让模型仍能基于 `subtitle_id` / `slide_id` 做受限规划。
 - 让相关规范、测试和实现保持一致。
 
 **Non-Goals:**
@@ -22,9 +22,9 @@
 
 ## Decisions
 
-1. **把 section planner 输入收敛为“规划上下文 + 可引用白名单”**
-   - 选择保留 `period summary`、`chunk 摘要`、当前 period 元信息以及 `source_subtitle_ids` / `source_slide_ids` 的受限引用视图。
-   - 选择移除原始资料解释层、原始字幕拼接文本和普通课件参考块，因为它们与后续可引用来源重复，而且会把展示层语义带进规划层。
+1. **把 section planner 输入收敛为“规划上下文 + 可引用证据清单”**
+   - 选择保留 `period summary`、`chunk 摘要`、当前 period 元信息以及带内容的 `subtitle_id` / `slide_id` 可引用证据清单。
+   - 选择移除原始资料解释层、原始字幕拼接文本和普通课件参考块，因为这些是额外自由文本块；可引用清单本身仍应携带字幕文本和 PPT 轻量内容，供 planner 判断来源是否支撑 section。
    - 备选方案是继续保留这些自由文本，但只在 prompt 中降权；这个方案实现简单，却无法真正解决上下文污染和 token 冗余，所以不选。
 
 2. **把原始资料解释层的职责继续限定在展示与 cite 解释，不再参与 base section planning**
@@ -39,13 +39,13 @@
 
 4. **新增 `SectionPlanningContext`，不再让 planner 复用 `SinglePeriodStrategyContext`**
    - `SinglePeriodStrategyContext` 仍服务普通教学策略，允许携带策略生成所需的原始字幕、字幕单元、slide 图片开关和 section plan 等字段。
-   - `SectionPlanningContext` 只服务 base section planner，字段应围绕 period 元信息、period summary、chunk 摘要和可引用来源候选组织。
+   - `SectionPlanningContext` 只服务 base section planner，字段应围绕 period 元信息、period summary、chunk 摘要和可引用来源证据组织。
    - 备选方案是在 prompt 渲染函数里继续接收 `SinglePeriodStrategyContext`，但只挑选部分字段；这个方案改动较少，却无法从类型层阻止后续把策略层字段重新传入 planner，所以不选。
 
 ## Risks / Trade-offs
 
-- [风险] planner 因上下文变少而更保守，容易产出单 section → [缓解] 保留 `chunk 摘要`、`period summary` 和合法来源白名单，并用测试观察 section 数量分布。
-- [风险] 去掉原始字幕后，planner 可能缺少细粒度锚点 → [缓解] 继续保留 `source_subtitle_ids` / `source_slide_ids` 作为可引用边界，而不是自由文本。
+- [风险] planner 因上下文变少而更保守，容易产出单 section → [缓解] 保留 `chunk 摘要`、`period summary` 和带内容的合法来源证据清单。
+- [风险] 去掉原始字幕拼接全文后，planner 可能缺少细粒度锚点 → [缓解] 在可引用字幕清单内保留逐条字幕文本，在可引用 PPT 清单内保留轻量课件内容，而不是额外传自由文本块。
 - [风险] 新增上下文对象带来少量模型和构造函数重复 → [缓解] 只抽取 planner 专用的最小字段，不复制普通策略上下文的完整能力。
 - [风险] 规范和实现不同步 → [缓解] 同步更新 prompt 构造、相关单测和 OpenSpec spec，确保 contract 一致。
 

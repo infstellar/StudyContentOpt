@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextvars
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 
@@ -23,6 +24,8 @@ def run_parallel[ResultT](
 
     作用：
         使用线程池执行无共享写入依赖的任务，并保证返回结果与输入任务顺序一致。
+        提交任务时会传播当前线程的 `contextvars` 上下文，便于 LangChain / Langfuse tracing
+        在 worker 线程中继续挂载子调用。
 
     关键输入输出：
         输入为零个或多个无参 callable 和最大并发数，输出为与任务列表一一对应的结果列表。
@@ -38,5 +41,8 @@ def run_parallel[ResultT](
 
     worker_count = min(max_workers, len(tasks))
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        futures = [executor.submit(task) for task in tasks]
+        futures = [
+            executor.submit(contextvars.copy_context().run, task)
+            for task in tasks
+        ]
         return [future.result() for future in futures]

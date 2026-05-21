@@ -8,6 +8,7 @@
  */
 
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import "./registerDeepChat";
 
 import {
   fetchQuestionConversationDetail,
@@ -16,7 +17,7 @@ import {
   fetchViewerMaterial,
   invokeManualStrategy,
   requestTextPolishing,
-  submitQuestion,
+  streamQuestionChat,
 } from "./api";
 import MarkdownContent from "./components/MarkdownContent.vue";
 import QuizInteractiveBlock from "./components/QuizInteractiveBlock.vue";
@@ -26,7 +27,9 @@ import type {
   ManualStrategyInvocationRequest,
   QuestionConversationDetail,
   QuestionConversationMessage,
+  QuestionChatStreamEvent,
   SubmitQuestionPayload,
+  ViewerAuxiliaryEntry,
   ViewerCitationSlideSource,
   ViewerCitationSource,
   ViewerAdaptivePeriodBlock,
@@ -93,6 +96,26 @@ interface QuestionComposerState {
   sectionLabel: string;
 }
 
+interface DeepChatSignals {
+  onResponse: (response: { text?: string; error?: string; overwrite?: boolean }) => Promise<void>;
+  onOpen: () => void;
+  onClose: () => void;
+  stopClicked: {
+    listener: () => void;
+  };
+  newUserMessage: {
+    listener: (body: unknown) => void;
+  };
+}
+
+interface DeepChatConnectConfig {
+  handler: (body: unknown, signals: DeepChatSignals) => Promise<void>;
+  stream: {
+    simulation: boolean;
+    partialRender: boolean;
+  };
+}
+
 interface SelectionQuestionToolbarState {
   sectionId: string;
   selectedText: string;
@@ -103,6 +126,7 @@ const materials = ref<ViewerMaterialSummary[]>([]);
 const currentMaterial = ref<ViewerMaterial | null>(null);
 const selectedMaterialKey = ref<string>("");
 const activePeriodId = ref<string>("");
+const activeAuxiliaryEntryId = ref<string>("");
 const selectedSlideInstanceId = ref<string>("");
 const isMaterialsPanelCollapsed = ref(false);
 const previewingSlide = ref<ViewerSlide | null>(null);
@@ -111,7 +135,6 @@ const errorMessage = ref("");
 const readerFontSizePx = ref(16);
 const readerFontSizeInput = ref("16");
 const questionComposer = ref<QuestionComposerState | null>(null);
-const questionText = ref("");
 const questionSubmitting = ref(false);
 const questionStatusMessage = ref("");
 const questionAnswer = ref("");
@@ -134,6 +157,19 @@ let activeTextPolishingRequests = 0;
 let sectionVisibilityObserver: IntersectionObserver | null = null;
 
 const readerFontSizeValue = computed(() => `${readerFontSizePx.value}px`);
+const questionDeepChatHistory = computed(() =>
+  (questionComposer.value?.messages ?? []).map((message) => ({
+    role: message.role === "user" ? "user" : "ai",
+    text: message.content,
+  }))
+);
+const questionDeepChatConnect = computed<DeepChatConnectConfig>(() => ({
+  handler: handleDeepChatQuestion,
+  stream: {
+    simulation: false,
+    partialRender: true,
+  },
+}));
 /**
  * 作用：
  *   把单一的正文字号状态扩展为多组阅读语义变量，供正文、摘要和解释区统一消费。
@@ -188,6 +224,19 @@ const activePeriod = computed(() => {
     currentMaterial.value.periods.find((period) => period.period_id === activePeriodId.value) ??
     currentMaterial.value.periods[0] ??
     null
+  );
+});
+
+const auxiliarySidebar = computed(() => currentMaterial.value?.auxiliary_sidebar ?? null);
+
+const activeAuxiliaryEntry = computed<ViewerAuxiliaryEntry | null>(() => {
+  if (!auxiliarySidebar.value) {
+    return null;
+  }
+  return (
+    auxiliarySidebar.value.entries.find(
+      (entry) => entry.entry_id === activeAuxiliaryEntryId.value
+    ) ?? null
   );
 });
 
@@ -313,6 +362,7 @@ async function loadMaterial(materialKey: string): Promise<void> {
     closeSelectionQuestionToolbar();
     selectedMaterialKey.value = materialKey;
     activePeriodId.value = material.periods[0]?.period_id ?? "";
+    activeAuxiliaryEntryId.value = "";
     selectedSlideInstanceId.value = material.periods[0]?.slides[0]?.slide_instance_id ?? "";
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : "加载材料详情失败。";
@@ -332,9 +382,23 @@ function selectPeriod(periodId: string): void {
   closeSelectionQuestionToolbar();
   closeQuestionComposer();
   activePeriodId.value = periodId;
+  activeAuxiliaryEntryId.value = "";
   selectedSlideInstanceId.value =
     currentMaterial.value?.periods.find((period) => period.period_id === periodId)?.slides[0]
       ?.slide_instance_id ?? "";
+}
+
+/**
+ * 作用：
+ *   切换到某个辅助入口，并保留当前 period 阅读状态不变。
+ *
+ * 调用场景：
+ *   用户点击左侧“附加内容”区块中的入口按钮时调用。
+ */
+function selectAuxiliaryEntry(entryId: string): void {
+  closeSelectionQuestionToolbar();
+  closeQuestionComposer();
+  activeAuxiliaryEntryId.value = entryId;
 }
 
 /**
@@ -444,7 +508,6 @@ function getSectionLabel(section: ViewerSection): string {
  *   section、cite、历史会话和选区提问入口打开 composer 时调用。
  */
 function resetQuestionComposerDraft(): void {
-  questionText.value = "";
   questionStatusMessage.value = "";
   questionAnswer.value = "";
 }
@@ -1114,6 +1177,17 @@ function getSectionDisplayContentWithCite(section: ViewerSection): string | null
 
 /**
  * 作用：
+ *   判断 section 是否有可展示的原始字幕解释。
+ *
+ * 调用场景：
+ *   section 正文下方来源框渲染前调用，兼容历史 DTO 缺少新字段的情况。
+ */
+function hasSectionSubtitleSources(section: ViewerSection): boolean {
+  return (section.section_subtitles ?? []).length > 0;
+}
+
+/**
+ * 作用：
  *   生成 section 局部显示切换按钮文案，只在已有润色结果时使用。
  *
  * 调用场景：
@@ -1596,7 +1670,6 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
  */
 function closeQuestionComposer(): void {
   questionComposer.value = null;
-  questionText.value = "";
   questionSubmitting.value = false;
   questionStatusMessage.value = "";
   questionAnswer.value = "";
@@ -1726,72 +1799,124 @@ async function retrySectionDrawingExplanation(
 
 /**
  * 作用：
- *   提交当前提问面板中的问题，并显示本次同步解答状态。
+ *   从 deep-chat handler 入参中提取用户输入文本。
+ *
+ * 关键输入输出：
+ *   输入为 deep-chat 的原始 body；输出为去空白后的问题文本。
  *
  * 调用场景：
- *   用户在提问面板点击提交时调用。
+ *   自定义 connect.handler 接收 deep-chat 提交事件时调用。
  */
-async function submitActiveQuestion(): Promise<void> {
+function extractDeepChatQuestionText(body: unknown): string {
+  if (body && typeof body === "object" && "text" in body && typeof body.text === "string") {
+    return body.text.trim();
+  }
+  const candidate =
+    body &&
+    typeof body === "object" &&
+    "body" in body &&
+    body.body &&
+    typeof body.body === "object" &&
+    "text" in body.body
+      ? body.body.text
+      : null;
+  return typeof candidate === "string" ? candidate.trim() : "";
+}
+
+/**
+ * 作用：
+ *   把 deep-chat 提交转成后端流式提问请求，并把增量回复推回聊天壳。
+ *
+ * 调用场景：
+ *   deep-chat `connect.handler` 在用户发送消息后调用。
+ */
+async function handleDeepChatQuestion(body: unknown, signals: DeepChatSignals): Promise<void> {
   if (!currentMaterial.value || !questionComposer.value) {
     return;
   }
-  const trimmedQuestion = questionText.value.trim();
+  const trimmedQuestion = extractDeepChatQuestionText(body);
   if (!trimmedQuestion) {
-    questionStatusMessage.value = "请输入问题。";
+    await signals.onResponse({ error: "请输入问题。" });
     return;
   }
   questionSubmitting.value = true;
   questionStatusMessage.value = "";
   questionAnswer.value = "";
+  let finalEvent: Extract<QuestionChatStreamEvent, { type: "done" }> | null = null;
   try {
-    const response = await submitQuestion({
+    for await (const event of streamQuestionChat({
       material_key: currentMaterial.value.material_key,
       question_text: trimmedQuestion,
       conversation_id: questionComposer.value.conversationId,
       anchor: questionComposer.value.anchor,
       selected_text: questionComposer.value.selectedText,
       context_excerpt: questionComposer.value.contextExcerpt,
-    });
-    const submittedQuestion = trimmedQuestion;
-    if (response.answer.status === "answered") {
-      questionStatusMessage.value = "已提交";
-      questionAnswer.value = response.answer.content;
-      if (questionComposer.value) {
-        questionComposer.value = {
-          ...questionComposer.value,
-          conversationId: response.conversation_id,
-          messages: [
-            ...questionComposer.value.messages,
-            {
-              message_id: `local-user:${response.question_id}`,
-              question_id: response.question_id,
-              role: "user",
-              message_order: questionComposer.value.messages.length + 1,
-              content: submittedQuestion,
-              created_at: new Date().toISOString(),
-            },
-            {
-              message_id: `local-assistant:${response.question_id}`,
-              question_id: response.question_id,
-              answer_id: null,
-              role: "assistant",
-              message_order: questionComposer.value.messages.length + 2,
-              content: response.answer.content,
-              answer_status: response.answer.status,
-              created_at: new Date().toISOString(),
-            },
-          ],
-        };
+    })) {
+      if (event.type === "delta") {
+        questionAnswer.value += event.text;
+        await signals.onResponse({ text: event.text });
+      } else if (event.type === "done") {
+        finalEvent = event;
+        questionStatusMessage.value = "已提交";
+        questionAnswer.value = event.content;
+        appendDeepChatQuestionMessages(trimmedQuestion, event);
+      } else if (event.type === "error") {
+        questionStatusMessage.value = event.error_message || "解答失败。";
+        await signals.onResponse({ error: questionStatusMessage.value });
       }
-      questionText.value = "";
-    } else {
-      questionStatusMessage.value = response.answer.error_message || "解答失败。";
+    }
+    if (!finalEvent && !questionAnswer.value) {
+      questionStatusMessage.value = "未收到回答。";
     }
   } catch (error) {
     questionStatusMessage.value = error instanceof Error ? error.message : "提交失败。";
+    await signals.onResponse({ error: questionStatusMessage.value });
   } finally {
     questionSubmitting.value = false;
   }
+}
+
+/**
+ * 作用：
+ *   在流式回答完成后，用后端最终元数据更新本地消息流。
+ *
+ * 调用场景：
+ *   deep-chat handler 收到 done 事件后调用，便于历史入口和测试环境立即看到定稿消息。
+ */
+function appendDeepChatQuestionMessages(
+  submittedQuestion: string,
+  event: Extract<QuestionChatStreamEvent, { type: "done" }>
+): void {
+  if (!questionComposer.value) {
+    return;
+  }
+  const now = new Date().toISOString();
+  const nextUserMessageOrder = questionComposer.value.messages.length + 1;
+  questionComposer.value = {
+    ...questionComposer.value,
+    conversationId: event.conversation_id,
+    messages: [
+      ...questionComposer.value.messages,
+      {
+        message_id: `local-user:${event.question_id}`,
+        question_id: event.question_id,
+        role: "user",
+        message_order: nextUserMessageOrder,
+        content: submittedQuestion,
+        created_at: now,
+      },
+      {
+        message_id: `local-assistant:${event.question_id}`,
+        question_id: event.question_id,
+        answer_id: null,
+        role: "assistant",
+        message_order: nextUserMessageOrder + 1,
+        content: event.content,
+        answer_status: event.answer_status,
+        created_at: now,
+      },
+    ],
+  };
 }
 
 /**
@@ -1842,6 +1967,37 @@ function toggleMaterialsPanel(): void {
  */
 function joinDebugValues(values: string[]): string {
   return values.length > 0 ? values.join(", ") : "none";
+}
+
+/**
+ * 作用：
+ *   把字幕秒级时间戳格式化为短时间范围。
+ *
+ * 关键输入输出：
+ *   输入为开始和结束秒数；输出为 `mm:ss - mm:ss` 文案。
+ *
+ * 调用场景：
+ *   section 级字幕来源框逐条展示字幕时调用。
+ */
+function formatSubtitleTimeRange(startTs: number, endTs: number): string {
+  return `${formatSubtitleTimestamp(startTs)} - ${formatSubtitleTimestamp(endTs)}`;
+}
+
+/**
+ * 作用：
+ *   把单个秒级时间戳格式化为分钟秒。
+ *
+ * 调用场景：
+ *   `formatSubtitleTimeRange()` 需要稳定处理异常时间值时调用。
+ */
+function formatSubtitleTimestamp(value: number): string {
+  if (!Number.isFinite(value)) {
+    return "00:00";
+  }
+  const totalSeconds = Math.max(0, Math.round(value));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes.toString().padStart(2, "0")}:${seconds.toString().padStart(2, "0")}`;
 }
 
 /**
@@ -2076,6 +2232,23 @@ watch(
           <small>{{ period.topic_tags.join(" / ") || "untagged" }}</small>
         </button>
       </div>
+
+      <div v-if="currentMaterial" class="panel-block">
+        <p class="panel-label">{{ auxiliarySidebar?.label ?? "附加内容" }}</p>
+        <p v-if="(auxiliarySidebar?.entries ?? []).length === 0" class="meta-note">
+          暂无附加内容。
+        </p>
+        <button
+          v-for="entry in auxiliarySidebar?.entries ?? []"
+          :key="entry.entry_id"
+          class="nav-button auxiliary-nav-button"
+          :class="{ active: entry.entry_id === activeAuxiliaryEntryId }"
+          @click="selectAuxiliaryEntry(entry.entry_id)"
+        >
+          <span>{{ entry.title }}</span>
+          <small>{{ entry.items.length > 0 ? `${entry.items.length} 条字幕` : "空状态" }}</small>
+        </button>
+      </div>
     </aside>
 
     <main class="content-panel">
@@ -2112,13 +2285,52 @@ watch(
           </label>
         </div>
         <h1>{{ currentMaterial?.title ?? "Loading..." }}</h1>
-        <p v-if="activePeriod" class="hero-subtitle">{{ activePeriod.teaching_goal }}</p>
+        <p v-if="activeAuxiliaryEntry" class="hero-subtitle">
+          {{ auxiliarySidebar?.label ?? "附加内容" }} · {{ activeAuxiliaryEntry.title }}
+        </p>
+        <p v-else-if="activePeriod" class="hero-subtitle">{{ activePeriod.teaching_goal }}</p>
       </header>
 
       <p v-if="loading" class="status-text">正在加载 viewer 数据…</p>
       <p v-else-if="errorMessage" class="status-text error">{{ errorMessage }}</p>
 
       <template v-else-if="currentMaterial && activePeriod">
+        <template v-if="activeAuxiliaryEntry">
+          <section class="section-group">
+            <h2>{{ activeAuxiliaryEntry.title }}</h2>
+            <div class="section-card auxiliary-entry-card">
+              <p class="meta-note">
+                {{ auxiliarySidebar?.label ?? "附加内容" }} · 入口内容按字幕逐条展示。
+              </p>
+              <div v-if="activeAuxiliaryEntry.items.length > 0" class="auxiliary-entry-list">
+                <article
+                  v-for="item in activeAuxiliaryEntry.items"
+                  :key="item.subtitle_id"
+                  class="auxiliary-entry-item"
+                >
+                  <div class="auxiliary-entry-meta">
+                    <span class="section-chip">{{ item.period_title }}</span>
+                    <span class="section-chip strategy-chip">{{ item.marker }}</span>
+                    <span class="section-chip strategy-chip">{{ item.subtitle_id }}</span>
+                    <span class="section-chip strategy-chip">{{ item.source_chunk_id }}</span>
+                  </div>
+                  <p class="auxiliary-entry-time reader-explanation-content">
+                    {{ formatSubtitleTimeRange(item.start_ts, item.end_ts) }}
+                  </p>
+                  <p class="auxiliary-entry-text reader-body-content">{{ item.text }}</p>
+                  <p
+                    v-if="item.source_chunk_summary"
+                    class="auxiliary-entry-summary reader-explanation-content"
+                  >
+                    {{ item.source_chunk_summary }}
+                  </p>
+                </article>
+              </div>
+              <p v-else class="meta-note">当前没有可展示的行政字幕。</p>
+            </div>
+          </section>
+        </template>
+        <template v-else>
         <section v-if="currentMaterial.before_all_sections.length > 0" class="section-group">
           <h2>课程前置段落</h2>
           <div
@@ -2194,6 +2406,41 @@ watch(
               @citation-polish-ensure="handleCitationTextPolishingEnsure"
               @citation-polish-action="handleCitationTextPolishingAction"
             />
+            <details
+              v-if="hasSectionSubtitleSources(section)"
+              class="section-source-box"
+              data-testid="section-source-box"
+            >
+              <summary class="section-source-summary">
+                字幕与解释
+                <span class="section-source-count">
+                  {{ section.section_subtitles?.length ?? 0 }}
+                </span>
+              </summary>
+              <article
+                v-for="subtitle in section.section_subtitles"
+                :key="subtitle.subtitle_id"
+                class="section-source-item"
+              >
+                <div class="section-source-meta">
+                  <span>{{ subtitle.subtitle_id }}</span>
+                  <span>{{ formatSubtitleTimeRange(subtitle.start_ts, subtitle.end_ts) }}</span>
+                </div>
+                <p class="section-source-text reader-body-content">{{ subtitle.text }}</p>
+                <p
+                  v-if="subtitle.explanation"
+                  class="section-source-explanation reader-explanation-content"
+                >
+                  {{ subtitle.explanation }}
+                </p>
+                <p
+                  v-else-if="subtitle.omission_reason"
+                  class="section-source-explanation reader-explanation-content"
+                >
+                  {{ subtitle.omission_reason }}
+                </p>
+              </article>
+            </details>
             <p
               v-if="getSectionTextPolishingErrorMessage(section)"
               class="meta-note"
@@ -2387,6 +2634,41 @@ watch(
                 @citation-polish-ensure="handleCitationTextPolishingEnsure"
                 @citation-polish-action="handleCitationTextPolishingAction"
               />
+              <details
+                v-if="hasSectionSubtitleSources(section)"
+                class="section-source-box"
+                data-testid="section-source-box"
+              >
+                <summary class="section-source-summary">
+                  字幕与解释
+                  <span class="section-source-count">
+                    {{ section.section_subtitles?.length ?? 0 }}
+                  </span>
+                </summary>
+                <article
+                  v-for="subtitle in section.section_subtitles"
+                  :key="subtitle.subtitle_id"
+                  class="section-source-item"
+                >
+                  <div class="section-source-meta">
+                    <span>{{ subtitle.subtitle_id }}</span>
+                    <span>{{ formatSubtitleTimeRange(subtitle.start_ts, subtitle.end_ts) }}</span>
+                  </div>
+                  <p class="section-source-text reader-body-content">{{ subtitle.text }}</p>
+                  <p
+                    v-if="subtitle.explanation"
+                    class="section-source-explanation reader-explanation-content"
+                  >
+                    {{ subtitle.explanation }}
+                  </p>
+                  <p
+                    v-else-if="subtitle.omission_reason"
+                    class="section-source-explanation reader-explanation-content"
+                  >
+                    {{ subtitle.omission_reason }}
+                  </p>
+                </article>
+              </details>
               <div
                 v-for="block in getAdaptiveBlocksForSection(section.section_id, 'inside_section')"
                 :key="block.block_id"
@@ -2710,6 +2992,7 @@ watch(
           </div>
         </section>
       </template>
+      </template>
     </main>
 
     <aside class="right-panel">
@@ -2873,8 +3156,18 @@ watch(
       >
         正在读取历史会话…
       </p>
+      <deep-chat
+        v-else
+        class="question-deep-chat"
+        data-testid="question-deep-chat"
+        :connect.prop="questionDeepChatConnect"
+        :history.prop="questionDeepChatHistory"
+        :textInput.prop="{ placeholder: { text: '输入你的问题...' } }"
+        :displayLoadingBubble.prop="true"
+        :style="{ width: '100%', height: '420px' }"
+      ></deep-chat>
       <div
-        v-else-if="questionComposer.messages.length > 0"
+        v-if="!questionComposer.conversationLoading && questionComposer.messages.length > 0"
         class="question-thread"
         data-testid="question-thread"
       >
@@ -2890,21 +3183,6 @@ watch(
           <p class="question-message-content">{{ message.content }}</p>
         </div>
       </div>
-      <textarea
-        v-model="questionText"
-        class="question-textarea"
-        data-testid="question-textarea"
-        rows="4"
-      ></textarea>
-      <button
-        type="button"
-        class="question-submit-button"
-        data-testid="question-submit-button"
-        :disabled="questionSubmitting"
-        @click="submitActiveQuestion"
-      >
-        {{ questionSubmitting ? "提交中" : "提交" }}
-      </button>
       <p v-if="questionStatusMessage" class="question-status">{{ questionStatusMessage }}</p>
       <p v-if="questionAnswer" class="question-answer">{{ questionAnswer }}</p>
     </div>

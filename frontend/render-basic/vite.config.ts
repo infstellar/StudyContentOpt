@@ -9,7 +9,16 @@ import vue from "@vitejs/plugin-vue";
  *   `npm run dev` 与 `npm run build` 都会读取该配置。
  */
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [
+    vue({
+      template: {
+        compilerOptions: {
+          // deep-chat 是 Web Component，需交给浏览器自定义元素运行时处理。
+          isCustomElement: (tag) => tag === "deep-chat",
+        },
+      },
+    }),
+  ],
   server: {
     port: 5174,
     proxy: {

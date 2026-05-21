@@ -36,6 +36,7 @@ from study_content_opt.system_b.models import (
     QuestionAnalysis,
     QuestionAnswer,
     QuestionAnchor,
+    QuestionChatStreamEvent,
     QuestionContextSnapshot,
     QuestionRecord,
     QuestionSubmissionRequest,
@@ -276,6 +277,59 @@ class LearnerProfileService:
             record=record,
             answer=answer,
         )
+
+    def stream_question_chat(
+        self,
+        request: QuestionSubmissionRequest,
+    ) -> list[QuestionChatStreamEvent]:
+        """生成适配聊天壳的流式事件，并复用同步问答持久化路径。
+
+        关键输入输出：
+            输入为前端问题请求；输出为按顺序排列的 delta/done 事件列表。
+
+        调用场景：
+            webapp `/api/question-chat/stream` 路由调用后把事件序列化为 SSE。
+        """
+
+        result = self.answer_question(request)
+        answer_text = result.answer.content or (result.answer.error_message or "未生成回答。")
+        delta_chunks = self._split_stream_text(answer_text)
+        return [
+            *[
+                QuestionChatStreamEvent(
+                    type="delta",
+                    text=chunk,
+                )
+                for chunk in delta_chunks
+            ],
+            QuestionChatStreamEvent(
+                type="done",
+                conversation_id=result.conversation_id,
+                question_id=result.question_id,
+                content=answer_text,
+                answer_status=result.answer.status,
+                created_at=result.answer.created_at,
+            ),
+        ]
+
+    def _split_stream_text(self, text: str) -> list[str]:
+        """把同步答案切成适合 SSE 逐步推送的片段。
+
+        作用：
+            在不引入真正 token 流实现的前提下，让前端 deep-chat 至少能看到
+            逐段增长的内容，而不是单次整段输出。
+
+        调用场景：
+            `stream_question_chat()` 在构造 delta 事件前调用。
+        """
+
+        normalized = text.strip()
+        if not normalized:
+            return [""]
+        midpoint = max(1, len(normalized) // 2)
+        if midpoint >= len(normalized):
+            return [normalized]
+        return [normalized[:midpoint], normalized[midpoint:]]
 
     def build_context_snapshot(
         self,

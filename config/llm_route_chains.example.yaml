@@ -7,54 +7,181 @@
 #
 # 注意：
 #   这里不放 API key。OpenAI、Gemini 和 fallback key 仍然通过 .env 配置。
+#
+# 配置规则：
+#   当前 provider 层按 operation_name 精确查表，不支持通配。
+#   因此 strategy_execution_text_* 和 strategy_execution_vision_* 需要逐个列出。
+#   下面保留完整 operation 清单，实际项目可按成本、稳定性和视觉输入需求调整模型。
 
+# 同一 period 内的最终组合阶段：把固定层、策略层和上下文组织成最终讲解片段。
+# 调用画像：中频（每个 period 约 1 次），大 token。
 within_period_composition:
-  # 先尝试 Gemini 原生协议，失败时再切换到 OpenAI-compatible 路由。
+  - provider: google_genai
+    model: gemini-3.1-pro-max3
+  - provider: openai
+    model: gpt-5.5
+    credential_source: fallback
+
+# Period 切分阶段：根据字幕和候选边界把课程拆成较大的教学段落。
+# 调用画像：低频（整课约 1 次），超大 token。
+period_segmentation:
   - provider: google_genai
     model: gemini-3.1-pro
-  - provider: openai
-    model: gpt-5.5
-    base_url: https://openai-proxy.example/v1
 
+# Chunk 切分阶段：在单个 period 内继续拆分更细的内容块。
+# 调用画像：中频（每个 period 约 1 次），中到大 token。
+chunk_segmentation:
+  - provider: openai
+    model: gpt-5.4
+
+# 幻灯片理解阶段：读取单页 slide 的视觉内容并提取结构化信息。
+# 调用画像：高频（每页 slide 约 1 次），中等 token，包含视觉输入。
+slide_understanding:
+  - provider: openai
+    model: gpt-5.4
+
+# 幻灯片对齐阶段：把 slide 内容和 period/chunk 的时间线进行匹配。
+# 调用画像：高频（每页 slide 约 1 次），中到大 token。
+slide_alignment:
+  - provider: openai
+    model: gpt-5.4
+
+# Period 摘要阶段：为每个 period 生成后续策略和 viewer 复用的简短摘要。
+# 调用画像：中频（每个 period 约 1 次），中等 token。
+period_summary:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# Period section plan 阶段：为单个 period 生成稳定 base section 锚点。
+# 调用画像：中频（每个 period 约 1 次），中等 token。
+period_section_plan:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 策略编排阶段：根据 period 上下文决定需要执行哪些讲解策略。
+# 调用画像：低频（整课约 1 次），中到大 token。
+strategy_orchestration:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 原始字幕解释阶段：为 raw_material_restatement 策略准备字幕解释素材。
+# 调用画像：中频（每个 period 约 1 次），大 token。
+raw_material_subtitle_explanations:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 视觉 statement 策略：基于画面信息生成直接陈述型讲解。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token，包含视觉输入。
+strategy_execution_vision_statement:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 视觉 intuitive_explanation 策略：基于画面信息生成直觉化解释。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token，包含视觉输入。
+strategy_execution_vision_intuitive_explanation:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 视觉 faq 策略：基于画面信息生成问答式讲解。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token，包含视觉输入。
 strategy_execution_vision_faq:
-  # credential_source=fallback 表示使用 .env 中的 fallback URL/key 配置。
-  - provider: openai
-    model: gpt-5.5
-  - provider: openai
-    model: gpt-5.5
-    credential_source: fallback
+  - provider: google_genai
+    model: gemini-3.1-pro
 
+# 视觉 multi_perspective 策略：基于画面信息从多个角度解释同一知识点。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token，包含视觉输入。
 strategy_execution_vision_multi_perspective:
-  - provider: openai
-    model: gpt-5.5
-  - provider: openai
-    model: gpt-5.5
-    credential_source: fallback
+  - provider: google_genai
+    model: gemini-3.1-pro
 
+# 视觉 rhetorical_question 策略：基于画面信息生成引导性的设问讲解。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token，包含视觉输入。
+strategy_execution_vision_rhetorical_question:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 视觉 quiz 策略：基于画面信息生成小测题和答案解析。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token，包含视觉输入。
+strategy_execution_vision_quiz:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 文本 statement 策略：基于字幕和上下文生成直接陈述型讲解。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token。
+strategy_execution_text_statement:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 文本 intuitive_explanation 策略：基于字幕和上下文生成直觉化解释。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token。
+strategy_execution_text_intuitive_explanation:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 文本 rhetorical_question 策略：基于字幕和上下文生成引导性的设问讲解。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token。
+strategy_execution_text_rhetorical_question:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 文本 multi_perspective 策略：基于字幕和上下文从多个角度解释同一知识点。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token。
+strategy_execution_text_multi_perspective:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 文本 faq 策略：基于字幕和上下文生成问答式讲解。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token。
+strategy_execution_text_faq:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 文本 quiz 策略：基于字幕和上下文生成小测题和答案解析。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token。
+strategy_execution_text_quiz:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 文本 raw_material_restatement 策略：把原始字幕材料重述为更适合学习的表达。
+# 调用画像：中频（每个 period 约 1 次），大 token。
+strategy_execution_text_raw_material_restatement:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 文本 overview 策略：生成面向学习者的整体概览或导览说明。
+# 调用画像：低频（整课最多 1 次），大 token。
 strategy_execution_text_overview:
   - provider: openai
-    model: gpt-5.5
-  - provider: openai
-    model: gpt-5.5
-    credential_source: fallback
+    model: gpt-5.4
 
+# Section contribution 组合阶段：在固定 planned section 内融合策略贡献。
+# 调用画像：中到高频（每个 planned section 约 1 次），中等 token。
+section_contribution_composition:
+  - provider: google_genai
+    model: gemini-3.1-pro-max3
+
+# System B 答疑阶段：根据 viewer 上下文直接回答学习者问题。
+# 调用画像：交互高频（每次用户提问触发），中到大 token。
 system_b_answer_question:
-  - provider: openai
-    model: gpt-5.5
-  - provider: openai
-    model: gpt-5.5
-    credential_source: fallback
+  - provider: google_genai
+    model: gemini-3.1-pro
 
+# System B 问题分析阶段：理解学习者问题意图并定位相关课程上下文。
+# 调用画像：交互高频（每次用户提问前置触发），中等 token。
 system_b_analyze_question:
-  - provider: openai
-    model: gpt-5.5
-  - provider: openai
-    model: gpt-5.5
-    credential_source: fallback
+  - provider: google_genai
+    model: gemini-3.1-pro
 
+# System B 用户画像总结阶段：根据互动历史总结学习者偏好和状态。
+# 调用画像：交互低频（按会话阶段性触发），中等 token。
 system_b_summarize_profile:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# Viewer 文本润色阶段：对前端选中的讲解文本做独立润色，可使用专用凭据。
+# 调用画像：交互中频（用户主动润色时触发），小到中等 token。
+viewer_text_polishing:
   - provider: openai
-    model: gpt-5.5
-  - provider: openai
-    model: gpt-5.5
-    credential_source: fallback
+    model: deepseek-v4-flash
+    credential_source: viewer_text_polishing
+    use_responses_api: false

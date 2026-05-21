@@ -370,6 +370,12 @@ def test_structured_output_invocation_writes_single_debug_trace(tmp_path: Path) 
         cache_input_payload={
             "period_id": "period_001",
             "prompt": "请输出结构化 section",
+            "writing_style": {
+                "injected": True,
+                "source": "providers.openai",
+                "length": 9,
+                "hash": "style-hash",
+            },
         },
     )
 
@@ -381,6 +387,12 @@ def test_structured_output_invocation_writes_single_debug_trace(tmp_path: Path) 
     trace_payload = _read_debug_trace(trace_files[0])
     assert trace_payload["metadata"]["operation_name"] == "within_period_composition"
     assert trace_payload["metadata"]["model_role"] == "text"
+    assert trace_payload["metadata"]["writing_style"] == {
+        "injected": True,
+        "source": "providers.openai",
+        "length": 9,
+        "hash": "style-hash",
+    }
     assert trace_payload["final_outcome"]["status"] == "success"
     assert trace_payload["final_outcome"]["used_cache"] is False
     assert len(trace_payload["events"]) == 1

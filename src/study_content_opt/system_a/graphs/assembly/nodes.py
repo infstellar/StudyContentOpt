@@ -19,8 +19,9 @@ from loguru import logger
 
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import SlideVisualContentType
-from study_content_opt.providers.llm import build_text_model
+from study_content_opt.providers.llm import build_text_model, resolve_model_route
 from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
+from study_content_opt.providers.llm_writing_styles import resolve_llm_writing_style
 from study_content_opt.providers.parallel import run_parallel
 from study_content_opt.system_a.graphs.assembly.composition import (
     CompositionFailureError,
@@ -476,9 +477,20 @@ def build_period_section_plan(state: GraphState, settings: AppSettings) -> Graph
             chunks=chunk_lookup.get(period.period_id, []),
             subtitle_lookup=subtitle_lookup,
         )
+        route = resolve_model_route(
+            settings,
+            model_role="text",
+            operation_name="period_section_plan",
+        )
+        writing_style = resolve_llm_writing_style(
+            settings,
+            operation_name="period_section_plan",
+            model_role="text",
+            route_override=route,
+        )
         prompt = build_period_section_planning_prompt(
             context=context,
-            style_instruction=settings.llm_writing_style_prompt,
+            style_instruction=writing_style.style_instruction,
         )
         response = invoke_structured_output_with_cache(
             settings=settings,
@@ -490,6 +502,7 @@ def build_period_section_plan(state: GraphState, settings: AppSettings) -> Graph
             cache_input_payload={
                 "period_id": period.period_id,
                 "prompt": prompt,
+                "writing_style": writing_style.to_cache_payload(),
             },
         )
         plans.append(
@@ -1288,6 +1301,8 @@ def _build_adaptive_blocks_from_fragments(
     blocks: list[AdaptivePeriodBlock] = []
     for fragment in fragments:
         if fragment.period_id is None or fragment.composition_mode != "preserve_as_interactive_block":
+            continue
+        if fragment.structured_payload is not None and fragment.structured_payload.kind == "quiz":
             continue
         block_index = len(blocks) + 1
         anchor_section_id = fragment.target_section_id

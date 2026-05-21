@@ -12,8 +12,9 @@
 from __future__ import annotations
 
 from study_content_opt.domain.models import SlideUnit, SubtitleUnit
-from study_content_opt.providers.llm import build_text_model
+from study_content_opt.providers.llm import build_text_model, resolve_model_route
 from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
+from study_content_opt.providers.llm_writing_styles import resolve_llm_writing_style
 from study_content_opt.system_a.graphs.assembly.models import (
     RawMaterialPeriodExplanation,
     RawMaterialSubtitleExplanation,
@@ -74,9 +75,20 @@ class RawMaterialExplanationBuilder:
         if not isinstance(context, SinglePeriodStrategyContext):
             raise TypeError("RawMaterialExplanationBuilder requires SinglePeriodStrategyContext.")
 
+        route = resolve_model_route(
+            self.settings,
+            model_role="text",
+            operation_name="raw_material_subtitle_explanations",
+        )
+        writing_style = resolve_llm_writing_style(
+            self.settings,
+            operation_name="raw_material_subtitle_explanations",
+            model_role="text",
+            route_override=route,
+        )
         prompt = build_raw_material_explanation_prompt(
             context=context,
-            style_instruction=self.settings.llm_writing_style_prompt,
+            style_instruction=writing_style.style_instruction,
         )
         response = invoke_structured_output_with_cache(
             settings=self.settings,
@@ -88,6 +100,7 @@ class RawMaterialExplanationBuilder:
             cache_input_payload={
                 "period_id": context.period.period_id,
                 "prompt": prompt,
+                "writing_style": writing_style.to_cache_payload(),
             },
         )
         subtitle_explanations = self._normalize_subtitle_coverages(
@@ -268,9 +281,20 @@ class RawMaterialRestatementStrategy(BaseLLMTeachingStrategy):
         if not isinstance(context, SinglePeriodStrategyContext):
             raise TypeError(f"{self.name} requires SinglePeriodStrategyContext.")
 
+        route = resolve_model_route(
+            self.settings,
+            model_role="text",
+            operation_name=f"strategy_execution_text_{self.name}",
+        )
+        writing_style = resolve_llm_writing_style(
+            self.settings,
+            operation_name=f"strategy_execution_text_{self.name}",
+            model_role="text",
+            route_override=route,
+        )
         prompt = build_raw_material_restatement_prompt(
             context=context,
-            style_instruction=self.settings.llm_writing_style_prompt,
+            style_instruction=writing_style.style_instruction,
         )
         response = invoke_structured_output_with_cache(
             settings=self.settings,
@@ -283,6 +307,7 @@ class RawMaterialRestatementStrategy(BaseLLMTeachingStrategy):
                 "strategy_name": self.name,
                 "period_id": context.period.period_id,
                 "prompt": prompt,
+                "writing_style": writing_style.to_cache_payload(),
             },
         )
 

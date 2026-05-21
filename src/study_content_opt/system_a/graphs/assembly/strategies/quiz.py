@@ -22,6 +22,7 @@ from study_content_opt.system_a.graphs.assembly.models import (
 from study_content_opt.system_a.graphs.assembly.prompts import (
     build_quiz_strategy_execution_prompt,
 )
+from study_content_opt.providers.llm_writing_styles import resolve_llm_writing_style
 from study_content_opt.system_a.graphs.assembly.schemas import (
     LLMQuizStrategyFragmentResponse,
 )
@@ -56,11 +57,32 @@ class QuizStrategy(BaseLLMTeachingStrategy):
 6. 如果当前 period 只是过渡、寒暄或信息过少，不要硬出题，返回空列表。
 """.strip()
 
-    def build_prompt(self, context: StrategyContext) -> str:
-        """构造 Quiz 策略的结构化练习卡 prompt。"""
+    def build_prompt(
+        self,
+        context: StrategyContext,
+        *,
+        style_instruction: str | None = None,
+    ) -> str:
+        """构造 Quiz 策略的结构化练习卡 prompt。
+
+        作用：
+            使用解析后的文风提示渲染 Quiz prompt；直接测试调用时按文本主路由解析。
+
+        关键输入输出：
+            输入为单 period 策略上下文和可选文风提示；输出为完整 prompt。
+
+        调用场景：
+            `BaseLLMTeachingStrategy.run()` 或单元测试调用。
+        """
 
         if not isinstance(context, SinglePeriodStrategyContext):
             raise TypeError(f"{self.name} requires SinglePeriodStrategyContext.")
+        if style_instruction is None:
+            style_instruction = resolve_llm_writing_style(
+                self.settings,
+                operation_name=f"strategy_execution_text_{self.name}",
+                model_role="text",
+            ).style_instruction
         return build_quiz_strategy_execution_prompt(
             strategy_name=self.name,
             description=self.description,
@@ -68,7 +90,7 @@ class QuizStrategy(BaseLLMTeachingStrategy):
             source_tag=self.source_tag,
             task_instruction=self.build_task_instruction(),
             context=context,
-            style_instruction=self.settings.llm_writing_style_prompt,
+            style_instruction=style_instruction,
         )
 
     def get_response_schema(self) -> type[LLMQuizStrategyFragmentResponse]:

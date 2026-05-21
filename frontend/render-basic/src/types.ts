@@ -93,6 +93,30 @@ export interface ViewerCourseOverview {
   generated_at?: string | null;
 }
 
+export interface ViewerAuxiliarySubtitleItem {
+  subtitle_id: string;
+  period_id: string;
+  period_title: string;
+  start_ts: number;
+  end_ts: number;
+  text: string;
+  marker: string;
+  source_chunk_id: string;
+  source_chunk_summary?: string | null;
+}
+
+export interface ViewerAuxiliaryEntry {
+  entry_id: string;
+  title: string;
+  kind: "marked_subtitles";
+  items: ViewerAuxiliarySubtitleItem[];
+}
+
+export interface ViewerAuxiliarySidebar {
+  label: string;
+  entries: ViewerAuxiliaryEntry[];
+}
+
 export interface ViewerCitationSource {
   cite_id: string;
   strategy_name: string;
@@ -124,6 +148,9 @@ export interface ViewerSection {
   learning_goal?: string | null;
   citation_spans: ViewerCitationSpan[];
   citation_sources: ViewerCitationSource[];
+  source_subtitle_ids?: string[];
+  source_slide_ids?: string[];
+  section_subtitles?: ViewerCitationSubtitleSource[];
   source_fragment_ids: string[];
   source_contribution_ids?: string[];
   source_strategies: string[];
@@ -236,6 +263,7 @@ export interface ViewerMaterial {
     available_manual_strategies: string[];
   };
   course_overview?: ViewerCourseOverview | null;
+  auxiliary_sidebar: ViewerAuxiliarySidebar;
   before_all_sections: ViewerSection[];
   periods: ViewerPeriod[];
   after_all_sections: ViewerSection[];
@@ -270,6 +298,23 @@ export interface SubmitQuestionResponse {
     error_message?: string | null;
   };
 }
+
+export type QuestionChatStreamEvent =
+  | {
+      type: "delta";
+      text: string;
+    }
+  | {
+      type: "done";
+      conversation_id: string;
+      question_id: string;
+      content: string;
+      answer_status: "answered" | "failed";
+    }
+  | {
+      type: "error";
+      error_message: string;
+    };
 
 export interface QuestionConversationSummary {
   conversation_id: string;

@@ -20,8 +20,13 @@ from pydantic import BaseModel
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import SlideVisualContentType
 from study_content_opt.io.slides import load_slide_image
-from study_content_opt.providers.llm import build_text_model, build_vision_model
+from study_content_opt.providers.llm import (
+    build_text_model,
+    build_vision_model,
+    resolve_model_route,
+)
 from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
+from study_content_opt.providers.llm_writing_styles import resolve_llm_writing_style
 from study_content_opt.system_a.graphs.assembly.models import (
     AllPeriodsStrategyContext,
     CompositionMode,
@@ -92,9 +97,30 @@ class BaseLLMTeachingStrategy(ABC):
     def build_task_instruction(self) -> str:
         """返回当前策略的专属任务说明。"""
 
-    def build_prompt(self, context: StrategyContext) -> str:
-        """构造当前策略的执行 prompt。"""
+    def build_prompt(
+        self,
+        context: StrategyContext,
+        *,
+        style_instruction: str | None = None,
+    ) -> str:
+        """构造当前策略的执行 prompt。
 
+        作用：
+            使用已经解析好的文风提示渲染策略 prompt；直接测试调用时会按文本主路由解析。
+
+        关键输入输出：
+            输入为策略上下文和可选文风提示；输出为完整 prompt 字符串。
+
+        调用场景：
+            `run()` 在确定 text 或 vision operation 后传入文风；单元测试可直接调用。
+        """
+
+        if style_instruction is None:
+            style_instruction = resolve_llm_writing_style(
+                self.settings,
+                operation_name=f"strategy_execution_text_{self.name}",
+                model_role="text",
+            ).style_instruction
         return build_strategy_execution_prompt(
             strategy_name=self.name,
             description=self.description,
@@ -102,7 +128,7 @@ class BaseLLMTeachingStrategy(ABC):
             source_tag=self.source_tag,
             task_instruction=self.build_task_instruction(),
             context=context,
-            style_instruction=self.settings.llm_writing_style_prompt,
+            style_instruction=style_instruction,
         )
 
     def get_response_schema(self) -> type[BaseModel]:
@@ -161,13 +187,11 @@ class BaseLLMTeachingStrategy(ABC):
         if self.input_scope == "all_periods" and not isinstance(context, AllPeriodsStrategyContext):
             raise TypeError(f"{self.name} requires AllPeriodsStrategyContext.")
 
-        prompt = self.build_prompt(context)
         period_id = (
             context.period.period_id
             if isinstance(context, SinglePeriodStrategyContext)
             else None
         )
-        prompt_length = len(prompt)
         slide_images: list[bytes] = []
         requested_slide_image_count = 0
         eligible_slide_image_count = 0
@@ -192,6 +216,25 @@ class BaseLLMTeachingStrategy(ABC):
                     continue
                 slide_images.append(image_bytes)
             available_slide_image_count = len(slide_images)
+
+        operation_kind = "vision" if slide_images else "text"
+        operation_name = f"strategy_execution_{operation_kind}_{self.name}"
+        route = resolve_model_route(
+            self.settings,
+            model_role=operation_kind,
+            operation_name=operation_name,
+        )
+        writing_style = resolve_llm_writing_style(
+            self.settings,
+            operation_name=operation_name,
+            model_role=operation_kind,
+            route_override=route,
+        )
+        prompt = self.build_prompt(
+            context,
+            style_instruction=writing_style.style_instruction,
+        )
+        prompt_length = len(prompt)
 
         logger.info(
             "Starting strategy model invocation",
@@ -249,13 +292,14 @@ class BaseLLMTeachingStrategy(ABC):
                 schema=self.get_response_schema(),
                 model_factory=build_vision_model,
                 invoke_input=[HumanMessage(content=content_blocks)],
-                operation_name=f"strategy_execution_vision_{self.name}",
+                operation_name=operation_name,
                 model_role="vision",
                 cache_input_payload={
                     "strategy_name": self.name,
                     "period_id": period_id,
                     "prompt": prompt,
                     "slide_images": slide_images,
+                    "writing_style": writing_style.to_cache_payload(),
                 },
             )
         else:
@@ -276,12 +320,13 @@ class BaseLLMTeachingStrategy(ABC):
                 schema=self.get_response_schema(),
                 model_factory=build_text_model,
                 invoke_input=prompt,
-                operation_name=f"strategy_execution_text_{self.name}",
+                operation_name=operation_name,
                 model_role="text",
                 cache_input_payload={
                     "strategy_name": self.name,
                     "period_id": period_id,
                     "prompt": prompt,
+                    "writing_style": writing_style.to_cache_payload(),
                 },
             )
         logger.info(

@@ -12,11 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
-
-_ROUTE_CHAINS_ADAPTER = TypeAdapter(dict[str, list["LLMOperationOverride"]])
-
 
 class LLMOperationOverride(BaseModel):
     """单个操作的模型覆盖配置。
@@ -35,6 +32,34 @@ class LLMOperationOverride(BaseModel):
     base_url: str | None = None
     credential_source: str | None = None
     use_responses_api: bool | None = None
+
+
+class LLMWritingStylePrompts(BaseModel):
+    """LLM 文风提示配置。
+
+    作用：
+        表达默认、provider、精确模型和 operation 级文风提示，保留“字段缺失”
+        与“字段存在但为空字符串”的差异。
+
+    核心字段含义：
+        `default` 为全局默认文风；`providers` 按 provider 精确匹配；
+        `models` 使用 `provider:model` 精确键；`operations` 为可选 operation 覆盖层。
+
+    调用场景：
+        配置初始化阶段从 YAML 文件读取，prompt 构造前由文风 resolver 消费。
+    """
+
+    version: int = 1
+    default: str | None = None
+    providers: dict[str, str] = Field(default_factory=dict)
+    models: dict[str, str] = Field(default_factory=dict)
+    operations: dict[str, dict[str, str]] = Field(default_factory=dict)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+_ROUTE_CHAINS_ADAPTER = TypeAdapter(dict[str, list[LLMOperationOverride]])
+_WRITING_STYLE_PROMPTS_ADAPTER = TypeAdapter(LLMWritingStylePrompts)
 
 
 def _parse_llm_operation_route_chains_file(path: Path) -> dict[str, list[LLMOperationOverride]]:
@@ -82,6 +107,45 @@ def _parse_llm_operation_route_chains_file(path: Path) -> dict[str, list[LLMOper
         raise ValueError(f"LLM operation 路由链配置结构无效：{path}；{exc}") from exc
 
 
+def _parse_llm_writing_style_prompts_file(path: Path) -> LLMWritingStylePrompts:
+    """解析 LLM 文风提示配置文件。
+
+    作用：
+        从 YAML 文件读取文风提示配置，并复用 `LLMWritingStylePrompts` 做结构校验。
+
+    关键输入输出：
+        输入为配置文件路径；
+        输出为可供 resolver 消费的 `LLMWritingStylePrompts` 对象。
+
+    调用场景：
+        `AppSettings.settings_customise_sources()` 在检测到文风配置文件路径时调用。
+    """
+
+    if not path.exists():
+        raise ValueError(f"LLM 文风提示配置文件不存在：{path}")
+    if not path.is_file():
+        raise ValueError(f"LLM 文风提示配置路径不是文件：{path}")
+
+    suffix = path.suffix.lower()
+    if suffix not in {".yaml", ".yml"}:
+        raise ValueError(
+            f"LLM 文风提示配置文件扩展名不受支持：{path}；仅支持 .yaml 或 .yml"
+        )
+
+    try:
+        payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"解析 LLM 文风提示配置文件失败：{path}；{exc}") from exc
+
+    if not isinstance(payload, dict):
+        raise ValueError(f"LLM 文风提示配置结构无效：{path}；顶层必须是对象")
+
+    try:
+        return _WRITING_STYLE_PROMPTS_ADAPTER.validate_python(payload)
+    except ValidationError as exc:
+        raise ValueError(f"LLM 文风提示配置结构无效：{path}；{exc}") from exc
+
+
 def _first_configured_route_chains_file(
     *sources: dict[str, Any],
 ) -> Path | None:
@@ -102,6 +166,26 @@ def _first_configured_route_chains_file(
     return None
 
 
+def _first_configured_writing_style_prompts_file(
+    *sources: dict[str, Any],
+) -> Path | None:
+    """按配置优先级取第一个文风提示文件路径。
+
+    作用：
+        从初始化参数、真实环境变量和 `.env` 解析结果中寻找
+        `llm_writing_style_prompts_file`。
+
+    调用场景：
+        自定义 pydantic-settings source 需要决定是否加载外部文风文件时使用。
+    """
+
+    for source in sources:
+        value = source.get("llm_writing_style_prompts_file")
+        if value:
+            return Path(value)
+    return None
+
+
 def _has_explicit_route_chains(*sources: dict[str, Any]) -> bool:
     """判断高优先级配置源是否显式提供了路由链。
 
@@ -114,6 +198,20 @@ def _has_explicit_route_chains(*sources: dict[str, Any]) -> bool:
     """
 
     return any("llm_operation_route_chains" in source for source in sources)
+
+
+def _has_explicit_writing_style_prompts(*sources: dict[str, Any]) -> bool:
+    """判断高优先级配置源是否显式提供了文风提示结构。
+
+    作用：
+        区分“没有配置文风提示结构”和“显式传入空配置”，确保初始化参数
+        或环境变量可以整体覆盖文件配置。
+
+    调用场景：
+        自定义文件配置 source 需要决定是否跳过文风文件加载时使用。
+    """
+
+    return any("llm_writing_style_prompts" in source for source in sources)
 
 
 class AppSettings(BaseSettings):
@@ -156,6 +254,8 @@ class AppSettings(BaseSettings):
     llm_cache_model_equivalence_groups: dict[str, list[str]] = Field(default_factory=dict)
     llm_cache_compatible_match_operations: dict[str, list[str]] = Field(default_factory=dict)
     llm_writing_style_prompt: str = ""
+    llm_writing_style_prompts_file: Path | None = None
+    llm_writing_style_prompts: LLMWritingStylePrompts | None = None
     viewer_text_polishing_enabled: bool = False
     viewer_text_polishing_prompt_version: str = "v1"
     viewer_text_polishing_min_length: int = Field(default=40, ge=1)
@@ -218,31 +318,38 @@ class AppSettings(BaseSettings):
             `AppSettings` 构造时由 pydantic-settings 自动调用。
         """
 
-        def route_chains_file_settings() -> dict[str, Any]:
-            """从结构化文件读取 `llm_operation_route_chains`。"""
+        def structured_file_settings() -> dict[str, Any]:
+            """从结构化文件读取路由链和文风提示配置。"""
 
             init_data = init_settings()
             env_data = env_settings()
             dotenv_data = dotenv_settings()
             high_priority_sources = (init_data, env_data, dotenv_data)
 
-            if _has_explicit_route_chains(*high_priority_sources):
-                return {}
+            file_settings: dict[str, Any] = {}
 
-            route_chains_file = _first_configured_route_chains_file(*high_priority_sources)
-            if route_chains_file is None:
-                return {}
+            if not _has_explicit_route_chains(*high_priority_sources):
+                route_chains_file = _first_configured_route_chains_file(*high_priority_sources)
+                if route_chains_file is not None:
+                    file_settings["llm_operation_route_chains"] = (
+                        _parse_llm_operation_route_chains_file(route_chains_file)
+                    )
 
-            return {
-                "llm_operation_route_chains": _parse_llm_operation_route_chains_file(
-                    route_chains_file
+            if not _has_explicit_writing_style_prompts(*high_priority_sources):
+                writing_style_prompts_file = _first_configured_writing_style_prompts_file(
+                    *high_priority_sources
                 )
-            }
+                if writing_style_prompts_file is not None:
+                    file_settings["llm_writing_style_prompts"] = (
+                        _parse_llm_writing_style_prompts_file(writing_style_prompts_file)
+                    )
+
+            return file_settings
 
         return (
             init_settings,
             env_settings,
             dotenv_settings,
-            route_chains_file_settings,
+            structured_file_settings,
             file_secret_settings,
         )

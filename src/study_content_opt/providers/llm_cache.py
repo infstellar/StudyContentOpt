@@ -558,6 +558,9 @@ def _start_debug_trace_session(
             "debug_directory": str(trace_path.parent),
             "invoke_input": _serialize_debug_payload(invoke_input),
             "cache_input_payload": _serialize_debug_payload(cache_input_payload),
+            "writing_style": _serialize_debug_payload(
+                cache_input_payload.get("writing_style")
+            ),
         },
         "events": [],
         "final_outcome": None,

@@ -283,6 +283,28 @@ class QuestionAnswer(BaseModel):
     created_at: str = Field(default_factory=_now_iso)
 
 
+class QuestionChatStreamEvent(BaseModel):
+    """流式提问事件对象。
+
+    作用：
+        表示 question chat SSE 传输中的增量文本、终局事件或错误事件，
+        让 webapp 与前端在同一套事件格式上协作。
+
+    调用场景：
+        `LearnerProfileService.stream_question_chat()` 逐步产出该对象，
+        webapp 路由再把它序列化为 SSE。
+    """
+
+    type: Literal["delta", "done", "error"]
+    text: str | None = None
+    conversation_id: str | None = None
+    question_id: str | None = None
+    content: str | None = None
+    answer_status: AnswerStatus | None = None
+    error_message: str | None = None
+    created_at: str = Field(default_factory=_now_iso)
+
+
 class ConversationRecord(BaseModel):
     """section 级连续问答会话元数据。
 

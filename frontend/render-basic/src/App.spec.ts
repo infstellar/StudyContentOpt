@@ -7,6 +7,7 @@
  */
 
 import { enableAutoUnmount, flushPromises, mount } from "@vue/test-utils";
+import type { DOMWrapper, VueWrapper } from "@vue/test-utils";
 import { nextTick } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
@@ -14,7 +15,11 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import App from "./App.vue";
-import type { ViewerMaterial, ViewerMaterialSummary } from "./types";
+import type {
+  ViewerAuxiliarySubtitleItem,
+  ViewerMaterial,
+  ViewerMaterialSummary,
+} from "./types";
 
 const {
   fetchQuestionConversationDetailMock,
@@ -23,6 +28,7 @@ const {
   fetchViewerMaterialMock,
   invokeManualStrategyMock,
   requestTextPolishingMock,
+  streamQuestionChatMock,
   submitQuestionMock,
   typesetElementMock,
 } = vi.hoisted(() => ({
@@ -32,6 +38,7 @@ const {
   fetchViewerMaterialMock: vi.fn<(materialKey: string) => Promise<ViewerMaterial>>(),
   invokeManualStrategyMock: vi.fn(),
   requestTextPolishingMock: vi.fn(),
+  streamQuestionChatMock: vi.fn(),
   submitQuestionMock: vi.fn(),
   typesetElementMock: vi.fn(async () => undefined),
 }));
@@ -43,6 +50,7 @@ vi.mock("./api", () => ({
   fetchViewerMaterial: fetchViewerMaterialMock,
   invokeManualStrategy: invokeManualStrategyMock,
   requestTextPolishing: requestTextPolishingMock,
+  streamQuestionChat: streamQuestionChatMock,
   submitQuestion: submitQuestionMock,
 }));
 
@@ -189,6 +197,92 @@ function setFloatingQuestionText(container: ParentNode, value: string): void {
 
 /**
  * 作用：
+ *   读取浮动提问面板中的 deep-chat 元素，便于直接验证它接收到的配置和历史。
+ *
+ * 调用场景：
+ *   App 提问聊天壳测试需要绕过 shadow DOM，直接调用 connect.handler 时复用。
+ */
+function getQuestionDeepChat(): HTMLElement & {
+  connect?: {
+    handler?: (body: unknown, signals: DeepChatHandlerSignals) => Promise<void> | void;
+  };
+  history?: Array<{ role?: string; text?: string }>;
+} {
+  const element = document.body.querySelector(
+    "[data-testid='question-deep-chat']"
+  ) as (HTMLElement & {
+    connect?: {
+      handler?: (body: unknown, signals: DeepChatHandlerSignals) => Promise<void> | void;
+    };
+    history?: Array<{ role?: string; text?: string }>;
+  }) | null;
+  expect(element).not.toBeNull();
+  return element!;
+}
+
+interface DeepChatHandlerSignals {
+  onResponse: (response: { text?: string; error?: string }) => Promise<void>;
+  onOpen: () => void;
+  onClose: () => void;
+  stopClicked: {
+    listener: () => void;
+  };
+  newUserMessage: {
+    listener: (body: unknown) => void;
+  };
+}
+
+/**
+ * 作用：
+ *   通过 deep-chat handler 提交一条测试消息，并收集前端推给聊天壳的响应片段。
+ *
+ * 调用场景：
+ *   App 级聊天壳测试需要验证 payload 和流式响应消费时复用。
+ */
+async function submitDeepChatQuestion(
+  text: string,
+  body: unknown = { text }
+): Promise<Array<{ text?: string; error?: string }>> {
+  const responses: Array<{ text?: string; error?: string }> = [];
+  const handler = getQuestionDeepChat().connect?.handler;
+  expect(handler).toBeTypeOf("function");
+  await handler?.(
+    body,
+    {
+      onResponse: vi.fn(async (response) => {
+        responses.push(response);
+      }),
+      onOpen: vi.fn(),
+      onClose: vi.fn(),
+      stopClicked: { listener: vi.fn() },
+      newUserMessage: { listener: vi.fn() },
+    }
+  );
+  await flushPromises();
+  return responses;
+}
+
+/**
+ * 作用：
+ *   构造流式提问 mock 事件序列，模拟后端先返回增量文本再返回最终元数据。
+ *
+ * 调用场景：
+ *   deep-chat handler 测试需要稳定复现流式响应时复用。
+ */
+async function* buildQuestionChatStreamEvents(content = "这是本次问题的回答。") {
+  yield { type: "delta", text: content.slice(0, 4) };
+  yield { type: "delta", text: content.slice(4) };
+  yield {
+    type: "done",
+    conversation_id: "conversation_001",
+    question_id: "question_001",
+    content,
+    answer_status: "answered",
+  };
+}
+
+/**
+ * 作用：
  *   读取 Teleport 到 body 的选区提问按钮。
  *
  * 调用场景：
@@ -198,6 +292,21 @@ function getSelectionQuestionButton(): HTMLButtonElement | null {
   return document.body.querySelector(
     "[data-testid='selection-question-button']"
   ) as HTMLButtonElement | null;
+}
+
+/**
+ * 作用：
+ *   在当前 wrapper 中按按钮文本查找对应按钮，便于测试侧栏和辅助入口的切换行为。
+ *
+ * 调用场景：
+ *   需要点击“行政安排”或 period 导航按钮时复用。
+ */
+function getButtonByText(wrapper: VueWrapper, text: string): HTMLButtonElement {
+  const button = wrapper
+    .findAll("button")
+    .find((item: DOMWrapper<Element>) => item.text().includes(text));
+  expect(button).toBeDefined();
+  return button!.element as HTMLButtonElement;
 }
 
 /**
@@ -238,7 +347,22 @@ function buildPolishingSuccessResponse(payload: {
   };
 }
 
-function buildViewerMaterial(): ViewerMaterial {
+function buildViewerMaterial(options?: {
+  auxiliaryItems?: ViewerAuxiliarySubtitleItem[];
+}): ViewerMaterial {
+  const auxiliaryItems = options?.auxiliaryItems ?? [
+    {
+      subtitle_id: "sub_admin_001",
+      period_id: "period_001",
+      period_title: "Period 1",
+      start_ts: 26,
+      end_ts: 34,
+      text: "下节课请带上作业。",
+      marker: "administrative",
+      source_chunk_id: "chunk_admin_001",
+      source_chunk_summary: "行政安排片段。",
+    },
+  ];
   return {
     api_version: "test",
     material_key: "sample-course",
@@ -253,6 +377,17 @@ function buildViewerMaterial(): ViewerMaterial {
       text_polishing_min_length: 2,
       manual_strategy_invocation: true,
       available_manual_strategies: ["drawing_explanation"],
+    },
+    auxiliary_sidebar: {
+      label: "附加内容",
+      entries: [
+        {
+          entry_id: "administrative_arrangements",
+          title: "行政安排",
+          kind: "marked_subtitles",
+          items: auxiliaryItems,
+        },
+      ],
     },
     before_all_sections: [],
     periods: [
@@ -275,6 +410,18 @@ function buildViewerMaterial(): ViewerMaterial {
             default_collapsed: false,
             source_tag: "statement",
             content_type: "正文讲解",
+            source_subtitle_ids: ["sub_001"],
+            source_slide_ids: ["slide_001"],
+            section_subtitles: [
+              {
+                subtitle_id: "sub_001",
+                start_ts: 12,
+                end_ts: 24,
+                text: "这里是字幕原文。",
+                explanation: "这里是解释。",
+                omission_reason: null,
+              },
+            ],
             citation_spans: [{ start: 0, end: 2, cite_ids: ["F0001"] }],
             citation_sources: [
               {
@@ -532,6 +679,8 @@ describe("App slide rendering", () => {
     requestTextPolishingMock.mockImplementation(async (payload) =>
       buildPolishingSuccessResponse(payload)
     );
+    streamQuestionChatMock.mockReset();
+    streamQuestionChatMock.mockImplementation(() => buildQuestionChatStreamEvents());
     invokeManualStrategyMock.mockReset();
     invokeManualStrategyMock.mockResolvedValue(
       buildDrawingExplanationResponse({
@@ -721,6 +870,54 @@ describe("App slide rendering", () => {
     expect(summaryText.classes()).toContain("reader-summary-content");
   });
 
+  it("会在 section 下方渲染默认折叠的字幕与解释来源框", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    const sourceBox = wrapper.get("[data-testid='section-source-box']");
+    expect(sourceBox.text()).toContain("字幕与解释");
+    expect(sourceBox.text()).toContain("sub_001");
+    expect(sourceBox.text()).toContain("00:12 - 00:24");
+    expect(sourceBox.text()).toContain("这里是字幕原文。");
+    expect(sourceBox.text()).toContain("这里是解释。");
+    expect(sourceBox.attributes("open")).toBeUndefined();
+  });
+
+  it("会在附加内容中渲染行政安排，并支持切回 period 阅读流", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("附加内容");
+    expect(wrapper.text()).toContain("行政安排");
+
+    getButtonByText(wrapper, "行政安排").click();
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("下节课请带上作业。");
+    expect(wrapper.find(".section-card[data-section-id='section_001']").exists()).toBe(false);
+
+    getButtonByText(wrapper, "Period 1").click();
+    await flushPromises();
+
+    expect(wrapper.find(".section-card[data-section-id='section_001']").exists()).toBe(true);
+    expect(wrapper.text()).toContain("正文");
+  });
+
+  it("会在没有行政字幕时保留附加内容入口的空状态", async () => {
+    fetchViewerMaterialMock.mockResolvedValueOnce(buildViewerMaterial({ auxiliaryItems: [] }));
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    getButtonByText(wrapper, "行政安排").click();
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("当前没有可展示的行政字幕。");
+    expect(wrapper.find(".auxiliary-entry-item").exists()).toBe(false);
+  });
+
   it("会把阅读字号语义变量同步到文档根节点，供 Teleport 弹层继承", async () => {
     const wrapper = mount(App);
 
@@ -769,11 +966,9 @@ describe("App slide rendering", () => {
 
     await wrapper.find("[data-testid='section-question-button']").trigger("click");
     await flushPromises();
-    setFloatingQuestionText(document.body, "这里为什么这样定义？");
-    getQuestionSubmitButton(document.body).click();
-    await flushPromises();
+    const responses = await submitDeepChatQuestion("这里为什么这样定义？");
 
-    expect(submitQuestionMock).toHaveBeenCalledWith({
+    expect(streamQuestionChatMock).toHaveBeenCalledWith({
       material_key: "sample-course",
       question_text: "这里为什么这样定义？",
       conversation_id: null,
@@ -785,6 +980,7 @@ describe("App slide rendering", () => {
       selected_text: null,
       context_excerpt: "正文",
     });
+    expect(responses.map((item) => item.text).join("")).toBe("这是本次问题的回答。");
     expect(document.body.textContent).toContain("这是本次问题的回答。");
   });
 
@@ -838,11 +1034,9 @@ describe("App slide rendering", () => {
     toolbarButton?.click();
     await flushPromises();
 
-    setFloatingQuestionText(document.body, "这里为什么这样定义？");
-    getQuestionSubmitButton(document.body).click();
-    await flushPromises();
+    await submitDeepChatQuestion("这里为什么这样定义？");
 
-    expect(submitQuestionMock).toHaveBeenCalledWith({
+    expect(streamQuestionChatMock).toHaveBeenCalledWith({
       material_key: "sample-course",
       question_text: "这里为什么这样定义？",
       conversation_id: null,
@@ -945,11 +1139,9 @@ describe("App slide rendering", () => {
     citationButton?.click();
     await flushPromises();
 
-    setFloatingQuestionText(document.body, "这个来源是什么意思？");
-    getQuestionSubmitButton(document.body).click();
-    await flushPromises();
+    await submitDeepChatQuestion("这个来源是什么意思？");
 
-    expect(submitQuestionMock).toHaveBeenCalledWith({
+    expect(streamQuestionChatMock).toHaveBeenCalledWith({
       material_key: "sample-course",
       question_text: "这个来源是什么意思？",
       conversation_id: null,
@@ -992,8 +1184,10 @@ describe("App slide rendering", () => {
       "section_001"
     );
     expect(fetchQuestionConversationDetailMock).toHaveBeenCalledWith("conversation_001");
-    expect(document.body.textContent).toContain("历史问题");
-    expect(document.body.textContent).toContain("历史回答");
+    expect(getQuestionDeepChat().history).toEqual([
+      { role: "user", text: "历史问题" },
+      { role: "ai", text: "历史回答" },
+    ]);
   });
 
   it("继续追问时会携带 conversation_id 并把新回答追加到消息流", async () => {
@@ -1017,11 +1211,9 @@ describe("App slide rendering", () => {
 
     await wrapper.find("[data-testid='section-conversation-button']").trigger("click");
     await flushPromises();
-    setFloatingQuestionText(document.body, "继续问一个例子");
-    getQuestionSubmitButton(document.body).click();
-    await flushPromises();
+    await submitDeepChatQuestion("继续问一个例子");
 
-    expect(submitQuestionMock).toHaveBeenLastCalledWith({
+    expect(streamQuestionChatMock).toHaveBeenLastCalledWith({
       material_key: "sample-course",
       question_text: "继续问一个例子",
       conversation_id: "conversation_001",

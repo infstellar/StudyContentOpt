@@ -203,3 +203,53 @@ def test_missing_route_chain_file_error_includes_path(tmp_path: Path) -> None:
             llm_operation_route_chains_file=route_file,
             _env_file=None,
         )
+
+
+def test_loads_llm_writing_style_prompts_from_yaml_file(tmp_path: Path) -> None:
+    """文风提示文件应保留空字符串和未配置字段的差异。"""
+
+    style_file = tmp_path / "llm_writing_styles.yaml"
+    style_file.write_text(
+        """
+version: 1
+default: ""
+providers:
+  openai: 写作要自然清楚。
+  google_genai: ""
+models:
+  openai:gpt-5.4: OpenAI 具体模型文风。
+operations:
+  within_period_composition:
+    default: 组合正文文风。
+    google_genai: ""
+""",
+        encoding="utf-8",
+    )
+
+    settings = AppSettings(
+        llm_model="default-model",
+        llm_writing_style_prompts_file=style_file,
+        _env_file=None,
+    )
+
+    prompts = settings.llm_writing_style_prompts
+    assert prompts is not None
+    assert prompts.default == ""
+    assert prompts.providers["openai"] == "写作要自然清楚。"
+    assert prompts.providers["google_genai"] == ""
+    assert prompts.models["openai:gpt-5.4"] == "OpenAI 具体模型文风。"
+    assert prompts.operations["within_period_composition"]["google_genai"] == ""
+
+
+def test_writing_style_prompt_file_errors_are_explicit(tmp_path: Path) -> None:
+    """文风提示文件错误应包含路径和失败原因。"""
+
+    style_file = tmp_path / "bad_writing_styles.yaml"
+    style_file.write_text("providers:\n  openai:\n    nested: bad\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="bad_writing_styles.yaml"):
+        AppSettings(
+            llm_model="default-model",
+            llm_writing_style_prompts_file=style_file,
+            _env_file=None,
+        )
