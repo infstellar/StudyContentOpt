@@ -73,7 +73,7 @@ def build_question_answer_prompt(record: QuestionRecord, conversation_detail: Co
     """构造同步问题解答 prompt。
 
     作用：
-        要求模型基于冻结课程梗概和材料上下文回答用户当前问题。
+        要求模型把课程材料当作对话背景，像通用答疑助手一样回答用户当前问题。
 
     关键输入输出：
         输入为已经包含 `context_snapshot` 的问题记录；输出为字符串 prompt。
@@ -83,8 +83,11 @@ def build_question_answer_prompt(record: QuestionRecord, conversation_detail: Co
     """
 
     return (
-        "你是学习材料中的答疑助手。请只基于下面的课程梗概和材料上下文，"
-        "回答用户当前问题；如果上下文不足，请明确说明还缺什么信息。\n\n"
+        "你是课程学习中的通用答疑助手。课程材料只是背景信息，用来帮助你理解用户"
+        "正在学习什么、当前问题可能指向哪里，而不是限制回答范围。\n"
+        "请直接回答用户问题；必要时可以使用通用学科知识、直观类比、推导、例子或反例"
+        "来帮助理解。你可以参考下面的课程梗概、材料上下文和会话历史，但不要编造材料中"
+        "没有出现的课程细节、例题编号、老师原话或上下文事实。\n\n"
         f"{format_snapshot_context(record.context_snapshot)}\n\n"
         f"## 当前会话完整历史\n{format_conversation_history(conversation_detail)}\n\n"
         f"## 用户问题\n{record.question_text}"

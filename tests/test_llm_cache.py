@@ -33,6 +33,7 @@ from study_content_opt.providers.llm import (
     OPENAI_COMPATIBLE_USER_AGENT,
     build_openai_client,
     build_text_model,
+    extract_text_response_content,
     resolve_model_name,
     resolve_model_route,
     resolve_model_routes,
@@ -126,6 +127,43 @@ class _TextModelWithContent:
                 }
             ]
         )
+
+
+def test_extract_text_response_content_flattens_text_blocks() -> None:
+    """自由文本响应包含 OpenAI content blocks 时，应只拼接文本正文。"""
+
+    class _Message:
+        """模拟 LangChain AIMessage 的 content 字段。"""
+
+        content = [
+            {"type": "text", "text": "第一段"},
+            {"type": "text", "text": "第二段"},
+        ]
+
+    assert extract_text_response_content(_Message()) == "第一段\n第二段"
+
+
+def test_extract_text_response_content_flattens_single_text_block() -> None:
+    """自由文本响应是单个 content block 时，也应只提取正文。"""
+
+    class _Message:
+        """模拟上游直接把 content 返回为单个 text block 的情况。"""
+
+        content = {
+            "type": "text",
+            "text": "这才是应该交给聊天壳的正文。",
+            "extras": {"signature": "ignored"},
+        }
+
+    assert extract_text_response_content(_Message()) == "这才是应该交给聊天壳的正文。"
+
+
+def test_extract_text_response_content_flattens_serialized_text_block() -> None:
+    """已被错误字符串化的 text block 读取历史时也应恢复正文。"""
+
+    serialized = "{'type': 'text', 'text': '**历史回答正文**', 'extras': {'signature': 'ignored'}}"
+
+    assert extract_text_response_content(serialized) == "**历史回答正文**"
 
 
 class _FakeVisionModel:

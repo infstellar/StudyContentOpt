@@ -4,13 +4,15 @@
 - 实验知识点提取系统
 - 构建基本用户画像的反馈优化
 
-build period section plan层带上了太多冗余信息：不要传原始资料解释层和PPT 逐页解说，这个是给用户看的；不需要传课件参考和原始字幕，和后面的可引用字幕/PPT重复了。
+提问功能不强求依据材料。
 
-~~现在fragment的来源预览里只会显示PPT页码数量，我希望改为显示具体的PPT编号。~~
+<!-- build period section plan层带上了太多冗余信息：不要传原始资料解释层和PPT 逐页解说，这个是给用户看的；不需要传课件参考和原始字幕，和后面的可引用字幕/PPT重复了。 -->
 
-修改润色功能的性质：保留所有fragments的内容，只负责去重，不缩写。（可改为由gpt-5.4启用，逐section执行）
+<!-- ~~现在fragment的来源预览里只会显示PPT页码数量，我希望改为显示具体的PPT编号。~~ -->
 
-提问功能添加划线触发功能，注意做好与渲染公式的兼容。
+<!-- 修改润色功能的性质：保留所有fragments的内容，只负责去重，不缩写。（可改为由gpt-5.4启用，逐section执行） -->
+
+<!-- 提问功能添加划线触发功能，注意做好与渲染公式的兼容。 -->
 
 build period section plan层没有写入config/llm_route_chains.yaml；添加规则，以后每次都要写入。
 
@@ -18,15 +20,15 @@ orchestrate_strategies应当逐period执行，而不是一次性执行。
 
 解决缓存不在trace里显示的问题
 
-不要传入候选切点。
+<!-- 不要传入候选切点。 -->
 
-提取行政安排字幕并统一向用户展示。
+<!-- 提取行政安排字幕并统一向用户展示。 -->
 
-历史会话改为课程全局，而不是逐section
+<!-- 历史会话改为课程全局，而不是逐section -->
 
-提问改为浮窗，不要一下就关掉了。
+<!-- 提问改为浮窗，不要一下就关掉了。 -->
 
-分配section时，关键是老师强调的内容。老师花费时间越多的地方，需要分配更多的section。
+<!-- 分配section时，关键是老师强调的内容。老师花费时间越多的地方，需要分配更多的section。 -->
 
 Langfuse tracing 最小修法备忘：
 - 当前 `execute_strategies` / `compose_fragments` 的 LLM 调用在并发线程中执行，LangChain/Langfuse callback 上下文没有稳定传播到 worker 线程，因此 Langfuse 里只能看到节点 span，看不到这些节点内部的 generation。

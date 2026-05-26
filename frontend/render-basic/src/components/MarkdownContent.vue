@@ -9,11 +9,10 @@
  *   主阅读区展示 section.content 时调用。
  */
 
-import MarkdownIt from "markdown-it";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 
 import { typesetElement } from "../composables/useMathJax";
-import { normalizeMarkdownForMathRendering } from "../utils/markdownMath";
+import { escapeHtml, renderMarkdownWithProtectedMath } from "../utils/renderMarkdown";
 import CitationFaqContent from "./CitationFaqContent.vue";
 import type { ViewerCitationSlideSource, ViewerCitationSource } from "../types";
 
@@ -43,20 +42,10 @@ const emit = defineEmits<{
 
 const containerRef = ref<HTMLElement | null>(null);
 const panelRef = ref<HTMLElement | null>(null);
-const markdown = new MarkdownIt({
-  html: false,
-  linkify: true,
-  breaks: true,
-});
 
 interface InlineCiteToken {
   placeholder: string;
   citeIds: string[];
-}
-
-interface MathToken {
-  placeholder: string;
-  source: string;
 }
 
 /**
@@ -67,25 +56,6 @@ interface MathToken {
  *   cite token 鼠标交互和浮动面板定位逻辑都会读写该状态。
  */
 type CitePanelMode = "preview" | "pinned";
-
-/**
- * 作用：
- *   对字符串做最小 HTML 转义，避免 hover 卡片中的动态文本破坏当前 DOM。
- *
- * 关键输入输出：
- *   输入为原始文本；输出为可安全插入 HTML 片段的转义结果。
- *
- * 调用场景：
- *   生成 cite hover 卡片内容时调用。
- */
-function escapeHtml(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
 
 /**
  * 作用：
@@ -115,55 +85,6 @@ function buildCitePlaceholder(index: number): string {
   // 这里使用纯字母数字且带显式边界的占位符，既避免 `CITETOKEN1`
   // 误命中 `CITETOKEN10`，也避免下划线被 Markdown 解析成强调语法。
   return `CITETOKENX${index}X`;
-}
-
-/**
- * 作用：
- *   为公式源码生成渲染阶段占位符，避免 Markdown 先把 `\(`、`\[` 等定界符当普通转义字符吃掉。
- *
- * 关键输入输出：
- *   输入为顺序索引；输出为仅包含大写字母和数字的稳定占位符。
- *
- * 调用场景：
- *   `renderedHtml` 在进入 Markdown 渲染前保护公式源码时调用。
- */
-function buildMathPlaceholder(index: number): string {
-  return `MATHTOKENX${index}X`;
-}
-
-/**
- * 作用：
- *   在交给 MarkdownIt 之前保护公式定界符，并在渲染后还原，
- *   让正文与弹窗里的 TeX 内容共用同一套安全渲染链。
- *
- * 关键输入输出：
- *   输入为原始 Markdown 字符串；输出为保留公式源码后的 HTML。
- *
- * 调用场景：
- *   正文内容和 cite 弹窗详情都通过这里渲染。
- */
-function renderMarkdownWithProtectedMath(source: string): string {
-  const mathTokens: MathToken[] = [];
-  const normalizedSource = normalizeMarkdownForMathRendering(source);
-  const sourceWithProtectedMath = normalizedSource.replace(
-    /\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|\$(?:\\.|[^$\n\\])+\$/g,
-    (matched: string) => {
-      const placeholder = buildMathPlaceholder(mathTokens.length);
-      mathTokens.push({
-        placeholder,
-        source: matched,
-      });
-      return placeholder;
-    }
-  );
-  let html = markdown.render(sourceWithProtectedMath);
-  for (const token of mathTokens) {
-    // 这里回填到 `v-html` 的是 HTML 字符串而不是纯文本，
-    // 因此公式中的 `<`、`>` 需要先转义，避免像 `0<E<∞` 这样的不等式
-    // 被浏览器误当成标签起始符吞掉正文。
-    html = html.replaceAll(token.placeholder, escapeHtml(token.source));
-  }
-  return html;
 }
 
 /**

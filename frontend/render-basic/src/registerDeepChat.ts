@@ -10,7 +10,12 @@
 import type { DeepChat } from "deep-chat/dist/deepChat";
 
 interface DeepChatHandlerSignals {
-  onResponse: (response: { text?: string; error?: string; overwrite?: boolean }) => Promise<void>;
+  onResponse: (response: {
+    text?: string;
+    html?: string;
+    error?: string;
+    overwrite?: boolean;
+  }) => Promise<void>;
   onOpen: () => void;
   onClose: () => void;
   stopClicked: {
@@ -31,7 +36,8 @@ interface DeepChatConnectConfig {
 
 interface DeepChatStubElement extends HTMLElement {
   connect?: DeepChatConnectConfig;
-  history?: Array<{ role?: string; text?: string }>;
+  history?: Array<{ role?: string; text?: string; html?: string }>;
+  auxiliaryStyle?: string;
 }
 
 /**
@@ -54,4 +60,3 @@ if (import.meta.env.VITEST) {
 } else {
   void import("deep-chat");
 }
-

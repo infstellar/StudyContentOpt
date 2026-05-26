@@ -12,6 +12,8 @@
 #   当前 provider 层按 operation_name 精确查表，不支持通配。
 #   因此 strategy_execution_text_* 和 strategy_execution_vision_* 需要逐个列出。
 #   下面保留完整 operation 清单，实际项目可按成本、稳定性和视觉输入需求调整模型。
+#   以后凡是新增或重命名会触发 LLM 调用的层、operation_name、策略执行层或 provider 调用入口，
+#   都必须同步在本示例文件和 config/llm_route_chains.yaml 中登记对应路由。
 
 # 同一 period 内的最终组合阶段：把固定层、策略层和上下文组织成最终讲解片段。
 # 调用画像：中频（每个 period 约 1 次），大 token。

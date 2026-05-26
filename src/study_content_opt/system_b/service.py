@@ -23,7 +23,7 @@ from study_content_opt.providers.image_generation import (
     ImageGenerationProviderError,
     generate_drawing_explanation_image,
 )
-from study_content_opt.providers.llm import build_text_model
+from study_content_opt.providers.llm import build_text_model, extract_text_response_content
 from study_content_opt.system_b.models import (
     ConversationDetail,
     ConversationMessage,
@@ -450,13 +450,33 @@ class LearnerProfileService:
         section_id: str,
         material_fingerprint: str | None = None,
     ) -> ConversationRecord | None:
-        """读取某个 section 当前唯一会话。"""
+        """读取某个 section 的兼容历史会话。"""
 
         resolved_fingerprint = material_fingerprint or self.get_material_fingerprint(material_key)
         return self.storage.get_section_conversation(
             material_key=material_key,
             material_fingerprint=resolved_fingerprint,
             section_id=section_id,
+        )
+
+    def list_material_conversations(
+        self,
+        *,
+        material_key: str,
+        material_fingerprint: str,
+    ) -> list[ConversationRecord]:
+        """列出当前课程材料版本下的全部问答线程。
+
+        关键输入输出：
+            输入为材料 key 与材料指纹；输出按最近活跃时间倒序排列的会话元数据。
+
+        调用场景：
+            课程级提问工作区左侧历史栏读取线程列表时调用。
+        """
+
+        return self.storage.list_material_conversations(
+            material_key=material_key,
+            material_fingerprint=material_fingerprint,
         )
 
     def get_conversation_detail(self, conversation_id: str) -> ConversationDetail | None:
@@ -619,11 +639,15 @@ class LearnerProfileService:
                 operation_name="system_b_answer_question",
             )
         if isinstance(generated, QuestionAnswer):
-            return generated
+            return generated.model_copy(
+                update={
+                    "content": extract_text_response_content(generated.content).strip(),
+                }
+            )
         return QuestionAnswer(
             question_id=record.question_id,
             status="answered",
-            content=str(generated).strip(),
+            content=extract_text_response_content(generated).strip(),
         )
 
     def _resolve_conversation(
@@ -641,15 +665,6 @@ class LearnerProfileService:
             if existing.material_fingerprint != snapshot.material_fingerprint:
                 raise ValueError("conversation material fingerprint does not match current material fingerprint.")
             return existing
-        section_id = request.anchor.section_id
-        if section_id:
-            existing = self.storage.get_section_conversation(
-                material_key=snapshot.material_key,
-                material_fingerprint=snapshot.material_fingerprint,
-                section_id=section_id,
-            )
-            if existing is not None:
-                return existing
         created = ConversationRecord(
             material_key=snapshot.material_key,
             material_id=snapshot.material_id,
@@ -742,11 +757,7 @@ class LearnerProfileService:
         if self.settings is None:
             raise RuntimeError("LLM settings are not configured for system_b.")
         model = build_text_model(self.settings, operation_name=operation_name)
-        response = model.invoke(prompt)
-        content = getattr(response, "content", response)
-        if isinstance(content, list):
-            return "\n".join(str(item) for item in content)
-        return str(content)
+        return extract_text_response_content(model.invoke(prompt))
 
     def _resolve_period(
         self,

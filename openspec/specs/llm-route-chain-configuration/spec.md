@@ -69,3 +69,18 @@ TBD - created by archiving change externalize-llm-route-chains. Update Purpose a
 - **WHEN** 维护者查看路由链示例 YAML 或 JSON 文件
 - **THEN** 示例文件必须只包含 provider、model、credential_source、base_url 或 use_responses_api 等路由描述字段，不得包含 API key 字段
 
+### Requirement: 新增 LLM 调用层必须显式维护路由链
+
+当系统新增或重命名任何会触发 LLM 调用的层、`operation_name`、策略执行层或 provider 调用入口时，变更 MUST 同步维护 `config/llm_route_chains.yaml` 和 `config/llm_route_chains.example.yaml` 中的对应 operation 路由。OpenSpec 变更的 design MUST 列出新增或重命名的 operation name；tasks MUST 包含路由链检查与更新任务。若某个新增调用点有明确理由不进入路由链，变更 MUST 在 design 或 tasks 中记录原因。
+
+#### Scenario: 新增 period 级 LLM 层时同步路由链
+
+- **WHEN** 变更新增一个 period 级 LLM 调用层，例如 `period_section_plan`
+- **THEN** 变更必须在路由链配置和示例配置中写入该 operation 的主路由或 fallback 路由
+- **AND** tasks 必须包含路由链同步检查项，防止实现完成后遗漏配置入口
+
+#### Scenario: 新增调用点无需进入路由链时记录原因
+
+- **WHEN** 变更新增一个 LLM 调用点，但维护者判断它不应使用 operation 路由链
+- **THEN** design 或 tasks 必须说明不写入 `llm_route_chains` 的原因
+- **AND** 该原因必须足以让后续维护者判断这是有意设计，而不是遗漏配置

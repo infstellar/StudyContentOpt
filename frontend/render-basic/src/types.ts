@@ -325,6 +325,13 @@ export interface QuestionConversationSummary {
   created_at: string;
   updated_at: string;
   anchor: SubmitQuestionPayload["anchor"];
+  preview_text?: string | null;
+}
+
+export interface QuestionConversationListResponse {
+  material_key: string;
+  material_fingerprint: string;
+  items: QuestionConversationSummary[];
 }
 
 export interface QuestionConversationMessage {

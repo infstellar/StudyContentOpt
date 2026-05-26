@@ -724,13 +724,13 @@ class ConversationMessageResponse(BaseModel):
 
 
 class ConversationSummaryResponse(BaseModel):
-    """section 单会话摘要响应 DTO。
+    """课程会话摘要响应 DTO。
 
     作用：
-        返回 section 旁打开历史会话入口所需的最小元数据。
+        返回课程级历史侧栏渲染单条线程所需的最小元数据。
 
     调用场景：
-        按 section 读取当前唯一会话接口返回该对象。
+        课程级会话列表接口和兼容的 section 会话摘要接口返回该对象。
     """
 
     conversation_id: str
@@ -741,6 +741,25 @@ class ConversationSummaryResponse(BaseModel):
     created_at: str
     updated_at: str
     anchor: QuestionAnchorDTO
+    preview_text: str | None = None
+
+
+class ConversationListResponse(BaseModel):
+    """课程会话列表响应 DTO。
+
+    作用：
+        承载当前 `material_key + material_fingerprint` 范围内的全部历史线程摘要。
+
+    核心字段含义：
+        `items` 按最近活跃时间倒序排列；每一项都包含来源锚点、消息数量和预览文本。
+
+    调用场景：
+        前端提问工作区左侧栏打开、刷新或发送新消息后同步历史列表时调用。
+    """
+
+    material_key: str
+    material_fingerprint: str
+    items: list[ConversationSummaryResponse] = Field(default_factory=list)
 
 
 class ConversationDetailResponse(BaseModel):

@@ -1,5 +1,6 @@
 import type {
   QuestionConversationDetail,
+  QuestionConversationListResponse,
   QuestionConversationSummary,
   QuestionChatStreamEvent,
   ManualStrategyInvocationRequest,
@@ -187,6 +188,21 @@ export function fetchSectionQuestionConversation(
 ): Promise<QuestionConversationSummary | null> {
   return requestJson<QuestionConversationSummary | null>(
     `/api/materials/${materialKey}/sections/${sectionId}/question-conversation`
+  );
+}
+
+/**
+ * 作用：
+ *   读取当前课程材料版本下的全部问答会话摘要。
+ *
+ * 调用场景：
+ *   提问工作区打开、发送消息后刷新左侧历史栏，或页面刷新恢复历史列表时调用。
+ */
+export function fetchMaterialQuestionConversations(
+  materialKey: string
+): Promise<QuestionConversationListResponse> {
+  return requestJson<QuestionConversationListResponse>(
+    `/api/materials/${materialKey}/question-conversations`
   );
 }
 

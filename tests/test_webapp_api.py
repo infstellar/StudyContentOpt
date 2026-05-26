@@ -992,10 +992,10 @@ def test_submit_question_returns_answer_without_profile_and_updates_profile(
     assert profile_payload["evidence_question_ids"] == [payload["question_id"]]
 
 
-def test_submit_question_reuses_same_section_conversation_and_returns_detail(
+def test_submit_question_creates_new_threads_and_lists_course_conversations(
     tmp_path: Path,
 ) -> None:
-    """同一 section 连续提问时，接口应复用单会话并返回完整历史详情。"""
+    """同一 section 默认创建新线程，课程级列表应返回当前材料版本的全部会话。"""
 
     _write_sample_material(tmp_path)
     service = _build_question_service(tmp_path)
@@ -1034,16 +1034,20 @@ def test_submit_question_reuses_same_section_conversation_and_returns_detail(
 
     assert first.status_code == 200
     assert second.status_code == 200
-    assert second.json()["conversation_id"] == first.json()["conversation_id"]
+    assert second.json()["conversation_id"] != first.json()["conversation_id"]
 
-    section_conversation_response = client.get(
-        "/api/materials/sample_course/sections/section_period_001_001/question-conversation"
+    conversations_response = client.get(
+        "/api/materials/sample_course/question-conversations"
     )
-    assert section_conversation_response.status_code == 200
-    section_conversation_payload = section_conversation_response.json()
-    assert section_conversation_payload["conversation_id"] == first.json()["conversation_id"]
-    assert section_conversation_payload["message_count"] == 4
-    assert section_conversation_payload["anchor"]["section_id"] == "section_period_001_001"
+    assert conversations_response.status_code == 200
+    conversations_payload = conversations_response.json()
+    assert [item["conversation_id"] for item in conversations_payload["items"]] == [
+        second.json()["conversation_id"],
+        first.json()["conversation_id"],
+    ]
+    assert conversations_payload["items"][0]["message_count"] == 2
+    assert conversations_payload["items"][0]["preview_text"] == "第二问继续追问。"
+    assert conversations_payload["items"][0]["anchor"]["section_id"] == "section_period_001_001"
 
     detail_response = client.get(
         f"/api/question-conversations/{first.json()['conversation_id']}"
@@ -1053,10 +1057,62 @@ def test_submit_question_reuses_same_section_conversation_and_returns_detail(
     assert [message["role"] for message in detail_payload["messages"]] == [
         "user",
         "assistant",
+    ]
+    assert detail_payload["messages"][0]["content"] == "第一问是什么？"
+
+
+def test_submit_question_appends_only_with_explicit_conversation_id(
+    tmp_path: Path,
+) -> None:
+    """继续追问必须显式携带 conversation_id，接口才会追加到旧线程。"""
+
+    _write_sample_material(tmp_path)
+    service = _build_question_service(tmp_path)
+    client = TestClient(
+        create_webapp(
+            artifacts_dir=tmp_path / "artifacts",
+            project_root=tmp_path,
+            learner_profile_service=service,
+        )
+    )
+
+    first = client.post(
+        "/api/questions",
+        json={
+            "material_key": "sample_course",
+            "question_text": "第一问是什么？",
+            "anchor": {
+                "anchor_type": "section",
+                "period_id": "period_001",
+                "section_id": "section_period_001_001",
+            },
+        },
+    )
+    second = client.post(
+        "/api/questions",
+        json={
+            "material_key": "sample_course",
+            "question_text": "继续解释。",
+            "conversation_id": first.json()["conversation_id"],
+            "anchor": {
+                "anchor_type": "section",
+                "period_id": "period_001",
+                "section_id": "section_period_001_001",
+            },
+        },
+    )
+
+    assert second.status_code == 200
+    assert second.json()["conversation_id"] == first.json()["conversation_id"]
+    detail_response = client.get(
+        f"/api/question-conversations/{first.json()['conversation_id']}"
+    )
+    assert [message["role"] for message in detail_response.json()["messages"]] == [
+        "user",
+        "assistant",
         "user",
         "assistant",
     ]
-    assert detail_payload["messages"][2]["content"] == "第二问继续追问。"
 
 
 def test_stream_question_chat_returns_sse_and_persists_history(tmp_path: Path) -> None:
@@ -1092,12 +1148,9 @@ def test_stream_question_chat_returns_sse_and_persists_history(tmp_path: Path) -
     assert 'data:{"type":"delta"' in body
     assert "回答：第一问是什么？" in body
     assert '"type":"done"' in body
-    conversation_id = service.storage.list_conversation_messages(
-        service.storage.get_section_conversation(
-            material_key="sample_course",
-            material_fingerprint=service.get_material_fingerprint("sample_course"),
-            section_id="section_period_001_001",
-        ).conversation_id
+    conversation_id = service.list_material_conversations(
+        material_key="sample_course",
+        material_fingerprint=service.get_material_fingerprint("sample_course"),
     )[0].conversation_id
     detail = service.get_conversation_detail(conversation_id)
     assert detail is not None

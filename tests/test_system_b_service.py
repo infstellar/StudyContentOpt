@@ -29,6 +29,7 @@ from study_content_opt.prompts.structured_output_examples import (
 )
 from study_content_opt.system_b.prompts import (
     build_profile_summary_prompt,
+    build_question_answer_prompt,
     build_question_analysis_prompt,
 )
 from study_content_opt.system_b.service import LearnerProfileService, compute_material_fingerprint
@@ -274,6 +275,83 @@ def test_answer_question_saves_record_and_snapshot_before_returning_answer(
     assert "基于版本一回答" in detail.messages[1].content
 
 
+def test_question_answer_prompt_treats_material_as_optional_background(
+    tmp_path: Path,
+) -> None:
+    """答疑 prompt 应允许模型像通用答疑一样解释，而不是被材料边界束缚。"""
+
+    material_service = _MutableMaterialService()
+    service = _build_service(tmp_path, material_service)
+    result = service.answer_question(
+        QuestionSubmissionRequest(
+            material_key="sample_course",
+            question_text="帮我用更通俗的例子解释自由度。",
+            anchor=QuestionAnchor(anchor_type="section", section_id="section_001"),
+        )
+    )
+    detail = service.get_conversation_detail(result.conversation_id)
+    assert detail is not None
+
+    prompt = build_question_answer_prompt(result.record, detail)
+
+    assert "课程材料只是背景信息" in prompt
+    assert "请直接回答用户问题" in prompt
+    assert "通用学科知识" in prompt
+    assert "只基于" not in prompt
+    assert "上下文不足" not in prompt
+
+
+def test_answer_question_flattens_provider_text_block_before_saving(
+    tmp_path: Path,
+) -> None:
+    """答疑生成器返回 provider text block 时，会话中只保存可渲染正文。"""
+
+    material_service = _MutableMaterialService()
+
+    def _answer(record, snapshot, conversation_detail):
+        """模拟上游返回带签名元数据的单个 text block。"""
+
+        return {
+            "type": "text",
+            "text": "**这是回答正文**",
+            "extras": {"signature": "ignored"},
+        }
+
+    def _analysis(record, snapshot):
+        """返回最小分析对象，避免后台画像影响测试关注点。"""
+
+        return QuestionAnalysis(
+            analysis_id="analysis-test",
+            question_id=record.question_id,
+            material_key=record.material_key,
+            material_id=record.material_id,
+            material_fingerprint=record.material_fingerprint,
+            status="completed",
+            summary="测试分析",
+        )
+
+    service = LearnerProfileService(
+        material_service=material_service,
+        storage=SystemBFileStorage(tmp_path / "system_b"),
+        answer_generator=_answer,
+        analysis_generator=_analysis,
+        profile_generator=lambda analyses: "测试画像",
+    )
+
+    result = service.answer_question(
+        QuestionSubmissionRequest(
+            material_key="sample_course",
+            question_text="这里怎么理解？",
+            anchor=QuestionAnchor(anchor_type="section", section_id="section_001"),
+        )
+    )
+
+    detail = service.get_conversation_detail(result.conversation_id)
+    assert detail is not None
+    assert result.answer.content == "**这是回答正文**"
+    assert detail.messages[1].content == "**这是回答正文**"
+
+
 def test_background_analysis_uses_frozen_snapshot_and_updates_profile(
     tmp_path: Path,
 ) -> None:
@@ -474,10 +552,10 @@ def test_answer_question_reuses_single_section_conversation_and_keeps_full_histo
     assert service.storage.get_question(second.question_id).conversation_message_order == 3
 
 
-def test_answer_question_without_conversation_id_reuses_existing_section_conversation(
+def test_answer_question_without_conversation_id_creates_independent_section_conversation(
     tmp_path: Path,
 ) -> None:
-    """未显式传入 conversation_id 时，应按同 section 唯一会话自动复用。"""
+    """未显式传入 conversation_id 时，同 section 再次提问也应创建独立会话。"""
 
     material_service = _MutableMaterialService()
     service = _build_service(tmp_path, material_service)
@@ -505,11 +583,16 @@ def test_answer_question_without_conversation_id_reuses_existing_section_convers
         )
     )
 
-    assert second.conversation_id == first.conversation_id
-    assert service.get_section_conversation(
+    assert second.conversation_id != first.conversation_id
+    conversations = service.list_material_conversations(
         material_key="sample_course",
-        section_id="section_001",
-    ) is not None
+        material_fingerprint=first.record.material_fingerprint,
+    )
+    assert [item.conversation_id for item in conversations] == [
+        second.conversation_id,
+        first.conversation_id,
+    ]
+    assert all(item.anchor.section_id == "section_001" for item in conversations)
 
 
 def test_answer_question_rejects_cross_fingerprint_conversation_append(

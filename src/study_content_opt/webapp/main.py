@@ -18,11 +18,13 @@ from fastapi.responses import FileResponse
 from fastapi.responses import StreamingResponse
 
 from study_content_opt.config import AppSettings
+from study_content_opt.providers.llm import extract_text_response_content
 from study_content_opt.system_b.models import QuestionAnchor, QuestionSubmissionRequest
 from study_content_opt.system_b.service import LearnerProfileService
 from study_content_opt.webapp import PROJECT_ROOT
 from study_content_opt.webapp.models import (
     ConversationDetailResponse,
+    ConversationListResponse,
     ConversationMessageResponse,
     ConversationSummaryResponse,
     DrawingExplanationResultPayloadDTO,
@@ -300,6 +302,51 @@ def create_webapp(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
             anchor=QuestionAnchorDTO.model_validate(conversation.anchor.model_dump()),
+            preview_text=_build_conversation_preview(system_b_service, conversation.conversation_id),
+        )
+
+    @app.get(
+        "/api/materials/{material_key:path}/question-conversations",
+        response_model=ConversationListResponse,
+    )
+    def list_material_question_conversations(material_key: str) -> ConversationListResponse:
+        """读取当前课程材料版本下的全部历史问答线程。
+
+        作用：
+            为提问工作区左侧栏提供课程级会话索引，只返回当前 material fingerprint。
+
+        关键输入输出：
+            输入为材料 key；输出当前材料版本的会话摘要列表。
+
+        调用场景：
+            前端打开提问工作区、发送新消息后刷新历史栏、页面刷新恢复历史时调用。
+        """
+
+        material_fingerprint = system_b_service.get_material_fingerprint(material_key)
+        conversations = system_b_service.list_material_conversations(
+            material_key=material_key,
+            material_fingerprint=material_fingerprint,
+        )
+        return ConversationListResponse(
+            material_key=material_key,
+            material_fingerprint=material_fingerprint,
+            items=[
+                ConversationSummaryResponse(
+                    conversation_id=conversation.conversation_id,
+                    material_key=conversation.material_key,
+                    material_id=conversation.material_id,
+                    material_fingerprint=conversation.material_fingerprint,
+                    message_count=conversation.message_count,
+                    created_at=conversation.created_at,
+                    updated_at=conversation.updated_at,
+                    anchor=QuestionAnchorDTO.model_validate(conversation.anchor.model_dump()),
+                    preview_text=_build_conversation_preview(
+                        system_b_service,
+                        conversation.conversation_id,
+                    ),
+                )
+                for conversation in conversations
+            ],
         )
 
     @app.get(
@@ -328,7 +375,7 @@ def create_webapp(
                     answer_id=message.answer_id,
                     role=message.role,
                     message_order=message.message_order,
-                    content=message.content,
+                    content=extract_text_response_content(message.content),
                     answer_status=message.answer_status,
                     created_at=message.created_at,
                 )
@@ -457,6 +504,33 @@ def create_webapp(
         return FileResponse(resolved_path)
 
     return app
+
+
+def _build_conversation_preview(
+    system_b_service: LearnerProfileService,
+    conversation_id: str,
+) -> str | None:
+    """从会话详情中提取适合侧栏展示的预览文本。
+
+    作用：
+        优先选取最近一条用户消息，避免侧栏只显示助手回答而难以识别会话主题。
+
+    关键输入输出：
+        输入为画像服务和 conversation_id；输出短预览文本，找不到消息时返回 None。
+
+    调用场景：
+        课程级会话列表接口和兼容 section 摘要接口构造响应时调用。
+    """
+
+    detail = system_b_service.get_conversation_detail(conversation_id)
+    if detail is None:
+        return None
+    for message in reversed(detail.messages):
+        if message.role == "user":
+            return message.content[:120]
+    if detail.messages:
+        return detail.messages[-1].content[:120]
+    return None
 
 
 app = create_webapp()

@@ -306,18 +306,19 @@ class QuestionChatStreamEvent(BaseModel):
 
 
 class ConversationRecord(BaseModel):
-    """section 级连续问答会话元数据。
+    """课程级连续问答会话元数据。
 
     作用：
-        表示某个材料版本下、某个 section 当前唯一可追加会话的聚合外壳。
+        表示某个材料版本下可独立追加的一条问答线程聚合外壳。
 
     核心字段含义：
         `conversation_id` 是稳定主键；`material_key`、`material_fingerprint`
-        和 `anchor.section_id` 共同限定单会话边界；`message_count` 表示当前消息条数。
+        限定课程材料版本边界；`anchor` 表示会话最初发起位置；
+        `message_count` 表示当前消息条数。
 
     调用场景：
-        `LearnerProfileService.answer_question()` 创建或复用会话时保存，
-        webapp 按 section 或 conversation_id 读取历史时复用该对象。
+        `LearnerProfileService.answer_question()` 创建或追加会话时保存，
+        webapp 按课程版本列出历史线程或按 conversation_id 读取详情时复用该对象。
     """
 
     conversation_id: str = Field(default_factory=lambda: _new_id("conversation"))

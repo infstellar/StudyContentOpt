@@ -513,6 +513,148 @@ def test_build_period_section_plan_filters_invalid_sources(monkeypatch) -> None:
     assert any("slide_missing" in item for item in state["validation_issues"])
 
 
+def test_build_period_section_plan_records_emphasis_validation_issues(monkeypatch) -> None:
+    """section planner 应为过粗、缺来源和低信息 section 记录非阻断提醒。"""
+
+    subtitles = [
+        SubtitleUnit(
+            subtitle_id=f"sub_{index:04d}",
+            start_ts=float((index - 1) * 60),
+            end_ts=float(index * 60),
+            text=f"subtitle {index}",
+            raw_index=index - 1,
+        )
+        for index in range(1, 9)
+    ]
+    period = Period(
+        period_id="period_long",
+        start_ts=0.0,
+        end_ts=480.0,
+        title="长时间课堂段落",
+        teaching_goal="区分真正重点和低信息课堂内容",
+        boundary_reason="test",
+        confidence=0.9,
+        subtitle_ids=[item.subtitle_id for item in subtitles],
+    )
+    chunks = [
+        Chunk(
+            chunk_id="chunk_admin",
+            period_id="period_long",
+            start_ts=0.0,
+            end_ts=480.0,
+            chunk_type=ChunkType.ADMINISTRATIVE,
+            micro_topic="作业安排",
+            speaker_intent="announce_homework",
+            summary="老师主要在说明作业与安排。",
+            subtitle_ids=[item.subtitle_id for item in subtitles],
+        )
+    ]
+
+    def _fake_invoke(**kwargs):
+        return LLMPeriodSectionPlanResponse(
+            sections=[
+                {
+                    "period_id": "period_long",
+                    "order": 1,
+                    "title": "作业安排",
+                    "learning_goal": "了解作业要求。",
+                    "section_role": "orientation",
+                    "source_subtitle_ids": [item.subtitle_id for item in subtitles],
+                    "source_slide_ids": [],
+                    "boundary_rationale": "老师用了较长时间说明作业安排。",
+                },
+                {
+                    "period_id": "period_long",
+                    "order": 2,
+                    "title": "无来源补充",
+                    "learning_goal": "检查来源为空的提醒。",
+                    "section_role": "clarification",
+                    "source_subtitle_ids": [],
+                    "source_slide_ids": [],
+                    "boundary_rationale": "测试来源为空时记录 issue。",
+                },
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    state = build_period_section_plan(
+        {
+            "content_core": ContentCore(periods=[period], chunks=chunks),
+            "subtitle_units": subtitles,
+            "validation_issues": [],
+        },
+        AppSettings(llm_model="test-model", llm_cache_enabled=False),
+    )
+
+    issues = state["validation_issues"]
+    assert any("covers most subtitles" in item for item in issues)
+    assert any("no valid planning sources" in item for item in issues)
+    assert any("low-information chunk types" in item for item in issues)
+
+
+def test_build_period_section_plan_records_single_section_emphasis_issue(
+    monkeypatch,
+) -> None:
+    """长 period 只产出一个 section 时应提示可能忽略重点分配。"""
+
+    subtitles = [
+        SubtitleUnit(
+            subtitle_id=f"sub_{index:04d}",
+            start_ts=float((index - 1) * 45),
+            end_ts=float(index * 45),
+            text=f"subtitle {index}",
+            raw_index=index - 1,
+        )
+        for index in range(1, 8)
+    ]
+    period = Period(
+        period_id="period_single",
+        start_ts=0.0,
+        end_ts=315.0,
+        title="长段主体讲解",
+        teaching_goal="理解多个教学动作是否被压缩。",
+        boundary_reason="test",
+        confidence=0.9,
+        subtitle_ids=[item.subtitle_id for item in subtitles],
+    )
+
+    def _fake_invoke(**kwargs):
+        return LLMPeriodSectionPlanResponse(
+            sections=[
+                {
+                    "period_id": "period_single",
+                    "order": 1,
+                    "title": "整体讲解",
+                    "learning_goal": "理解整体内容。",
+                    "section_role": "exposition",
+                    "source_subtitle_ids": [item.subtitle_id for item in subtitles],
+                    "source_slide_ids": [],
+                    "boundary_rationale": "整段作为一个学习锚点。",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    state = build_period_section_plan(
+        {
+            "content_core": ContentCore(periods=[period], chunks=[]),
+            "subtitle_units": subtitles,
+            "validation_issues": [],
+        },
+        AppSettings(llm_model="test-model", llm_cache_enabled=False),
+    )
+
+    assert any("may miss teacher emphasis allocation" in item for item in state["validation_issues"])
+
+
 def test_normalize_strategy_plan_separates_period_and_global_assignments() -> None:
     """编排结果清洗时应过滤无效项，并为每个 period 补齐必选重述策略。"""
 
@@ -619,6 +761,30 @@ def test_period_section_planning_prompt_excludes_display_context() -> None:
     assert "课件参考：" not in prompt
     assert "原始字幕：" not in prompt
     assert "First part introduction. First part detail." not in prompt
+
+
+def test_period_section_planning_prompt_guides_emphasis_allocation() -> None:
+    """section planner prompt 应明确讲授时长只是重点分配的辅助信号。"""
+
+    context = build_section_planning_context(
+        period=_build_periods()[0],
+        chunks=_build_chunks()[:1],
+        subtitle_lookup={item.subtitle_id: item for item in _build_subtitles()},
+    )
+
+    prompt = build_period_section_planning_prompt(context=context)
+
+    assert "讲授时长" in prompt
+    assert "辅助证据" in prompt
+    assert "不是 section 数量的硬规则" in prompt
+    assert "重复表达" in prompt
+    assert "课堂互动" in prompt
+    assert "行政事务" in prompt
+    assert "等待" in prompt
+    assert "闲聊" in prompt
+    assert "低信息密度" in prompt
+    assert "长时间内容没有拆分" in prompt
+    assert "boundary_rationale" in prompt
 
 
 def test_build_period_section_plan_does_not_inject_raw_material_explanation(

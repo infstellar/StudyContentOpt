@@ -237,6 +237,64 @@ def test_file_storage_round_trips_conversations_and_messages(tmp_path: Path) -> 
     )
 
 
+def test_file_storage_lists_material_conversations_by_recent_activity(
+    tmp_path: Path,
+) -> None:
+    """课程级会话列表应按当前材料版本隔离，并按最近更新时间倒序返回。"""
+
+    storage = SystemBFileStorage(tmp_path / "system_b")
+    first = ConversationRecord(
+        conversation_id="conversation_old",
+        created_at="2026-01-01T00:00:00+00:00",
+        updated_at="2026-01-01T00:00:10+00:00",
+        material_key="sample_course",
+        material_id="material_test",
+        material_fingerprint="abc123",
+        anchor=QuestionAnchor(anchor_type="section", section_id="section_001"),
+        message_count=2,
+    )
+    updated_first = first.model_copy(
+        update={
+            "updated_at": "2026-01-01T00:00:30+00:00",
+            "message_count": 4,
+        }
+    )
+    second = ConversationRecord(
+        conversation_id="conversation_new",
+        created_at="2026-01-01T00:00:05+00:00",
+        updated_at="2026-01-01T00:00:20+00:00",
+        material_key="sample_course",
+        material_id="material_test",
+        material_fingerprint="abc123",
+        anchor=QuestionAnchor(anchor_type="section", section_id="section_001"),
+        message_count=2,
+    )
+    other_version = ConversationRecord(
+        conversation_id="conversation_other_version",
+        material_key="sample_course",
+        material_id="material_test",
+        material_fingerprint="def456",
+        anchor=QuestionAnchor(anchor_type="section", section_id="section_001"),
+        message_count=2,
+    )
+
+    storage.append_conversation(first)
+    storage.append_conversation(second)
+    storage.append_conversation(other_version)
+    storage.append_conversation(updated_first)
+
+    conversations = storage.list_material_conversations(
+        material_key="sample_course",
+        material_fingerprint="abc123",
+    )
+
+    assert [item.conversation_id for item in conversations] == [
+        "conversation_old",
+        "conversation_new",
+    ]
+    assert conversations[0].message_count == 4
+
+
 def test_file_storage_builds_implicit_legacy_section_conversation(tmp_path: Path) -> None:
     """旧问题记录没有显式会话时，仍应能按 section 回读隐式单消息会话。"""
 

@@ -132,6 +132,36 @@ class SystemBFileStorage:
             section_id=section_id,
         )
 
+    def list_material_conversations(
+        self,
+        *,
+        material_key: str,
+        material_fingerprint: str,
+    ) -> list[ConversationRecord]:
+        """按课程材料版本列出全部最新会话。
+
+        作用：
+            把追加式 JSONL 中同一 conversation 的多次元数据写入压缩为最新状态，
+            并按最近活跃时间倒序返回，供课程级历史侧栏展示。
+
+        关键输入输出：
+            输入为材料 key 与材料指纹；输出当前材料版本下的会话摘要列表。
+
+        调用场景：
+            webapp 课程级会话列表接口和 service 历史查询方法调用。
+        """
+
+        latest_by_id: dict[str, ConversationRecord] = {}
+        for item in self._read_jsonl(self.conversations_path, ConversationRecord):
+            if item.material_key != material_key or item.material_fingerprint != material_fingerprint:
+                continue
+            latest_by_id[item.conversation_id] = item
+        return sorted(
+            latest_by_id.values(),
+            key=lambda item: (item.updated_at, item.created_at, item.conversation_id),
+            reverse=True,
+        )
+
     def list_conversation_messages(self, conversation_id: str) -> list[ConversationMessage]:
         """按会话 ID 读取按顺序排列的消息流。"""
 

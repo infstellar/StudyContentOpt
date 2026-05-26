@@ -37,6 +37,28 @@ class _DummyLogger:
         """吞掉 exception 日志调用。"""
 
 
+class _CapturingLogger(_DummyLogger):
+    """测试用日志捕获对象。
+
+    作用：
+        保存 CLI 写出的 info 日志消息和结构化字段，用于断言收尾摘要已进入日志。
+
+    核心字段含义：
+        `infos` 按调用顺序保存 `(message, extra)` 元组。
+
+    调用场景：
+        验证终端收尾输出同步写入 logger 时使用。
+    """
+
+    def __init__(self) -> None:
+        self.infos: list[tuple[str, dict[str, object]]] = []
+
+    def info(self, message: str, **kwargs) -> None:
+        """记录 info 日志的消息和结构化字段。"""
+
+        self.infos.append((message, kwargs))
+
+
 class _DummyGraph:
     """测试用空图对象。
 
@@ -161,6 +183,61 @@ def test_run_accepts_course_dir_and_resolves_single_txt_and_pdf(
     assert dummy_graph.captured_state["output_dir"] == str(output_dir)
     assert dummy_graph.captured_config is None
     assert flush_calls == ["flushed"]
+
+
+def test_run_logs_final_artifacts_and_validation_issue_details(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证 CLI 收尾展示的产物路径和校验问题会同步写入日志。"""
+
+    transcript_path = tmp_path / "lesson.txt"
+    transcript_path.write_text("demo transcript", encoding="utf-8")
+    output_dir = tmp_path / "artifacts"
+    logger = _CapturingLogger()
+    artifact_path = output_dir / "validation_issues.json"
+
+    class _GraphWithIssues:
+        """返回带校验问题的最小图，用于触发 CLI 收尾日志。"""
+
+        def invoke(
+            self,
+            state: dict[str, str],
+            config: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            """返回固定产物和问题列表，避免执行真实图。"""
+
+            return {
+                "artifact_paths": [str(artifact_path)],
+                "validation_issues": ["issue one", "issue two"],
+            }
+
+    monkeypatch.setattr(
+        "study_content_opt.cli.setup_logging",
+        lambda *_args, **_kwargs: logger,
+    )
+    monkeypatch.setattr("study_content_opt.cli.build_graph", lambda _settings: _GraphWithIssues())
+    flush_calls = _patch_langfuse_cli_runtime(monkeypatch)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            "--transcript",
+            str(transcript_path),
+            "--output-dir",
+            str(output_dir),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert flush_calls == ["flushed"]
+    logged_messages = [message for message, _extra in logger.infos]
+    assert f"Artifacts written to: {output_dir}" in logged_messages
+    assert f"Artifact written: {artifact_path}" in logged_messages
+    assert "Validation issues:" in logged_messages
+    assert "- issue one" in logged_messages
+    assert "- issue two" in logged_messages
 
 
 def test_run_rejects_course_dir_with_multiple_txt_files(tmp_path: Path, monkeypatch) -> None:

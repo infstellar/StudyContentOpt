@@ -11,21 +11,24 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import "./registerDeepChat";
 
 import {
+  fetchMaterialQuestionConversations,
   fetchQuestionConversationDetail,
-  fetchSectionQuestionConversation,
   fetchMaterialSummaries,
   fetchViewerMaterial,
   invokeManualStrategy,
   requestTextPolishing,
   streamQuestionChat,
 } from "./api";
+import { typesetElement } from "./composables/useMathJax";
 import MarkdownContent from "./components/MarkdownContent.vue";
 import QuizInteractiveBlock from "./components/QuizInteractiveBlock.vue";
 import SlideTextContent from "./components/SlideTextContent.vue";
+import { renderMarkdownWithProtectedMath } from "./utils/renderMarkdown";
 import type {
   DrawingExplanationResultPayload,
   ManualStrategyInvocationRequest,
   QuestionConversationDetail,
+  QuestionConversationSummary,
   QuestionConversationMessage,
   QuestionChatStreamEvent,
   SubmitQuestionPayload,
@@ -96,8 +99,19 @@ interface QuestionComposerState {
   sectionLabel: string;
 }
 
+interface QuestionWorkspaceState {
+  conversations: QuestionConversationSummary[];
+  loading: boolean;
+  errorMessage: string;
+}
+
 interface DeepChatSignals {
-  onResponse: (response: { text?: string; error?: string; overwrite?: boolean }) => Promise<void>;
+  onResponse: (response: {
+    text?: string;
+    html?: string;
+    error?: string;
+    overwrite?: boolean;
+  }) => Promise<void>;
   onOpen: () => void;
   onClose: () => void;
   stopClicked: {
@@ -135,9 +149,14 @@ const errorMessage = ref("");
 const readerFontSizePx = ref(16);
 const readerFontSizeInput = ref("16");
 const questionComposer = ref<QuestionComposerState | null>(null);
+const questionDeepChatElement = ref<HTMLElement | null>(null);
+const questionWorkspace = ref<QuestionWorkspaceState>({
+  conversations: [],
+  loading: false,
+  errorMessage: "",
+});
 const questionSubmitting = ref(false);
 const questionStatusMessage = ref("");
-const questionAnswer = ref("");
 const selectionQuestionToolbar = ref<SelectionQuestionToolbarState | null>(null);
 const isCitationPinnedModalOpen = ref(false);
 const autoTextPolishingEnabled = ref(true);
@@ -155,21 +174,78 @@ const inflightTextPolishingKeys = new Set<string>();
 const maxConcurrentTextPolishingRequests = 2;
 let activeTextPolishingRequests = 0;
 let sectionVisibilityObserver: IntersectionObserver | null = null;
+let questionDeepChatTypesetTimer: number | null = null;
 
 const readerFontSizeValue = computed(() => `${readerFontSizePx.value}px`);
 const questionDeepChatHistory = computed(() =>
-  (questionComposer.value?.messages ?? []).map((message) => ({
-    role: message.role === "user" ? "user" : "ai",
-    text: message.content,
-  }))
+  (questionComposer.value?.messages ?? []).map((message) =>
+    message.role === "user"
+      ? {
+          role: "user",
+          text: message.content,
+        }
+      : {
+          role: "ai",
+          html: renderQuestionAnswerHtml(message.content),
+        }
+  )
 );
 const questionDeepChatConnect = computed<DeepChatConnectConfig>(() => ({
   handler: handleDeepChatQuestion,
   stream: {
     simulation: false,
-    partialRender: true,
+    partialRender: false,
   },
 }));
+const questionDeepChatAuxiliaryStyle = `
+  .question-chat-markdown {
+    color: #27374c;
+    font-size: 0.95rem;
+    line-height: 1.65;
+    overflow-wrap: anywhere;
+  }
+  .question-chat-markdown p {
+    margin: 0 0 0.7em;
+  }
+  .question-chat-markdown p:last-child {
+    margin-bottom: 0;
+  }
+  .question-chat-markdown :is(h1, h2, h3, h4) {
+    margin: 0.85em 0 0.45em;
+    color: #17355e;
+    line-height: 1.3;
+  }
+  .question-chat-markdown ul,
+  .question-chat-markdown ol {
+    margin: 0.45em 0 0.7em;
+    padding-left: 1.35em;
+  }
+  .question-chat-markdown li + li {
+    margin-top: 0.25em;
+  }
+  .question-chat-markdown code {
+    border-radius: 4px;
+    background: rgba(23, 53, 94, 0.08);
+    padding: 0.12em 0.32em;
+  }
+  .question-chat-markdown pre {
+    overflow: auto;
+    border-radius: 8px;
+    background: #172033;
+    color: #eef4ff;
+    padding: 0.75em;
+  }
+  .question-chat-markdown pre code {
+    background: transparent;
+    padding: 0;
+  }
+  .question-chat-markdown mjx-container {
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+`;
+const activeQuestionConversationId = computed(() => questionComposer.value?.conversationId ?? null);
 /**
  * 作用：
  *   把单一的正文字号状态扩展为多组阅读语义变量，供正文、摘要和解释区统一消费。
@@ -380,7 +456,6 @@ async function loadMaterial(materialKey: string): Promise<void> {
  */
 function selectPeriod(periodId: string): void {
   closeSelectionQuestionToolbar();
-  closeQuestionComposer();
   activePeriodId.value = periodId;
   activeAuxiliaryEntryId.value = "";
   selectedSlideInstanceId.value =
@@ -397,7 +472,6 @@ function selectPeriod(periodId: string): void {
  */
 function selectAuxiliaryEntry(entryId: string): void {
   closeSelectionQuestionToolbar();
-  closeQuestionComposer();
   activeAuxiliaryEntryId.value = entryId;
 }
 
@@ -509,7 +583,111 @@ function getSectionLabel(section: ViewerSection): string {
  */
 function resetQuestionComposerDraft(): void {
   questionStatusMessage.value = "";
-  questionAnswer.value = "";
+}
+
+/**
+ * 作用：
+ *   刷新课程级问答会话列表，供提问工作区左侧栏展示。
+ *
+ * 调用场景：
+ *   打开工作区、切换材料或发送新问题后调用，保证历史栏与后端状态同步。
+ */
+async function refreshQuestionWorkspaceConversations(): Promise<void> {
+  if (!currentMaterial.value) {
+    questionWorkspace.value = {
+      conversations: [],
+      loading: false,
+      errorMessage: "",
+    };
+    return;
+  }
+  questionWorkspace.value = {
+    ...questionWorkspace.value,
+    loading: true,
+    errorMessage: "",
+  };
+  try {
+    const result = await fetchMaterialQuestionConversations(currentMaterial.value.material_key);
+    questionWorkspace.value = {
+      conversations: result.items,
+      loading: false,
+      errorMessage: "",
+    };
+  } catch (error) {
+    questionWorkspace.value = {
+      ...questionWorkspace.value,
+      loading: false,
+      errorMessage: error instanceof Error ? error.message : "读取历史会话失败。",
+    };
+  }
+}
+
+/**
+ * 作用：
+ *   生成历史会话条目的主标题，优先展示最新用户问题预览。
+ *
+ * 调用场景：
+ *   提问工作区左侧历史栏渲染每个 conversation 时调用。
+ */
+function getQuestionConversationTitle(conversation: QuestionConversationSummary): string {
+  return conversation.preview_text?.trim() || "未命名会话";
+}
+
+/**
+ * 作用：
+ *   生成历史会话来源说明，帮助用户区分 section、cite 或选区发起的线程。
+ *
+ * 调用场景：
+ *   提问工作区左侧历史栏渲染每个 conversation 时调用。
+ */
+function getQuestionConversationMeta(conversation: QuestionConversationSummary): string {
+  const anchor = conversation.anchor;
+  if (anchor.cite_id) {
+    return `${anchor.anchor_type} · ${anchor.cite_id}`;
+  }
+  if (anchor.section_id) {
+    return `${anchor.anchor_type} · ${anchor.section_id}`;
+  }
+  return anchor.anchor_type;
+}
+
+/**
+ * 作用：
+ *   创建或替换当前提问草稿，并同步打开课程级历史工作区。
+ *
+ * 调用场景：
+ *   section、cite 和选区提问入口进入新会话草稿时调用。
+ */
+function openQuestionDraft(draft: Omit<QuestionComposerState, "conversationId" | "conversationLoading" | "messages">): void {
+  questionComposer.value = {
+    ...draft,
+    conversationId: null,
+    conversationLoading: false,
+    messages: [],
+  };
+  resetQuestionComposerDraft();
+  void refreshQuestionWorkspaceConversations();
+}
+
+/**
+ * 作用：
+ *   基于当前阅读锚点重新开启一个空白会话草稿。
+ *
+ * 调用场景：
+ *   提问工作区左侧“新会话”按钮点击时调用，避免误复用当前历史线程。
+ */
+function startNewQuestionFromCurrentContext(): void {
+  if (!questionComposer.value) {
+    return;
+  }
+  openQuestionDraft({
+    anchor: questionComposer.value.anchor,
+    contextExcerpt: questionComposer.value.contextExcerpt,
+    selectedText: questionComposer.value.selectedText,
+    targetLabel: questionComposer.value.targetLabel,
+    periodLabel: questionComposer.value.periodLabel,
+    sectionLabel: questionComposer.value.sectionLabel,
+  });
 }
 
 /**
@@ -655,23 +833,22 @@ function closeSelectionQuestionToolbar(shouldClearSelection = true): void {
  *   用户点击任意正文 section 的提问按钮时调用。
  */
 function openSectionQuestion(section: ViewerSection): void {
+  if (!currentMaterial.value) {
+    return;
+  }
   const selectedText = getSelectedText();
-  questionComposer.value = {
+  openQuestionDraft({
     anchor: {
       anchor_type: "section",
       period_id: section.interaction_context.period_id,
       section_id: section.interaction_context.section_id,
     },
-    conversationId: null,
-    conversationLoading: false,
-    messages: [],
     contextExcerpt: buildContextExcerpt(section.content),
     selectedText,
     targetLabel: getSectionLabel(section),
     periodLabel: getSectionPeriodLabel(section),
     sectionLabel: getSectionLabel(section),
-  };
-  resetQuestionComposerDraft();
+  });
 }
 
 /**
@@ -813,7 +990,7 @@ function updateSectionDrawingExplanationEntry(
 function openCitationQuestion(section: ViewerSection, source: ViewerCitationSource): void {
   isCitationPinnedModalOpen.value = false;
   const selectedText = getSelectedText();
-  questionComposer.value = {
+  openQuestionDraft({
     anchor: {
       anchor_type: "fragment",
       period_id: section.interaction_context.period_id,
@@ -821,18 +998,14 @@ function openCitationQuestion(section: ViewerSection, source: ViewerCitationSour
       cite_id: source.cite_id,
       fragment_source_id: source.cite_id,
     },
-    conversationId: null,
-    conversationLoading: false,
-    messages: [],
     contextExcerpt: buildContextExcerpt(source.full_text || source.preview_text),
     selectedText,
     targetLabel: source.category_label
-      ? `${source.category_label} ${source.cite_id}`
+    ? `${source.category_label} ${source.cite_id}`
       : source.cite_id,
     periodLabel: getSectionPeriodLabel(section),
     sectionLabel: getSectionLabel(section),
-  };
-  resetQuestionComposerDraft();
+  });
 }
 
 /**
@@ -854,22 +1027,18 @@ function openSelectionQuestion(): void {
   }
   const selectedText = toolbarState.selectedText;
   closeSelectionQuestionToolbar();
-  questionComposer.value = {
+  openQuestionDraft({
     anchor: {
       anchor_type: "section",
       period_id: section.interaction_context.period_id,
       section_id: section.interaction_context.section_id,
     },
-    conversationId: null,
-    conversationLoading: false,
-    messages: [],
     contextExcerpt: buildContextExcerpt(section.content),
     selectedText,
     targetLabel: getSectionLabel(section),
     periodLabel: getSectionPeriodLabel(section),
     sectionLabel: getSectionLabel(section),
-  };
-  resetQuestionComposerDraft();
+  });
 }
 
 /**
@@ -900,18 +1069,44 @@ async function openSectionConversation(section: ViewerSection): Promise<void> {
   };
   resetQuestionComposerDraft();
   try {
-    const summary = await fetchSectionQuestionConversation(
-      currentMaterial.value.material_key,
-      section.section_id
-    );
+    await refreshQuestionWorkspaceConversations();
     if (!questionComposer.value) {
       return;
     }
+    const summary = questionWorkspace.value.conversations.find(
+      (item) => item.anchor.section_id === section.section_id
+    );
     if (!summary) {
       questionStatusMessage.value = "当前 section 还没有历史会话。";
       return;
     }
-    const detail = await fetchQuestionConversationDetail(summary.conversation_id);
+    await openQuestionConversation(summary.conversation_id);
+  } catch (error) {
+    questionStatusMessage.value = error instanceof Error ? error.message : "读取历史会话失败。";
+  } finally {
+    if (questionComposer.value) {
+      questionComposer.value.conversationLoading = false;
+    }
+  }
+}
+
+/**
+ * 作用：
+ *   从课程级历史栏切换到指定会话，并回读完整消息流。
+ *
+ * 调用场景：
+ *   用户点击工作区左侧栏中的历史 conversation，或兼容入口需要打开最近线程时调用。
+ */
+async function openQuestionConversation(conversationId: string): Promise<void> {
+  if (!currentMaterial.value) {
+    return;
+  }
+  if (questionComposer.value) {
+    questionComposer.value.conversationLoading = true;
+  }
+  questionStatusMessage.value = "";
+  try {
+    const detail = await fetchQuestionConversationDetail(conversationId);
     hydrateQuestionComposerConversation(detail);
   } catch (error) {
     questionStatusMessage.value = error instanceof Error ? error.message : "读取历史会话失败。";
@@ -933,12 +1128,40 @@ function hydrateQuestionComposerConversation(detail: QuestionConversationDetail)
   if (!questionComposer.value) {
     return;
   }
+  const labels = buildQuestionComposerLabels(detail.anchor);
   questionComposer.value = {
     ...questionComposer.value,
     anchor: detail.anchor,
     conversationId: detail.conversation_id,
     conversationLoading: false,
     messages: [...detail.messages],
+    ...labels,
+  };
+}
+
+/**
+ * 作用：
+ *   根据历史会话锚点推导工作区顶部上下文标签。
+ *
+ * 调用场景：
+ *   从左侧栏切换历史 conversation 后，需要让右侧线程标题跟随新锚点更新。
+ */
+function buildQuestionComposerLabels(anchor: SubmitQuestionPayload["anchor"]): Pick<
+  QuestionComposerState,
+  "targetLabel" | "periodLabel" | "sectionLabel"
+> {
+  const section = renderedSections.value.find((item) => item.section_id === anchor.section_id);
+  if (section) {
+    return {
+      targetLabel: anchor.cite_id ?? getSectionLabel(section),
+      periodLabel: getSectionPeriodLabel(section),
+      sectionLabel: getSectionLabel(section),
+    };
+  }
+  return {
+    targetLabel: anchor.cite_id ?? anchor.section_id ?? anchor.anchor_type,
+    periodLabel: anchor.period_id ?? "当前课程",
+    sectionLabel: anchor.section_id ?? "课程级会话",
   };
 }
 
@@ -1615,10 +1838,10 @@ function bindSectionCardElement(sectionId: string, element: Element | null): voi
 
 /**
  * 作用：
- *   处理全局鼠标按下事件，负责收起选区工具栏和浮动提问面板。
+ *   处理全局鼠标按下事件，负责收起选区工具栏。
  *
  * 调用场景：
- *   组件挂载后注册，用户点击浮层外部时触发。
+ *   组件挂载后注册，用户点击正文其他位置时触发。
  */
 function handleGlobalMouseDown(event: MouseEvent): void {
   const target = event.target;
@@ -1635,9 +1858,6 @@ function handleGlobalMouseDown(event: MouseEvent): void {
   isCitationPinnedModalOpen.value = Boolean(document.querySelector(".inline-cite-modal-overlay"));
   if (selectionQuestionToolbar.value) {
     closeSelectionQuestionToolbar(false);
-  }
-  if (questionComposer.value) {
-    closeQuestionComposer();
   }
 }
 
@@ -1670,9 +1890,13 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
  */
 function closeQuestionComposer(): void {
   questionComposer.value = null;
+  questionWorkspace.value = {
+    conversations: [],
+    loading: false,
+    errorMessage: "",
+  };
   questionSubmitting.value = false;
   questionStatusMessage.value = "";
-  questionAnswer.value = "";
 }
 
 /**
@@ -1799,6 +2023,71 @@ async function retrySectionDrawingExplanation(
 
 /**
  * 作用：
+ *   使用项目统一 Markdown 渲染链生成 deep-chat 可接收的 HTML 消息。
+ *
+ * 关键输入输出：
+ *   输入为 assistant Markdown 文本；输出为包裹了聊天专用 class 的安全 HTML 字符串。
+ *
+ * 调用场景：
+ *   deep-chat 历史消息和流式 assistant 响应都通过这里绕开 deep-chat 内置 Markdown 渲染。
+ */
+function renderQuestionAnswerHtml(content: string): string {
+  return `<div class="question-chat-markdown">${renderMarkdownWithProtectedMath(content)}</div>`;
+}
+
+/**
+ * 作用：
+ *   在 deep-chat shadow DOM 中寻找我们注入的 Markdown HTML，并触发 MathJax 排版。
+ *
+ * 调用场景：
+ *   assistant HTML 流式更新、历史会话切换和最终 done 事件后调用。
+ */
+async function typesetQuestionDeepChatMessages(): Promise<void> {
+  await nextTick();
+  const shadowRoot = questionDeepChatElement.value?.shadowRoot;
+  if (!shadowRoot) {
+    return;
+  }
+  const markdownElements = Array.from(
+    shadowRoot.querySelectorAll<HTMLElement>(".question-chat-markdown")
+  );
+  await Promise.all(markdownElements.map((element) => typesetElement(element)));
+}
+
+/**
+ * 作用：
+ *   合并高频流式增量中的 MathJax 排版请求，避免每个 token 都触发完整重排。
+ *
+ * 调用场景：
+ *   deep-chat 收到 assistant HTML 增量，或历史消息数组切换后调用。
+ */
+function scheduleQuestionDeepChatTypeset(): void {
+  if (questionDeepChatTypesetTimer) {
+    window.clearTimeout(questionDeepChatTypesetTimer);
+  }
+  questionDeepChatTypesetTimer = window.setTimeout(() => {
+    questionDeepChatTypesetTimer = null;
+    void typesetQuestionDeepChatMessages();
+  }, 120);
+}
+
+/**
+ * 作用：
+ *   立即执行并清理挂起的聊天公式排版任务。
+ *
+ * 调用场景：
+ *   deep-chat 收到 done 事件后调用，确保最终回答中的公式完成渲染。
+ */
+async function flushQuestionDeepChatTypeset(): Promise<void> {
+  if (questionDeepChatTypesetTimer) {
+    window.clearTimeout(questionDeepChatTypesetTimer);
+    questionDeepChatTypesetTimer = null;
+  }
+  await typesetQuestionDeepChatMessages();
+}
+
+/**
+ * 作用：
  *   从 deep-chat handler 入参中提取用户输入文本。
  *
  * 关键输入输出：
@@ -1808,6 +2097,27 @@ async function retrySectionDrawingExplanation(
  *   自定义 connect.handler 接收 deep-chat 提交事件时调用。
  */
 function extractDeepChatQuestionText(body: unknown): string {
+  if (body && typeof body === "object" && "messages" in body && Array.isArray(body.messages)) {
+    const lastUserMessage = [...body.messages]
+      .reverse()
+      .find(
+        (message) =>
+          message &&
+          typeof message === "object" &&
+          "role" in message &&
+          message.role === "user" &&
+          "text" in message &&
+          typeof message.text === "string"
+      );
+    if (
+      lastUserMessage &&
+      typeof lastUserMessage === "object" &&
+      "text" in lastUserMessage &&
+      typeof lastUserMessage.text === "string"
+    ) {
+      return lastUserMessage.text.trim();
+    }
+  }
   if (body && typeof body === "object" && "text" in body && typeof body.text === "string") {
     return body.text.trim();
   }
@@ -1841,8 +2151,8 @@ async function handleDeepChatQuestion(body: unknown, signals: DeepChatSignals): 
   }
   questionSubmitting.value = true;
   questionStatusMessage.value = "";
-  questionAnswer.value = "";
   let finalEvent: Extract<QuestionChatStreamEvent, { type: "done" }> | null = null;
+  let receivedAnswerText = "";
   try {
     for await (const event of streamQuestionChat({
       material_key: currentMaterial.value.material_key,
@@ -1853,19 +2163,23 @@ async function handleDeepChatQuestion(body: unknown, signals: DeepChatSignals): 
       context_excerpt: questionComposer.value.contextExcerpt,
     })) {
       if (event.type === "delta") {
-        questionAnswer.value += event.text;
-        await signals.onResponse({ text: event.text });
+        receivedAnswerText += event.text;
+        await signals.onResponse({
+          html: renderQuestionAnswerHtml(receivedAnswerText),
+          overwrite: true,
+        });
+        scheduleQuestionDeepChatTypeset();
       } else if (event.type === "done") {
         finalEvent = event;
         questionStatusMessage.value = "已提交";
-        questionAnswer.value = event.content;
         appendDeepChatQuestionMessages(trimmedQuestion, event);
+        await flushQuestionDeepChatTypeset();
       } else if (event.type === "error") {
         questionStatusMessage.value = event.error_message || "解答失败。";
         await signals.onResponse({ error: questionStatusMessage.value });
       }
     }
-    if (!finalEvent && !questionAnswer.value) {
+    if (!finalEvent && !receivedAnswerText) {
       questionStatusMessage.value = "未收到回答。";
     }
   } catch (error) {
@@ -1917,6 +2231,7 @@ function appendDeepChatQuestionMessages(
       },
     ],
   };
+  void refreshQuestionWorkspaceConversations();
 }
 
 /**
@@ -2159,6 +2474,10 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  if (questionDeepChatTypesetTimer) {
+    window.clearTimeout(questionDeepChatTypesetTimer);
+    questionDeepChatTypesetTimer = null;
+  }
   sectionVisibilityObserver?.disconnect();
   sectionVisibilityObserver = null;
   document.removeEventListener("selectionchange", updateSelectionQuestionToolbar);
@@ -2193,6 +2512,10 @@ watch(
   },
   { immediate: true }
 );
+
+watch(questionDeepChatHistory, () => {
+  scheduleQuestionDeepChatTypeset();
+});
 </script>
 
 <template>
@@ -3137,54 +3460,75 @@ watch(
       aria-modal="false"
     >
       <div class="panel-header">
-        <p class="panel-label">Question</p>
+        <p class="panel-label">课程问答</p>
         <button class="panel-toggle" @click="closeQuestionComposer">关闭</button>
       </div>
-      <div class="question-context">
-        <p class="question-target">{{ questionComposer.targetLabel }}</p>
-        <p class="question-context-line">
-          <span>{{ questionComposer.periodLabel }}</span>
-          <span>{{ questionComposer.sectionLabel }}</span>
-        </p>
-        <p v-if="questionComposer.selectedText" class="question-selected-text">
-          {{ questionComposer.selectedText }}
-        </p>
-      </div>
-      <p
-        v-if="questionComposer.conversationLoading"
-        class="question-status"
-      >
-        正在读取历史会话…
-      </p>
-      <deep-chat
-        v-else
-        class="question-deep-chat"
-        data-testid="question-deep-chat"
-        :connect.prop="questionDeepChatConnect"
-        :history.prop="questionDeepChatHistory"
-        :textInput.prop="{ placeholder: { text: '输入你的问题...' } }"
-        :displayLoadingBubble.prop="true"
-        :style="{ width: '100%', height: '420px' }"
-      ></deep-chat>
-      <div
-        v-if="!questionComposer.conversationLoading && questionComposer.messages.length > 0"
-        class="question-thread"
-        data-testid="question-thread"
-      >
-        <div
-          v-for="message in questionComposer.messages"
-          :key="message.message_id"
-          class="question-message"
-          :class="`question-message-${message.role}`"
-        >
-          <p class="question-message-role">
-            {{ message.role === "user" ? "你" : "助手" }}
+      <div class="question-workspace">
+        <aside class="question-sidebar" data-testid="question-history-sidebar">
+          <button
+            type="button"
+            class="question-new-button"
+            data-testid="question-new-conversation-button"
+            @click="startNewQuestionFromCurrentContext"
+          >
+            新会话
+          </button>
+          <p v-if="questionWorkspace.loading" class="question-sidebar-status">正在读取历史…</p>
+          <p v-else-if="questionWorkspace.errorMessage" class="question-sidebar-status">
+            {{ questionWorkspace.errorMessage }}
           </p>
-          <p class="question-message-content">{{ message.content }}</p>
+          <p v-else-if="questionWorkspace.conversations.length === 0" class="question-sidebar-status">
+            当前课程还没有历史会话
+          </p>
+          <button
+            v-for="conversation in questionWorkspace.conversations"
+            :key="conversation.conversation_id"
+            type="button"
+            class="question-history-item"
+            :class="{ active: conversation.conversation_id === activeQuestionConversationId }"
+            data-testid="question-history-item"
+            @click="openQuestionConversation(conversation.conversation_id)"
+          >
+            <span class="question-history-title">
+              {{ getQuestionConversationTitle(conversation) }}
+            </span>
+            <span class="question-history-meta">
+              {{ getQuestionConversationMeta(conversation) }} · {{ conversation.message_count }} 条
+            </span>
+          </button>
+        </aside>
+        <div class="question-main">
+          <div class="question-context">
+            <p class="question-target">{{ questionComposer.targetLabel }}</p>
+            <p class="question-context-line">
+              <span>{{ questionComposer.periodLabel }}</span>
+              <span>{{ questionComposer.sectionLabel }}</span>
+            </p>
+            <p v-if="questionComposer.selectedText" class="question-selected-text">
+              {{ questionComposer.selectedText }}
+            </p>
+          </div>
+          <p
+            v-if="questionComposer.conversationLoading"
+            class="question-status"
+          >
+            正在读取历史会话…
+          </p>
+          <deep-chat
+            v-else
+            ref="questionDeepChatElement"
+            class="question-deep-chat"
+            data-testid="question-deep-chat"
+            :connect.prop="questionDeepChatConnect"
+            :history.prop="questionDeepChatHistory"
+            :auxiliaryStyle.prop="questionDeepChatAuxiliaryStyle"
+            :textInput.prop="{ placeholder: { text: '输入你的问题...' } }"
+            :displayLoadingBubble.prop="true"
+            :style="{ width: '100%', height: '420px' }"
+          ></deep-chat>
+          <p v-if="questionStatusMessage" class="question-status">{{ questionStatusMessage }}</p>
         </div>
       </div>
-      <p v-if="questionStatusMessage" class="question-status">{{ questionStatusMessage }}</p>
-      <p v-if="questionAnswer" class="question-answer">{{ questionAnswer }}</p>
     </div>
   </Teleport>
 </template>

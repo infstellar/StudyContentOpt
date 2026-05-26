@@ -138,6 +138,14 @@ def run(
         validation_issues=len(state.get("validation_issues", [])),
         final_state=summarize_mapping_for_logging(state),
     )
+    logger.info(f"Artifacts written to: {chosen_output_dir}")
+    for artifact_path in state.get("artifact_paths", []):
+        logger.info(f"Artifact written: {artifact_path}")
+    if state.get("validation_issues"):
+        logger.info("Validation issues:")
+        for issue in state["validation_issues"]:
+            logger.info(f"- {issue}")
+
     console.print(f"Artifacts written to: {chosen_output_dir}")
     for artifact_path in state.get("artifact_paths", []):
         console.print(f"- {artifact_path}")

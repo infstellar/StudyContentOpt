@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import ast
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -768,6 +770,32 @@ def build_text_model(
     )
 
 
+def _extract_text_block_content(value: Any) -> str | None:
+    """从单个 provider content block 中提取文本字段。"""
+
+    if not isinstance(value, dict):
+        return None
+    if value.get("type") == "text" and isinstance(value.get("text"), str):
+        return value["text"]
+    return None
+
+
+def _parse_serialized_content_block(value: str) -> Any | None:
+    """尝试解析被字符串化的 provider content block。"""
+
+    stripped = value.strip()
+    if not stripped or stripped[0] not in "[{":
+        return None
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        pass
+    try:
+        return ast.literal_eval(stripped)
+    except (SyntaxError, ValueError):
+        return None
+
+
 def extract_text_response_content(response: Any) -> str:
     """从聊天模型响应中提取纯文本正文。
 
@@ -784,8 +812,36 @@ def extract_text_response_content(response: Any) -> str:
     """
 
     content = getattr(response, "content", response)
+    block_text = _extract_text_block_content(content)
+    if block_text is not None:
+        return block_text
     if isinstance(content, list):
-        return "\n".join(str(item) for item in content)
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+                continue
+            item_text = _extract_text_block_content(item)
+            if item_text is not None:
+                parts.append(item_text)
+                continue
+            parts.append(str(item))
+        return "\n".join(part for part in parts if part)
+    if isinstance(content, str):
+        parsed_content = _parse_serialized_content_block(content)
+        parsed_text = _extract_text_block_content(parsed_content)
+        if parsed_text is not None:
+            return parsed_text
+        if isinstance(parsed_content, list):
+            parsed_parts: list[str] = []
+            for item in parsed_content:
+                item_text = _extract_text_block_content(item)
+                if item_text is None:
+                    parsed_parts = []
+                    break
+                parsed_parts.append(item_text)
+            if parsed_parts:
+                return "\n".join(parsed_parts)
     return str(content)
 
 

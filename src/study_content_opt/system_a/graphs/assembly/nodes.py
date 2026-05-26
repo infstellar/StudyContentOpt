@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from study_content_opt.config import AppSettings
-from study_content_opt.domain.models import SlideVisualContentType
+from study_content_opt.domain.models import Chunk, ChunkType, SlideVisualContentType
 from study_content_opt.providers.llm import build_text_model, resolve_model_route
 from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
 from study_content_opt.providers.llm_writing_styles import resolve_llm_writing_style
@@ -93,6 +93,16 @@ _LATIN_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)*")
 _PERIOD_TEXT_COUNT_METHOD = "plain_text_mixed_units_v1"
 _PERIOD_DURATION_ESTIMATION_METHOD = "fixed_rate_plain_text_mixed_units_v1"
 _CORE_PERIOD_STRATEGY_NAMES = frozenset({"statement"})
+_SECTION_PLAN_SINGLE_SECTION_SUBTITLE_THRESHOLD = 6
+_SECTION_PLAN_SINGLE_SECTION_DURATION_THRESHOLD_SECONDS = 300.0
+_SECTION_PLAN_LARGE_SECTION_SUBTITLE_RATIO = 0.7
+_LOW_INFORMATION_CHUNK_TYPES = frozenset(
+    {
+        ChunkType.ADMINISTRATIVE,
+        ChunkType.CLASSROOM_CHATTER,
+        ChunkType.TRANSITION,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -353,6 +363,7 @@ def _normalize_period_section_plan(
     period: Period,
     response: LLMPeriodSectionPlanResponse,
     subtitle_lookup: dict[str, SubtitleUnit],
+    chunks: list[Chunk] | None = None,
     issues: list[str],
 ) -> PeriodSectionPlan:
     """校验并规范化单个 period 的 section plan。
@@ -444,12 +455,120 @@ def _normalize_period_section_plan(
                 boundary_rationale="planner 未返回可用划分，系统保留单一主线锚点兜底。",
             )
         )
-    if len(planned_sections) == 1 and len(period.subtitle_ids) >= 6:
-        issues.append(
-            "Section planner produced a single section for a subtitle-rich period: "
-            f"period_id={period.period_id}, subtitle_count={len(period.subtitle_ids)}"
-        )
+    _record_section_plan_emphasis_issues(
+        period=period,
+        planned_sections=planned_sections,
+        valid_subtitle_ids=valid_subtitle_ids,
+        chunks=chunks or [],
+        issues=issues,
+    )
     return PeriodSectionPlan(period_id=period.period_id, sections=planned_sections)
+
+
+def _record_section_plan_emphasis_issues(
+    *,
+    period: Period,
+    planned_sections: list[PlannedSection],
+    valid_subtitle_ids: set[str],
+    chunks: list[Chunk],
+    issues: list[str],
+) -> None:
+    """记录 section 重点分配相关的非阻断提醒。
+
+    作用：
+        只对明显过粗、来源不足或低信息内容独立成段的情况写入 issue，
+        不改写 planner 已产出的 section plan。
+
+    关键输入输出：
+        输入为规范化后的 section、period 来源范围和 chunk 覆盖；输出为追加到
+        `issues` 的可观测提醒。
+
+    调用场景：
+        `_normalize_period_section_plan()` 完成基本来源过滤后调用。
+    """
+
+    period_duration = period.end_ts - period.start_ts
+    is_large_period = (
+        len(period.subtitle_ids) >= _SECTION_PLAN_SINGLE_SECTION_SUBTITLE_THRESHOLD
+        or period_duration >= _SECTION_PLAN_SINGLE_SECTION_DURATION_THRESHOLD_SECONDS
+    )
+    if len(planned_sections) == 1 and is_large_period:
+        issues.append(
+            "Section planner produced a single section for a large period and may miss "
+            "teacher emphasis allocation: "
+            f"period_id={period.period_id}, subtitle_count={len(period.subtitle_ids)}, "
+            f"duration_seconds={period_duration:.1f}"
+        )
+
+    valid_subtitle_count = len(valid_subtitle_ids)
+    for section in planned_sections:
+        section_subtitle_ids = set(section.source_subtitle_ids) & valid_subtitle_ids
+        if not section_subtitle_ids and not section.source_slide_ids:
+            issues.append(
+                "Section plan item has no valid planning sources: "
+                f"period_id={period.period_id}, section_id={section.section_id}"
+            )
+        if (
+            valid_subtitle_count > 0
+            and len(planned_sections) > 1
+            and len(section_subtitle_ids) / valid_subtitle_count
+            >= _SECTION_PLAN_LARGE_SECTION_SUBTITLE_RATIO
+        ):
+            issues.append(
+                "Section plan item covers most subtitles and may collapse multiple "
+                "teacher emphasis points: "
+                f"period_id={period.period_id}, section_id={section.section_id}, "
+                f"covered_subtitle_count={len(section_subtitle_ids)}, "
+                f"period_subtitle_count={valid_subtitle_count}"
+            )
+        _record_low_information_section_issue(
+            period=period,
+            section=section,
+            section_subtitle_ids=section_subtitle_ids,
+            chunks=chunks,
+            issues=issues,
+        )
+
+
+def _record_low_information_section_issue(
+    *,
+    period: Period,
+    section: PlannedSection,
+    section_subtitle_ids: set[str],
+    chunks: list[Chunk],
+    issues: list[str],
+) -> None:
+    """在 section 稳定映射到低信息 chunk 时记录提醒。
+
+    作用：
+        通过 chunk 覆盖关系保守判断某个 base section 是否主要承载行政、
+        闲聊或转场内容，避免把课堂噪声误作为主线学习锚点。
+
+    关键输入输出：
+        输入为单个 section 的字幕来源和当前 period 的 chunks；输出为可选 issue。
+
+    调用场景：
+        `_record_section_plan_emphasis_issues()` 遍历 planned sections 时使用。
+    """
+
+    if not section_subtitle_ids or not chunks:
+        return
+    overlapping_chunks = [
+        chunk for chunk in chunks if section_subtitle_ids & set(chunk.subtitle_ids)
+    ]
+    if not overlapping_chunks:
+        return
+    low_information_chunks = [
+        chunk for chunk in overlapping_chunks if chunk.chunk_type in _LOW_INFORMATION_CHUNK_TYPES
+    ]
+    if len(low_information_chunks) != len(overlapping_chunks):
+        return
+    chunk_types = ", ".join(sorted({chunk.chunk_type.value for chunk in low_information_chunks}))
+    issues.append(
+        "Section plan item is primarily backed by low-information chunk types: "
+        f"period_id={period.period_id}, section_id={section.section_id}, "
+        f"chunk_types={chunk_types}"
+    )
 
 
 def build_period_section_plan(state: GraphState, settings: AppSettings) -> GraphState:
@@ -510,6 +629,7 @@ def build_period_section_plan(state: GraphState, settings: AppSettings) -> Graph
                 period=period,
                 response=response,
                 subtitle_lookup=subtitle_lookup,
+                chunks=chunk_lookup.get(period.period_id, []),
                 issues=issues,
             )
         )

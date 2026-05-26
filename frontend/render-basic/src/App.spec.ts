@@ -22,6 +22,7 @@ import type {
 } from "./types";
 
 const {
+  fetchMaterialQuestionConversationsMock,
   fetchQuestionConversationDetailMock,
   fetchSectionQuestionConversationMock,
   fetchMaterialSummariesMock,
@@ -32,6 +33,7 @@ const {
   submitQuestionMock,
   typesetElementMock,
 } = vi.hoisted(() => ({
+  fetchMaterialQuestionConversationsMock: vi.fn(),
   fetchQuestionConversationDetailMock: vi.fn(),
   fetchSectionQuestionConversationMock: vi.fn(),
   fetchMaterialSummariesMock: vi.fn<() => Promise<ViewerMaterialSummary[]>>(),
@@ -44,6 +46,7 @@ const {
 }));
 
 vi.mock("./api", () => ({
+  fetchMaterialQuestionConversations: fetchMaterialQuestionConversationsMock,
   fetchQuestionConversationDetail: fetchQuestionConversationDetailMock,
   fetchSectionQuestionConversation: fetchSectionQuestionConversationMock,
   fetchMaterialSummaries: fetchMaterialSummariesMock,
@@ -206,7 +209,7 @@ function getQuestionDeepChat(): HTMLElement & {
   connect?: {
     handler?: (body: unknown, signals: DeepChatHandlerSignals) => Promise<void> | void;
   };
-  history?: Array<{ role?: string; text?: string }>;
+  history?: Array<{ role?: string; text?: string; html?: string }>;
 } {
   const element = document.body.querySelector(
     "[data-testid='question-deep-chat']"
@@ -214,14 +217,19 @@ function getQuestionDeepChat(): HTMLElement & {
     connect?: {
       handler?: (body: unknown, signals: DeepChatHandlerSignals) => Promise<void> | void;
     };
-    history?: Array<{ role?: string; text?: string }>;
+    history?: Array<{ role?: string; text?: string; html?: string }>;
   }) | null;
   expect(element).not.toBeNull();
   return element!;
 }
 
 interface DeepChatHandlerSignals {
-  onResponse: (response: { text?: string; error?: string }) => Promise<void>;
+  onResponse: (response: {
+    text?: string;
+    html?: string;
+    error?: string;
+    overwrite?: boolean;
+  }) => Promise<void>;
   onOpen: () => void;
   onClose: () => void;
   stopClicked: {
@@ -241,9 +249,9 @@ interface DeepChatHandlerSignals {
  */
 async function submitDeepChatQuestion(
   text: string,
-  body: unknown = { text }
-): Promise<Array<{ text?: string; error?: string }>> {
-  const responses: Array<{ text?: string; error?: string }> = [];
+  body: unknown = { messages: [{ role: "user", text }] }
+): Promise<Array<{ text?: string; html?: string; error?: string; overwrite?: boolean }>> {
+  const responses: Array<{ text?: string; html?: string; error?: string; overwrite?: boolean }> = [];
   const handler = getQuestionDeepChat().connect?.handler;
   expect(handler).toBeTypeOf("function");
   await handler?.(
@@ -638,6 +646,28 @@ describe("App slide rendering", () => {
       },
     ]);
     fetchViewerMaterialMock.mockResolvedValue(buildViewerMaterial());
+    fetchMaterialQuestionConversationsMock.mockReset();
+    fetchMaterialQuestionConversationsMock.mockResolvedValue({
+      material_key: "sample-course",
+      material_fingerprint: "fingerprint_001",
+      items: [
+        {
+          conversation_id: "conversation_001",
+          material_key: "sample-course",
+          material_id: "material_test",
+          material_fingerprint: "fingerprint_001",
+          message_count: 2,
+          created_at: "2026-01-01T00:00:00+00:00",
+          updated_at: "2026-01-01T00:00:10+00:00",
+          anchor: {
+            anchor_type: "section",
+            period_id: "period_001",
+            section_id: "section_001",
+          },
+          preview_text: "历史问题",
+        },
+      ],
+    });
     fetchSectionQuestionConversationMock.mockReset();
     fetchSectionQuestionConversationMock.mockResolvedValue(null);
     fetchQuestionConversationDetailMock.mockReset();
@@ -669,7 +699,7 @@ describe("App slide rendering", () => {
           answer_id: "answer_001",
           role: "assistant",
           message_order: 2,
-          content: "历史回答",
+          content: "**历史回答** $x^2$",
           answer_status: "answered",
           created_at: "2026-01-01T00:00:01+00:00",
         },
@@ -980,8 +1010,77 @@ describe("App slide rendering", () => {
       selected_text: null,
       context_excerpt: "正文",
     });
-    expect(responses.map((item) => item.text).join("")).toBe("这是本次问题的回答。");
-    expect(document.body.textContent).toContain("这是本次问题的回答。");
+    expect(responses.every((item) => item.text === undefined)).toBe(true);
+    expect(responses.at(-1)?.html).toContain("这是本次问题的回答。");
+    expect(document.body.querySelector("[data-testid='question-thread']")).toBeNull();
+  });
+
+  it("会把流式 assistant 回答渲染成 deep-chat html 响应", async () => {
+    streamQuestionChatMock.mockImplementationOnce(() =>
+      buildQuestionChatStreamEvents("**回答正文** $x^2$")
+    );
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    await wrapper.find("[data-testid='section-question-button']").trigger("click");
+    await flushPromises();
+    const responses = await submitDeepChatQuestion("这里的公式怎么理解？");
+
+    expect(responses.length).toBeGreaterThan(0);
+    expect(responses.every((item) => item.text === undefined)).toBe(true);
+    expect(responses.every((item) => item.overwrite === true)).toBe(true);
+    expect(responses.at(-1)?.html).toContain("<strong>回答正文</strong>");
+    expect(responses.at(-1)?.html).toContain("$x^2$");
+  });
+
+  it("section 提问入口打开课程历史侧栏但默认创建新 conversation", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    await wrapper.find("[data-testid='section-question-button']").trigger("click");
+    await flushPromises();
+
+    expect(fetchMaterialQuestionConversationsMock).toHaveBeenCalledWith("sample-course");
+    expect(document.body.querySelector("[data-testid='question-history-sidebar']")?.textContent)
+      .toContain("历史问题");
+    expect(getQuestionDeepChat().history).toEqual([]);
+
+    await submitDeepChatQuestion("继续解释一下");
+
+    expect(streamQuestionChatMock).toHaveBeenLastCalledWith({
+      material_key: "sample-course",
+      question_text: "继续解释一下",
+      conversation_id: null,
+      anchor: {
+        anchor_type: "section",
+        period_id: "period_001",
+        section_id: "section_001",
+      },
+      selected_text: null,
+      context_excerpt: "正文",
+    });
+  });
+
+  it("点击提问浮窗外部不会关闭聊天壳", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    await wrapper.find("[data-testid='section-question-button']").trigger("click");
+    await flushPromises();
+    expect(document.body.querySelector("[data-testid='floating-question-panel']")).not.toBeNull();
+
+    document.dispatchEvent(
+      new MouseEvent("mousedown", {
+        bubbles: true,
+        cancelable: true,
+      })
+    );
+    await flushPromises();
+
+    expect(document.body.querySelector("[data-testid='floating-question-panel']")).not.toBeNull();
   });
 
   it("选中 section 正文后显示工具栏，并打开带上下文的浮动提问面板", async () => {
@@ -1158,20 +1257,6 @@ describe("App slide rendering", () => {
   });
 
   it("会在 section 旁打开历史会话并展示消息流", async () => {
-    fetchSectionQuestionConversationMock.mockResolvedValueOnce({
-      conversation_id: "conversation_001",
-      material_key: "sample-course",
-      material_id: "material_test",
-      material_fingerprint: "fingerprint_001",
-      message_count: 2,
-      created_at: "2026-01-01T00:00:00+00:00",
-      updated_at: "2026-01-01T00:00:10+00:00",
-      anchor: {
-        anchor_type: "section",
-        period_id: "period_001",
-        section_id: "section_001",
-      },
-    });
     const wrapper = mount(App);
 
     await flushPromises();
@@ -1179,39 +1264,65 @@ describe("App slide rendering", () => {
     await wrapper.find("[data-testid='section-conversation-button']").trigger("click");
     await flushPromises();
 
-    expect(fetchSectionQuestionConversationMock).toHaveBeenCalledWith(
-      "sample-course",
-      "section_001"
-    );
+    expect(fetchMaterialQuestionConversationsMock).toHaveBeenCalledWith("sample-course");
     expect(fetchQuestionConversationDetailMock).toHaveBeenCalledWith("conversation_001");
     expect(getQuestionDeepChat().history).toEqual([
       { role: "user", text: "历史问题" },
-      { role: "ai", text: "历史回答" },
+      {
+        role: "ai",
+        html: expect.stringContaining("<strong>历史回答</strong>"),
+      },
     ]);
   });
 
-  it("继续追问时会携带 conversation_id 并把新回答追加到消息流", async () => {
-    fetchSectionQuestionConversationMock.mockResolvedValueOnce({
-      conversation_id: "conversation_001",
+  it("左侧栏切换历史线程后，新会话入口会清空 conversation_id", async () => {
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    await wrapper.find("[data-testid='section-question-button']").trigger("click");
+    await flushPromises();
+
+    document.body.querySelector<HTMLButtonElement>("[data-testid='question-history-item']")?.click();
+    await flushPromises();
+
+    expect(fetchQuestionConversationDetailMock).toHaveBeenCalledWith("conversation_001");
+    expect(getQuestionDeepChat().history).toEqual([
+      { role: "user", text: "历史问题" },
+      {
+        role: "ai",
+        html: expect.stringContaining("<strong>历史回答</strong>"),
+      },
+    ]);
+
+    document.body.querySelector<HTMLButtonElement>(
+      "[data-testid='question-new-conversation-button']"
+    )?.click();
+    await flushPromises();
+    await submitDeepChatQuestion("换个角度问");
+
+    expect(streamQuestionChatMock).toHaveBeenLastCalledWith({
       material_key: "sample-course",
-      material_id: "material_test",
-      material_fingerprint: "fingerprint_001",
-      message_count: 2,
-      created_at: "2026-01-01T00:00:00+00:00",
-      updated_at: "2026-01-01T00:00:10+00:00",
+      question_text: "换个角度问",
+      conversation_id: null,
       anchor: {
         anchor_type: "section",
         period_id: "period_001",
         section_id: "section_001",
       },
+      selected_text: null,
+      context_excerpt: "正文",
     });
+  });
+
+  it("继续追问时会携带 conversation_id 并把新回答追加到消息流", async () => {
     const wrapper = mount(App);
 
     await flushPromises();
 
     await wrapper.find("[data-testid='section-conversation-button']").trigger("click");
     await flushPromises();
-    await submitDeepChatQuestion("继续问一个例子");
+    const responses = await submitDeepChatQuestion("继续问一个例子");
 
     expect(streamQuestionChatMock).toHaveBeenLastCalledWith({
       material_key: "sample-course",
@@ -1225,8 +1336,9 @@ describe("App slide rendering", () => {
       selected_text: null,
       context_excerpt: "正文",
     });
-    expect(document.body.textContent).toContain("继续问一个例子");
-    expect(document.body.textContent).toContain("这是本次问题的回答。");
+    expect(responses.every((item) => item.text === undefined)).toBe(true);
+    expect(responses.at(-1)?.html).toContain("这是本次问题的回答。");
+    expect(document.body.querySelector("[data-testid='question-thread']")).toBeNull();
   });
 
   it("会为 section 提供润色入口，并允许在原文和润色版之间切换", async () => {
