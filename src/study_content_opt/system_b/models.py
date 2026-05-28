@@ -130,7 +130,7 @@ class QuestionContextSnapshot(BaseModel):
         固化同步解答和异步分析实际使用的课程背景、period 内容和来源锚点。
 
     核心字段含义：
-        `material_fingerprint` 标识原始学习材料版本；`course_overview` 是课程级背景；
+        `profile_scope_id` 标识课程分类画像作用域；`course_overview` 是课程级背景；
         `period_sections` 保存当前 period 的全部正文；`question_section` 保存直接提问段落；
         `citation_source` 保存 fragment/cite 来源内容。
 
@@ -138,9 +138,9 @@ class QuestionContextSnapshot(BaseModel):
         `answer_question()` 保存问题记录前构造，后续分析不得重新读取最新材料覆盖它。
     """
 
+    profile_scope_id: str
     material_key: str
     material_id: str
-    material_fingerprint: str
     title: str
     course_overview: str | None = None
     period_id: str | None = None
@@ -153,7 +153,7 @@ class QuestionContextSnapshot(BaseModel):
     selected_text: str | None = None
     context_excerpt: str | None = None
 
-    @field_validator("material_key", "material_id", "material_fingerprint", "title")
+    @field_validator("profile_scope_id", "material_key", "material_id", "title")
     @classmethod
     def require_non_blank_identity(cls, value: str) -> str:
         """校验上下文快照的材料身份字段必须非空。"""
@@ -178,7 +178,7 @@ class QuestionRecord(BaseModel):
     created_at: str = Field(default_factory=_now_iso)
     material_key: str
     material_id: str
-    material_fingerprint: str
+    profile_scope_id: str
     conversation_id: str | None = None
     conversation_message_order: int | None = None
     question_text: str
@@ -187,7 +187,7 @@ class QuestionRecord(BaseModel):
     context_excerpt: str | None = None
     context_snapshot: QuestionContextSnapshot
 
-    @field_validator("material_key", "material_id", "material_fingerprint", "question_text")
+    @field_validator("profile_scope_id", "material_key", "material_id", "question_text")
     @classmethod
     def require_non_blank_text(cls, value: str) -> str:
         """校验问题记录的关键文本字段必须非空。"""
@@ -312,8 +312,8 @@ class ConversationRecord(BaseModel):
         表示某个材料版本下可独立追加的一条问答线程聚合外壳。
 
     核心字段含义：
-        `conversation_id` 是稳定主键；`material_key`、`material_fingerprint`
-        限定课程材料版本边界；`anchor` 表示会话最初发起位置；
+        `conversation_id` 是稳定主键；`profile_scope_id` 限定课程分类边界；
+        `material_key` 记录会话最初来源材料；`anchor` 表示会话最初发起位置；
         `message_count` 表示当前消息条数。
 
     调用场景：
@@ -324,13 +324,13 @@ class ConversationRecord(BaseModel):
     conversation_id: str = Field(default_factory=lambda: _new_id("conversation"))
     created_at: str = Field(default_factory=_now_iso)
     updated_at: str = Field(default_factory=_now_iso)
+    profile_scope_id: str
     material_key: str
     material_id: str
-    material_fingerprint: str
     anchor: QuestionAnchor
     message_count: int = 0
 
-    @field_validator("material_key", "material_id", "material_fingerprint")
+    @field_validator("profile_scope_id", "material_key", "material_id")
     @classmethod
     def require_non_blank_conversation_identity(cls, value: str) -> str:
         """校验会话身份字段必须非空。"""
@@ -504,9 +504,9 @@ class QuestionAnalysis(BaseModel):
 
     analysis_id: str = Field(default_factory=lambda: _new_id("analysis"))
     question_id: str
+    profile_scope_id: str
     material_key: str
     material_id: str
-    material_fingerprint: str
     status: AnalysisStatus = "pending"
     involved_knowledge_points: list[str] = Field(default_factory=list)
     possible_blockers: list[str] = Field(default_factory=list)
@@ -516,7 +516,7 @@ class QuestionAnalysis(BaseModel):
     error_message: str | None = None
     created_at: str = Field(default_factory=_now_iso)
 
-    @field_validator("question_id", "material_key", "material_id", "material_fingerprint")
+    @field_validator("question_id", "profile_scope_id", "material_key", "material_id")
     @classmethod
     def require_non_blank_analysis_identity(cls, value: str) -> str:
         """校验分析记录的证据和材料身份必须非空。"""
@@ -531,21 +531,20 @@ class LearnerProfile(BaseModel):
     """自然语言学习者画像。
 
     作用：
-        在单用户、单材料产物版本范围内保存当前画像摘要和证据问题列表。
+        在单用户、单课程分类范围内保存当前画像摘要和证据问题列表。
 
     调用场景：
         后台画像更新保存该对象，webapp 画像读取接口返回其摘要和证据 ID。
     """
 
     profile_id: str = Field(default_factory=lambda: _new_id("profile"))
-    material_key: str
-    material_id: str
-    material_fingerprint: str
+    profile_scope_id: str
+    course_category: str
     summary: str
     evidence_question_ids: list[str] = Field(min_length=1)
     updated_at: str = Field(default_factory=_now_iso)
 
-    @field_validator("material_key", "material_id", "material_fingerprint", "summary")
+    @field_validator("profile_scope_id", "course_category", "summary")
     @classmethod
     def require_non_blank_profile_text(cls, value: str) -> str:
         """校验画像身份和正文摘要必须非空。"""

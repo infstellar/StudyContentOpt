@@ -13,11 +13,13 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from loguru import logger
 
 from study_content_opt.config import AppSettings
+from study_content_opt.course_registry import CourseRegistry, CourseRegistryError, CourseScope
 from study_content_opt.domain.models import Chunk, ChunkType, SlideVisualContentType
 from study_content_opt.providers.llm import build_text_model, resolve_model_route
 from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
@@ -875,15 +877,22 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
             cumulative_fragment_count=len(fragments),
         )
 
-    period_task_specs: list[_PeriodStrategyTaskSpec] = []
+    period_strategy_entries: list[tuple[int, Period, list[str]]] = []
     for period_index, period in enumerate(content_core.periods):
         strategy_names = strategy_plan.period_strategy_map.get(period.period_id, [])
+        if "statement" in registry.names():
+            strategy_names = [name for name in strategy_names if name != "statement"]
+            strategy_names.insert(0, "statement")
         if not strategy_names:
             logger.debug("No strategies assigned for period", period_id=period.period_id)
             continue
+        period_strategy_entries.append((period_index, period, strategy_names))
+
+    statement_task_specs: list[_PeriodStrategyTaskSpec] = []
+    for period_index, period, strategy_names in period_strategy_entries:
         context_cache: dict[tuple[bool, bool], SinglePeriodStrategyContext] = {}
         logger.info(
-            "Preparing period strategies for parallel execution",
+            "Preparing statement baseline strategy for parallel execution",
             period_id=period.period_id,
             period_title=period.title,
             strategy_names=strategy_names,
@@ -892,6 +901,8 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
             subtitle_count=len(period.subtitle_ids),
         )
         for strategy_index, strategy_name in enumerate(strategy_names):
+            if strategy_name != "statement":
+                continue
             strategy = registry.get(strategy_name)
             include_raw_transcript = (
                 settings.allow_strategy_raw_transcript
@@ -957,7 +968,7 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
                 ),
                 slide_count=len(context.period.slide_units),
             )
-            period_task_specs.append(
+            statement_task_specs.append(
                 _PeriodStrategyTaskSpec(
                     period_index=period_index,
                     strategy_index=strategy_index,
@@ -971,15 +982,126 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
     # 第一档并行方案直接复用 registry 中的策略实例，默认假设策略对象是可重入的。
     # 已知缺陷：如果某个策略在 `self` 上保存运行时可变状态，跨 period 并行时可能互相污染。
     # 第二档更稳的方案是把 registry 改为工厂化注册表，为每个任务提供独立策略实例。
-    period_results = run_parallel(
+    statement_results = run_parallel(
         tasks=[
             lambda spec=spec: _execute_single_period_strategy_task(spec)
-            for spec in period_task_specs
+            for spec in statement_task_specs
+        ],
+        max_workers=settings.llm_max_parallel_calls,
+    )
+    statement_baseline_by_period_id: dict[str, list[StrategyFragment]] = {
+        result.period_id: list(result.fragments)
+        for result in statement_results
+        if result.strategy_name == "statement"
+    }
+
+    non_statement_task_specs: list[_PeriodStrategyTaskSpec] = []
+    for period_index, period, strategy_names in period_strategy_entries:
+        context_cache: dict[tuple[bool, bool], SinglePeriodStrategyContext] = {}
+        baseline_fragments = statement_baseline_by_period_id.get(period.period_id, [])
+        logger.info(
+            "Preparing non-statement period strategies for parallel execution",
+            period_id=period.period_id,
+            period_title=period.title,
+            strategy_names=[name for name in strategy_names if name != "statement"],
+            baseline_fragment_count=len(baseline_fragments),
+            chunk_count=len(chunk_lookup.get(period.period_id, [])),
+            slide_count=len(period.slide_units),
+            subtitle_count=len(period.subtitle_ids),
+        )
+        for strategy_index, strategy_name in enumerate(strategy_names):
+            if strategy_name == "statement":
+                continue
+            strategy = registry.get(strategy_name)
+            include_raw_transcript = (
+                settings.allow_strategy_raw_transcript
+                and getattr(strategy, "requires_raw_transcript", False)
+            )
+            include_slide_images = (
+                settings.allow_strategy_slide_images
+                and getattr(strategy, "requires_slide_images", False)
+            )
+            cache_key = (include_raw_transcript, include_slide_images)
+            if cache_key not in context_cache:
+                logger.info(
+                    "Building baseline-aware strategy context variant",
+                    period_id=period.period_id,
+                    strategy_name=strategy_name,
+                    include_raw_transcript=include_raw_transcript,
+                    include_slide_images=include_slide_images,
+                    baseline_fragment_count=len(baseline_fragments),
+                )
+                context_cache[cache_key] = build_single_period_context(
+                    period=period,
+                    chunks=chunk_lookup.get(period.period_id, []),
+                    subtitle_lookup=subtitle_lookup,
+                    include_raw_transcript=include_raw_transcript,
+                    include_slide_images=include_slide_images,
+                    section_plan=section_plan_lookup.get(period.period_id),
+                    baseline_fragments=baseline_fragments,
+                )
+                built_context = context_cache[cache_key]
+                logger.info(
+                    "Built baseline-aware strategy context variant",
+                    period_id=period.period_id,
+                    strategy_name=strategy_name,
+                    include_raw_transcript=include_raw_transcript,
+                    include_slide_images=include_slide_images,
+                    raw_transcript_length=(
+                        len(built_context.raw_transcript)
+                        if built_context.raw_transcript is not None
+                        else 0
+                    ),
+                    chunk_summary_count=len(built_context.content_briefs.chunk_summaries),
+                    slide_count=len(built_context.period.slide_units),
+                    baseline_fragment_count=len(built_context.baseline_fragments),
+                )
+            else:
+                logger.info(
+                    "Reusing cached baseline-aware strategy context variant",
+                    period_id=period.period_id,
+                    strategy_name=strategy_name,
+                    include_raw_transcript=include_raw_transcript,
+                    include_slide_images=include_slide_images,
+                    baseline_fragment_count=len(baseline_fragments),
+                )
+            context = context_cache[cache_key]
+            logger.info(
+                "Queueing baseline-aware period strategy",
+                period_id=period.period_id,
+                strategy_name=strategy_name,
+                input_scope=strategy.input_scope,
+                output_placement=strategy.output_placement,
+                requires_raw_transcript=getattr(strategy, "requires_raw_transcript", False),
+                requires_slide_images=getattr(strategy, "requires_slide_images", False),
+                include_raw_transcript=include_raw_transcript,
+                include_slide_images=include_slide_images,
+                raw_transcript_length=(
+                    len(context.raw_transcript) if context.raw_transcript is not None else 0
+                ),
+                slide_count=len(context.period.slide_units),
+                baseline_fragment_count=len(context.baseline_fragments),
+            )
+            non_statement_task_specs.append(
+                _PeriodStrategyTaskSpec(
+                    period_index=period_index,
+                    strategy_index=strategy_index,
+                    period_id=period.period_id,
+                    strategy_name=strategy_name,
+                    strategy=strategy,
+                    context=context,
+                )
+            )
+
+    non_statement_results = run_parallel(
+        tasks=[
+            lambda spec=spec: _execute_single_period_strategy_task(spec)
+            for spec in non_statement_task_specs
         ],
         max_workers=settings.llm_max_parallel_calls,
     )
     ordered_period_results = sorted(
-        period_results,
+        [*statement_results, *non_statement_results],
         key=lambda item: (item.period_index, item.strategy_index),
     )
     for result in ordered_period_results:
@@ -1708,6 +1830,40 @@ def _require_course_overview(state: GraphState) -> CourseOverview:
     return overview
 
 
+def _resolve_render_course_scope(output_dir: Path) -> CourseScope | None:
+    """根据标准 artifacts 输出目录解析课程作用域。
+
+    作用：
+        让新生成的学习材料在可定位课程注册表时固化 `course_scope`。
+
+    关键输入输出：
+        输入为最终输出目录；若存在项目级注册表且 material_key 已登记则输出作用域，
+        没有注册表的临时输出目录返回 None。
+
+    调用场景：
+        `render_artifacts()` 构造 `LearningMaterial` 前调用。
+    """
+
+    resolved_output = output_dir.resolve()
+    parts = resolved_output.parts
+    if "artifacts" not in parts:
+        return None
+    artifacts_index = len(parts) - 1 - list(reversed(parts)).index("artifacts")
+    project_root = Path(*parts[:artifacts_index])
+    registry_path = project_root / "courses" / "course_registry.json"
+    if not registry_path.exists():
+        return None
+    material_key = Path(*parts[artifacts_index + 1 :]).as_posix()
+    if not material_key:
+        return None
+    try:
+        return CourseRegistry.load(registry_path).resolve(material_key)
+    except CourseRegistryError as error:
+        raise RuntimeError(
+            f"Course registry does not contain output material key: {material_key}"
+        ) from error
+
+
 def render_artifacts(state: GraphState, settings: AppSettings) -> GraphState:
     """把最终学习材料对象和 Markdown 产物写入磁盘。"""
 
@@ -1732,6 +1888,7 @@ def render_artifacts(state: GraphState, settings: AppSettings) -> GraphState:
     learning_material = LearningMaterial(
         material_id="learning_material_v1",
         title="System A Learning Material Draft",
+        course_scope=_resolve_render_course_scope(output_dir),
         content_core=state["content_core"],
         strategy_plan=state["strategy_plan"],
         fragments=state.get("strategy_fragments", []),

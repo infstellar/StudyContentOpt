@@ -46,6 +46,12 @@ from study_content_opt.webapp.models import (
     ViewerSlide,
 )
 
+_COURSE_SCOPE = {
+    "course_category": "sample",
+    "course_category_name": "测试样例",
+    "profile_scope_id": "course_category:sample",
+}
+
 
 class _MutableMaterialService:
     """测试用可变材料服务。
@@ -57,7 +63,11 @@ class _MutableMaterialService:
     def __init__(self) -> None:
         """初始化第一版材料。"""
 
-        self.raw_material: dict[str, Any] = {"title": "版本一", "sections": ["old"]}
+        self.raw_material: dict[str, Any] = {
+            "title": "版本一",
+            "sections": ["old"],
+            "course_scope": _COURSE_SCOPE,
+        }
         self.viewer_material = _build_viewer_material(title="版本一", section_content="旧正文")
 
     def load_raw_material(self, material_key: str) -> dict[str, object]:
@@ -73,7 +83,11 @@ class _MutableMaterialService:
     def switch_to_second_version(self) -> None:
         """切换到第二版材料，用于验证历史快照不会漂移。"""
 
-        self.raw_material = {"title": "版本二", "sections": ["new"]}
+        self.raw_material = {
+            "title": "版本二",
+            "sections": ["new"],
+            "course_scope": _COURSE_SCOPE,
+        }
         self.viewer_material = _build_viewer_material(title="版本二", section_content="新正文")
 
 
@@ -110,7 +124,7 @@ def _build_viewer_material(*, title: str, section_content: str) -> ViewerMateria
     return ViewerMaterial(
         material_key="sample_course",
         material_id="material_test",
-        material_fingerprint=compute_material_fingerprint({"title": title, "sections": [section_content]}),
+        course_scope=_COURSE_SCOPE,
         title=title,
         capabilities=ViewerCapabilities(
             question=True,
@@ -194,7 +208,7 @@ def _build_service(
             question_id=record.question_id,
             material_key=record.material_key,
             material_id=record.material_id,
-            material_fingerprint=record.material_fingerprint,
+            profile_scope_id=record.profile_scope_id,
             status="completed",
             involved_knowledge_points=["自由度"],
             possible_blockers=[f"快照正文：{snapshot.question_section.content}"],
@@ -325,7 +339,7 @@ def test_answer_question_flattens_provider_text_block_before_saving(
             question_id=record.question_id,
             material_key=record.material_key,
             material_id=record.material_id,
-            material_fingerprint=record.material_fingerprint,
+            profile_scope_id=record.profile_scope_id,
             status="completed",
             summary="测试分析",
         )
@@ -370,23 +384,16 @@ def test_background_analysis_uses_frozen_snapshot_and_updates_profile(
             ),
         )
     )
-    old_fingerprint = result.record.material_fingerprint
     material_service.switch_to_second_version()
 
     profile = service.update_profile_for_question(result.question_id)
 
     assert isinstance(profile, LearnerProfile)
-    assert profile.material_fingerprint == old_fingerprint
+    assert profile.profile_scope_id == "course_category:sample"
     assert profile.evidence_question_ids == [result.question_id]
     assert "版本一" in profile.summary
     assert "旧正文" in service.storage.get_analysis_for_question(result.question_id).possible_blockers[0]
-    assert (
-        service.get_current_profile(
-            material_key="sample_course",
-            material_fingerprint=compute_material_fingerprint(material_service.raw_material),
-        )
-        is None
-    )
+    assert service.get_current_profile(material_key="sample_course") == profile
 
 
 def test_background_analysis_parses_json_text_outputs(tmp_path: Path) -> None:
@@ -470,7 +477,7 @@ def test_system_b_structured_prompts_include_examples(tmp_path: Path) -> None:
                 question_id=result.question_id,
                 material_key=result.record.material_key,
                 material_id=result.record.material_id,
-                material_fingerprint=result.record.material_fingerprint,
+                profile_scope_id=result.record.profile_scope_id,
                 status="completed",
                 involved_knowledge_points=["自由度"],
                 possible_blockers=["混淆自由度"],
@@ -584,10 +591,7 @@ def test_answer_question_without_conversation_id_creates_independent_section_con
     )
 
     assert second.conversation_id != first.conversation_id
-    conversations = service.list_material_conversations(
-        material_key="sample_course",
-        material_fingerprint=first.record.material_fingerprint,
-    )
+    conversations = service.list_material_conversations(material_key="sample_course")
     assert [item.conversation_id for item in conversations] == [
         second.conversation_id,
         first.conversation_id,
@@ -595,10 +599,10 @@ def test_answer_question_without_conversation_id_creates_independent_section_con
     assert all(item.anchor.section_id == "section_001" for item in conversations)
 
 
-def test_answer_question_rejects_cross_fingerprint_conversation_append(
+def test_answer_question_allows_dynamic_update_conversation_append_with_same_scope(
     tmp_path: Path,
 ) -> None:
-    """材料版本变化后，不应继续向旧版本会话追加追问。"""
+    """材料动态更新后，同课程分类的既有会话仍应允许继续追问。"""
 
     material_service = _MutableMaterialService()
     service = _build_service(tmp_path, material_service)
@@ -616,19 +620,21 @@ def test_answer_question_rejects_cross_fingerprint_conversation_append(
 
     material_service.switch_to_second_version()
 
-    with pytest.raises(ValueError, match="material fingerprint"):
-        service.answer_question(
-            QuestionSubmissionRequest(
-                material_key="sample_course",
-                question_text="新版里继续追问",
-                conversation_id=first.conversation_id,
-                anchor=QuestionAnchor(
-                    anchor_type="section",
-                    period_id="period_001",
-                    section_id="section_001",
-                ),
-            )
+    second = service.answer_question(
+        QuestionSubmissionRequest(
+            material_key="sample_course",
+            question_text="新版里继续追问",
+            conversation_id=first.conversation_id,
+            anchor=QuestionAnchor(
+                anchor_type="section",
+                period_id="period_001",
+                section_id="section_001",
+            ),
         )
+    )
+
+    assert second.conversation_id == first.conversation_id
+    assert second.record.profile_scope_id == first.record.profile_scope_id
 
 
 def test_answer_failure_still_preserves_question_record(tmp_path: Path) -> None:

@@ -32,9 +32,9 @@ def _build_snapshot() -> QuestionContextSnapshot:
     """构造测试用冻结上下文快照。"""
 
     return QuestionContextSnapshot(
+        profile_scope_id="course_category:sample",
         material_key="sample_course",
         material_id="material_test",
-        material_fingerprint="abc123",
         title="示例材料",
         course_overview="学习目标：理解自由度。",
         period_id="period_001",
@@ -98,9 +98,9 @@ def test_required_question_fields_reject_blank_values() -> None:
     with pytest.raises(ValidationError):
         QuestionRecord(
             question_id="q1",
+            profile_scope_id="",
             material_key="",
             material_id="material_test",
-            material_fingerprint="abc123",
             question_text="什么是自由度？",
             anchor=QuestionAnchor(anchor_type="material"),
             context_snapshot=_build_snapshot(),
@@ -109,8 +109,8 @@ def test_required_question_fields_reject_blank_values() -> None:
     with pytest.raises(ValidationError):
         QuestionContextSnapshot(
             material_key="sample_course",
+            profile_scope_id="",
             material_id="material_test",
-            material_fingerprint="",
             title="示例材料",
         )
 
@@ -122,9 +122,9 @@ def test_file_storage_round_trips_questions_analyses_and_profiles(tmp_path: Path
     snapshot = _build_snapshot()
     record = QuestionRecord(
         question_id="q1",
+        profile_scope_id=snapshot.profile_scope_id,
         material_key=snapshot.material_key,
         material_id=snapshot.material_id,
-        material_fingerprint=snapshot.material_fingerprint,
         question_text="什么是自由度？",
         anchor=QuestionAnchor(
             anchor_type="fragment",
@@ -139,9 +139,9 @@ def test_file_storage_round_trips_questions_analyses_and_profiles(tmp_path: Path
     analysis = QuestionAnalysis(
         analysis_id="a1",
         question_id="q1",
+        profile_scope_id=snapshot.profile_scope_id,
         material_key=snapshot.material_key,
         material_id=snapshot.material_id,
-        material_fingerprint=snapshot.material_fingerprint,
         status="completed",
         involved_knowledge_points=["自由度"],
         possible_blockers=["不知道独立变量的含义"],
@@ -151,9 +151,8 @@ def test_file_storage_round_trips_questions_analyses_and_profiles(tmp_path: Path
     )
     profile = LearnerProfile(
         profile_id="p1",
-        material_key=snapshot.material_key,
-        material_id=snapshot.material_id,
-        material_fingerprint=snapshot.material_fingerprint,
+        profile_scope_id=snapshot.profile_scope_id,
+        course_category="sample",
         summary="当前用户可能需要更多自由度例子。",
         evidence_question_ids=["q1"],
     )
@@ -164,17 +163,14 @@ def test_file_storage_round_trips_questions_analyses_and_profiles(tmp_path: Path
 
     assert storage.get_question("q1") == record
     assert storage.list_questions(
-        material_key="sample_course",
-        material_fingerprint="abc123",
+        profile_scope_id="course_category:sample",
     ) == [record]
     assert storage.get_analysis_for_question("q1") == analysis
     assert storage.list_analyses(
-        material_key="sample_course",
-        material_fingerprint="abc123",
+        profile_scope_id="course_category:sample",
     ) == [analysis]
     assert storage.get_profile(
-        material_key="sample_course",
-        material_fingerprint="abc123",
+        profile_scope_id="course_category:sample",
     ) == profile
 
 
@@ -185,9 +181,9 @@ def test_file_storage_round_trips_conversations_and_messages(tmp_path: Path) -> 
     snapshot = _build_snapshot()
     conversation = ConversationRecord(
         conversation_id="conversation_001",
+        profile_scope_id=snapshot.profile_scope_id,
         material_key=snapshot.material_key,
         material_id=snapshot.material_id,
-        material_fingerprint=snapshot.material_fingerprint,
         anchor=QuestionAnchor(
             anchor_type="section",
             period_id="period_001",
@@ -221,8 +217,7 @@ def test_file_storage_round_trips_conversations_and_messages(tmp_path: Path) -> 
     assert storage.get_conversation("conversation_001") == conversation
     assert (
         storage.get_section_conversation(
-            material_key="sample_course",
-            material_fingerprint="abc123",
+            profile_scope_id="course_category:sample",
             section_id="section_001",
         )
         == conversation
@@ -240,16 +235,16 @@ def test_file_storage_round_trips_conversations_and_messages(tmp_path: Path) -> 
 def test_file_storage_lists_material_conversations_by_recent_activity(
     tmp_path: Path,
 ) -> None:
-    """课程级会话列表应按当前材料版本隔离，并按最近更新时间倒序返回。"""
+    """课程级会话列表应按课程分类隔离，并按最近更新时间倒序返回。"""
 
     storage = SystemBFileStorage(tmp_path / "system_b")
     first = ConversationRecord(
         conversation_id="conversation_old",
         created_at="2026-01-01T00:00:00+00:00",
         updated_at="2026-01-01T00:00:10+00:00",
+        profile_scope_id="course_category:sample",
         material_key="sample_course",
         material_id="material_test",
-        material_fingerprint="abc123",
         anchor=QuestionAnchor(anchor_type="section", section_id="section_001"),
         message_count=2,
     )
@@ -263,17 +258,17 @@ def test_file_storage_lists_material_conversations_by_recent_activity(
         conversation_id="conversation_new",
         created_at="2026-01-01T00:00:05+00:00",
         updated_at="2026-01-01T00:00:20+00:00",
+        profile_scope_id="course_category:sample",
         material_key="sample_course",
         material_id="material_test",
-        material_fingerprint="abc123",
         anchor=QuestionAnchor(anchor_type="section", section_id="section_001"),
         message_count=2,
     )
     other_version = ConversationRecord(
-        conversation_id="conversation_other_version",
-        material_key="sample_course",
+        conversation_id="conversation_other_scope",
+        profile_scope_id="course_category:other",
+        material_key="other_course",
         material_id="material_test",
-        material_fingerprint="def456",
         anchor=QuestionAnchor(anchor_type="section", section_id="section_001"),
         message_count=2,
     )
@@ -284,8 +279,7 @@ def test_file_storage_lists_material_conversations_by_recent_activity(
     storage.append_conversation(updated_first)
 
     conversations = storage.list_material_conversations(
-        material_key="sample_course",
-        material_fingerprint="abc123",
+        profile_scope_id="course_category:sample",
     )
 
     assert [item.conversation_id for item in conversations] == [
@@ -302,9 +296,9 @@ def test_file_storage_builds_implicit_legacy_section_conversation(tmp_path: Path
     snapshot = _build_snapshot()
     legacy_record = QuestionRecord(
         question_id="legacy_q1",
+        profile_scope_id=snapshot.profile_scope_id,
         material_key=snapshot.material_key,
         material_id=snapshot.material_id,
-        material_fingerprint=snapshot.material_fingerprint,
         question_text="旧问题还能看到吗？",
         anchor=QuestionAnchor(
             anchor_type="section",
@@ -316,8 +310,7 @@ def test_file_storage_builds_implicit_legacy_section_conversation(tmp_path: Path
     storage.append_question(legacy_record)
 
     implicit_conversation = storage.get_section_conversation(
-        material_key="sample_course",
-        material_fingerprint="abc123",
+        profile_scope_id="course_category:sample",
         section_id="section_001",
     )
     assert implicit_conversation is not None

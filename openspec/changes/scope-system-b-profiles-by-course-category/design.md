@@ -4,7 +4,7 @@ System B 当前围绕用户主动提问建立问题记录、问题分析、自�
 
 这个边界在静态产物下可以避免旧内容和新内容混用，但它不适合动态更新材料。材料内容一旦重新生成，指纹变化会让同一课程分类下的用户画像和会话连续性被切断。用户的学习状态应以课程分类为主要作用域，问题记录中的冻结上下文快照足以承担证据追溯职责。
 
-本变更把 System B 的个性化边界改为显式登记的 `course_category`。课程分类不是从 `courses_xxxxx_xx` 名称兜底推断，而是来自课程注册表。未登记材料不能进入 System B 提问、画像读取或会话列表流程。`material_fingerprint` 不再作为 System B 新模型字段保留；历史数据迁移时只把它当作旧格式读取线索。
+本变更把 System B 的个性化边界改为显式登记的 `course_category`。课程分类不是从 `courses_xxxxx_xx` 名称兜底推断，而是来自课程注册表。未登记材料不能进入 System B 提问、画像读取或会话列表流程。`material_fingerprint` 不再作为 System B 画像、问题、分析和会话模型字段保留；历史数据迁移时只把它当作旧格式读取线索。手动绘图策略仍使用材料指纹做 stale 校验，这是独立于画像作用域的缓存/安全边界。
 
 本变更不新增 LLM 调用层、不重命名 operation_name，也不新增策略执行入口；因此不需要同步修改 `config/llm_route_chains.yaml` 或 `config/llm_route_chains.example.yaml`。
 
@@ -15,7 +15,7 @@ System B 当前围绕用户主动提问建立问题记录、问题分析、自�
 - 新增课程分类注册表，显式登记可被 System B 使用的 `material_key` 与 `course_category`。
 - 将 `course_scope` 写入学习材料产物，使 artifact 自描述其课程分类和画像作用域。
 - 将 System B 画像、问题分析聚合和课程会话列表边界统一改为 `course_category`。
-- 从 System B 模型、存储索引、API 响应、个性化边界和会话边界中移除 `material_fingerprint`，支持材料动态更新后的画像和会话连续性。
+- 从 System B 画像、问题、分析、会话模型、存储索引、画像/会话 API 响应、个性化边界和会话边界中移除 `material_fingerprint`，支持材料动态更新后的画像和会话连续性。
 - 提供迁移脚本，把历史 artifacts 与 `artifacts/system_b` 存储迁移到课程分类作用域。
 - 保持问题记录的上下文快照能力，历史证据仍可追溯到提问发生时的材料内容。
 
@@ -60,7 +60,7 @@ profile_scope_id: str
 profile_scope_id = course_category:<id>
 ```
 
-画像保存和读取、问题分析列表、课程会话列表都按 `profile_scope_id` 查询。`material_key` 仍保留为问题发生位置和 artifact 来源信息，但不再决定画像边界。System B 不再计算、存储或暴露 `material_fingerprint`。
+画像保存和读取、问题分析列表、课程会话列表都按 `profile_scope_id` 查询。`material_key` 仍保留为问题发生位置和 artifact 来源信息，但不再决定画像边界。System B 个性化链路不再计算、存储或暴露 `material_fingerprint`；手动绘图策略保留现有指纹机制用于 stale 校验和缓存键。
 
 这样 `courses_71998_9`、`courses_71998_10`、`courses_71998_11` 的问题分析会汇总到同一个课程分类画像中。
 

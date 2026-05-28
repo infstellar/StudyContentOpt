@@ -337,6 +337,51 @@ def render_all_periods_context(context: AllPeriodsStrategyContext) -> str:
     return rendered or "无 period 摘要。"
 
 
+def render_statement_baseline_block(
+    *,
+    strategy_name: str,
+    context: SinglePeriodStrategyContext,
+) -> str:
+    """渲染非陈述策略可读取的 statement baseline。
+
+    作用：
+        把同 period 已生成的陈述策略片段作为“已覆盖主线”提供给后续策略，
+        并约束后续策略贡献互补内容而不是重写基础正文。
+
+    关键输入输出：
+        输入为当前策略名和单 period 上下文；若当前策略是 `statement` 则返回空串，
+        否则返回 baseline 说明块。
+
+    调用场景：
+        普通策略、FAQ 和 Quiz prompt 在上下文前渲染该块。
+    """
+
+    if strategy_name == "statement":
+        return ""
+
+    if not context.baseline_fragments:
+        baseline_text = "当前没有可用的 statement baseline；请直接基于已提供素材生成互补内容。"
+    else:
+        lines: list[str] = []
+        for index, fragment in enumerate(context.baseline_fragments, start=1):
+            content_type = fragment.content_type.strip() or "陈述片段"
+            content = fragment.content.strip() or "（空内容）"
+            lines.append(f"{index}. [{content_type}] {content}")
+        baseline_text = "\n".join(lines)
+
+    return f"""
+## statement baseline
+下面是 statement 策略已经覆盖的基础正文和主线内容：
+{baseline_text}
+
+## 基于 baseline 的互补要求
+1. 你的任务是生成当前策略独有的互补内容，而不是重写 statement baseline。
+2. 可以简短承接 statement baseline 中的必要概念，但要把篇幅放在新角度、新问题、新图景、边界条件、误区辨析或理解检查上。
+3. 避免重复 statement 已经给出的定义、推导、段落结构和主线解释。
+4. 如果当前策略在 statement baseline 之外没有明显互补价值，可以返回空 fragments。
+""".strip()
+
+
 def build_strategy_execution_prompt(
     *,
     strategy_name: str,
@@ -356,6 +401,11 @@ def build_strategy_execution_prompt(
     )
     provenance_reference_block = (
         render_fragment_provenance_reference_block(context)
+        if isinstance(context, SinglePeriodStrategyContext)
+        else ""
+    )
+    baseline_block = (
+        render_statement_baseline_block(strategy_name=strategy_name, context=context)
         if isinstance(context, SinglePeriodStrategyContext)
         else ""
     )
@@ -402,6 +452,8 @@ def build_strategy_execution_prompt(
 
 {writing_style_block}
 
+{baseline_block}
+
 {render_structured_output_example(
     title="结构化输出格式示例",
     payload=STRATEGY_FRAGMENT_EXAMPLE,
@@ -437,6 +489,10 @@ def build_faq_strategy_execution_prompt(
     writing_style_block = render_writing_style_requirements(style_instruction)
     context_block = render_single_period_context(context)
     provenance_reference_block = render_fragment_provenance_reference_block(context)
+    baseline_block = render_statement_baseline_block(
+        strategy_name=strategy_name,
+        context=context,
+    )
     return f"""
 你是一名大学课程教学内容专家。你需要站在学生视角，为当前 period 预设最真实、最容易卡住学生的问题，并给出完整答案。
 
@@ -460,8 +516,11 @@ def build_faq_strategy_execution_prompt(
 8. 对于每个 FAQ fragment，额外返回 `source_subtitle_ids` 与 `source_slide_ids`，表示这个问答实际参考了哪些原字幕和 PPT 页。
 9. `source_subtitle_ids` 与 `source_slide_ids` 只能从下方“可引用字幕列表”和“可引用 PPT 列表”中选择，禁止编造新的 id。
 10. provenance 应尽量克制，只保留支撑当前问答的最小必要来源；如果没有使用某类来源，可以返回空列表。
+11. 如果提供了 statement baseline，FAQ 必须围绕 statement baseline 做澄清、误区辨析或理解补洞，避免把答案写成 statement 正文的重复版本。
 
 {writing_style_block}
+
+{baseline_block}
 
 {render_structured_output_example(
     title="结构化输出格式示例",
@@ -509,6 +568,10 @@ def build_quiz_strategy_execution_prompt(
     writing_style_block = render_writing_style_requirements(style_instruction)
     context_block = render_single_period_context(context)
     provenance_reference_block = render_fragment_provenance_reference_block(context)
+    baseline_block = render_statement_baseline_block(
+        strategy_name=strategy_name,
+        context=context,
+    )
     return f"""
 你是一名大学课程学习检查设计助手。你需要为当前 period 生成一个短小、清晰、可以快速完成的 Quiz 练习卡。
 
@@ -533,6 +596,7 @@ def build_quiz_strategy_execution_prompt(
 9. `source_subtitle_ids` 与 `source_slide_ids` 只能从下方“可引用字幕列表”和“可引用 PPT 列表”中选择，禁止编造新的 id。
 10. provenance 应尽量克制，只保留支撑当前练习卡的最小必要来源；如果没有使用某类来源，可以返回空列表。
 11. 不要在题干、选项、提示或解析中解释“这是 Quiz 策略产出”。
+12. 如果提供了 statement baseline，Quiz 必须围绕 statement baseline 设计理解检查、误区辨析和边界判断，避免把解析写成 statement 正文的重复版本。
 
 {render_structured_output_example(
     title="结构化输出格式示例",
@@ -547,6 +611,8 @@ def build_quiz_strategy_execution_prompt(
 )}
 
 {writing_style_block}
+
+{baseline_block}
 
 ## 上下文
 {context_block}

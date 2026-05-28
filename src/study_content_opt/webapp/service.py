@@ -18,6 +18,11 @@ from urllib.parse import quote
 from fastapi import HTTPException, status
 
 from study_content_opt.config import AppSettings
+from study_content_opt.course_registry import (
+    CourseRegistry,
+    CourseRegistryError,
+    load_project_course_registry,
+)
 from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
     sanitize_markdown_text,
 )
@@ -122,6 +127,7 @@ class ArtifactMaterialService:
         self.artifacts_dir = artifacts_dir.resolve()
         self.project_root = project_root.resolve()
         self.settings = settings
+        self.course_registry = load_project_course_registry(self.project_root)
 
     def list_materials(self) -> list[ViewerMaterialSummary]:
         """扫描可用学习材料列表。
@@ -175,6 +181,10 @@ class ArtifactMaterialService:
         material_path = self._resolve_material_json_path(material_key)
         learning_material = self._load_learning_material(material_path)
         raw_material = json.loads(material_path.read_text(encoding="utf-8"))
+        course_scope = self._resolve_artifact_course_scope(
+            material_key=material_key,
+            raw_material=raw_material,
+        )
         material_fingerprint = compute_material_fingerprint(raw_material)
         fragment_lookup = {
             fragment.cite_id: fragment
@@ -265,6 +275,7 @@ class ArtifactMaterialService:
         return ViewerMaterial(
             material_key=material_key,
             material_id=learning_material.material_id,
+            course_scope=course_scope,
             material_fingerprint=material_fingerprint,
             title=learning_material.title,
             capabilities={
@@ -355,6 +366,40 @@ class ArtifactMaterialService:
         """读取并校验单个学习材料文件。"""
 
         return LearningMaterial.model_validate_json(material_path.read_text(encoding="utf-8"))
+
+    def _resolve_artifact_course_scope(
+        self,
+        *,
+        material_key: str,
+        raw_material: dict[str, object],
+    ):
+        """从 artifact 读取并校验课程作用域。
+
+        作用：
+            保证 viewer 与 System B 只使用显式登记并已迁移的课程分类。
+
+        关键输入输出：
+            输入为材料 key 和原始 learning_material JSON；输出为注册表校验后的 CourseScope。
+
+        调用场景：
+            `load_viewer_material()` 构造详情 DTO 前调用。
+        """
+
+        if "course_scope" not in raw_material:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"learning_material.json for {material_key} is missing course_scope; run migration.",
+            )
+        try:
+            return self.course_registry.validate_course_scope(
+                material_key,
+                raw_material.get("course_scope"),
+            )
+        except CourseRegistryError as error:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(error),
+            ) from error
 
     def _group_sections_by_period(self, learning_material: LearningMaterial) -> dict[str, list]:
         """按 period 把正文段落归组。"""

@@ -24,7 +24,7 @@ from study_content_opt.system_a.graphs.assembly.strategies.rhetorical_question i
 )
 from study_content_opt.system_a.graphs.assembly.strategies.statement import StatementStrategy
 
-MANDATORY_PERIOD_STRATEGY_NAMES: tuple[str, ...] = ()
+MANDATORY_PERIOD_STRATEGY_NAMES: tuple[str, ...] = ("statement",)
 
 
 class StrategyRegistry:

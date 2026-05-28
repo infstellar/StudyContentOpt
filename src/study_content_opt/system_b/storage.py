@@ -36,7 +36,7 @@ class SystemBFileStorage:
     核心字段含义：
         `data_dir` 是数据目录；`questions_path` 与 `analyses_path` 是追加写入 JSONL；
         `conversations_path` 与 `conversation_messages_path` 记录显式会话；
-        `profiles_path` 是按材料 key 和指纹索引的当前画像 JSON。
+        `profiles_path` 是按课程分类画像作用域索引的当前画像 JSON。
 
     调用场景：
         webapp 创建 `LearnerProfileService` 时注入该对象。
@@ -69,16 +69,14 @@ class SystemBFileStorage:
     def list_questions(
         self,
         *,
-        material_key: str,
-        material_fingerprint: str,
+        profile_scope_id: str,
     ) -> list[QuestionRecord]:
-        """按材料 key 与指纹读取问题记录列表。"""
+        """按画像作用域读取问题记录列表。"""
 
         return [
             record
             for record in self._read_jsonl(self.questions_path, QuestionRecord)
-            if record.material_key == material_key
-            and record.material_fingerprint == material_fingerprint
+            if record.profile_scope_id == profile_scope_id
         ]
 
     def append_analysis(self, analysis: QuestionAnalysis) -> None:
@@ -111,41 +109,37 @@ class SystemBFileStorage:
     def get_section_conversation(
         self,
         *,
-        material_key: str,
-        material_fingerprint: str,
+        profile_scope_id: str,
         section_id: str,
     ) -> ConversationRecord | None:
-        """按材料版本和 section 读取当前唯一会话。"""
+        """按画像作用域和 section 读取当前唯一会话。"""
 
         matched = [
             item
             for item in self._read_jsonl(self.conversations_path, ConversationRecord)
-            if item.material_key == material_key
-            and item.material_fingerprint == material_fingerprint
+            if item.profile_scope_id == profile_scope_id
             and item.anchor.section_id == section_id
         ]
         if matched:
             return matched[-1]
         return self._build_legacy_section_conversation(
-            material_key=material_key,
-            material_fingerprint=material_fingerprint,
+            profile_scope_id=profile_scope_id,
             section_id=section_id,
         )
 
     def list_material_conversations(
         self,
         *,
-        material_key: str,
-        material_fingerprint: str,
+        profile_scope_id: str,
     ) -> list[ConversationRecord]:
-        """按课程材料版本列出全部最新会话。
+        """按课程分类画像作用域列出全部最新会话。
 
         作用：
             把追加式 JSONL 中同一 conversation 的多次元数据写入压缩为最新状态，
             并按最近活跃时间倒序返回，供课程级历史侧栏展示。
 
         关键输入输出：
-            输入为材料 key 与材料指纹；输出当前材料版本下的会话摘要列表。
+            输入为画像作用域；输出当前课程分类下的会话摘要列表。
 
         调用场景：
             webapp 课程级会话列表接口和 service 历史查询方法调用。
@@ -153,7 +147,7 @@ class SystemBFileStorage:
 
         latest_by_id: dict[str, ConversationRecord] = {}
         for item in self._read_jsonl(self.conversations_path, ConversationRecord):
-            if item.material_key != material_key or item.material_fingerprint != material_fingerprint:
+            if item.profile_scope_id != profile_scope_id:
                 continue
             latest_by_id[item.conversation_id] = item
         return sorted(
@@ -198,29 +192,25 @@ class SystemBFileStorage:
     def list_analyses(
         self,
         *,
-        material_key: str,
-        material_fingerprint: str,
+        profile_scope_id: str,
         completed_only: bool = False,
     ) -> list[QuestionAnalysis]:
-        """按材料 key 与指纹读取问题分析列表。"""
+        """按画像作用域读取问题分析列表。"""
 
         analyses = [
             analysis
             for analysis in self._read_jsonl(self.analyses_path, QuestionAnalysis)
-            if analysis.material_key == material_key
-            and analysis.material_fingerprint == material_fingerprint
+            if analysis.profile_scope_id == profile_scope_id
         ]
         if completed_only:
             return [analysis for analysis in analyses if analysis.status == "completed"]
         return analyses
 
     def save_profile(self, profile: LearnerProfile) -> None:
-        """保存当前画像，并按材料 key 与指纹覆盖同范围旧画像。"""
+        """保存当前画像，并按画像作用域覆盖同范围旧画像。"""
 
         profiles = self._read_profiles()
-        profiles[self._profile_key(profile.material_key, profile.material_fingerprint)] = (
-            profile.model_dump(mode="json")
-        )
+        profiles[self._profile_key(profile.profile_scope_id)] = profile.model_dump(mode="json")
         self.profiles_path.write_text(
             json.dumps(profiles, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -229,12 +219,11 @@ class SystemBFileStorage:
     def get_profile(
         self,
         *,
-        material_key: str,
-        material_fingerprint: str,
+        profile_scope_id: str,
     ) -> LearnerProfile | None:
-        """按材料 key 与指纹读取当前画像。"""
+        """按画像作用域读取当前画像。"""
 
-        payload = self._read_profiles().get(self._profile_key(material_key, material_fingerprint))
+        payload = self._read_profiles().get(self._profile_key(profile_scope_id))
         if payload is None:
             return None
         return LearnerProfile.model_validate(payload)
@@ -265,10 +254,10 @@ class SystemBFileStorage:
             return {}
         return json.loads(self.profiles_path.read_text(encoding="utf-8"))
 
-    def _profile_key(self, material_key: str, material_fingerprint: str) -> str:
+    def _profile_key(self, profile_scope_id: str) -> str:
         """生成画像隔离键。"""
 
-        return f"{material_key}::{material_fingerprint}"
+        return profile_scope_id
 
     def _build_legacy_conversation(self, conversation_id: str) -> ConversationRecord | None:
         """把旧问题记录视作隐式单消息会话。"""
@@ -283,9 +272,9 @@ class SystemBFileStorage:
             conversation_id=conversation_id,
             created_at=record.created_at,
             updated_at=record.created_at,
+            profile_scope_id=record.profile_scope_id,
             material_key=record.material_key,
             material_id=record.material_id,
-            material_fingerprint=record.material_fingerprint,
             anchor=record.anchor,
             message_count=1,
         )
@@ -293,8 +282,7 @@ class SystemBFileStorage:
     def _build_legacy_section_conversation(
         self,
         *,
-        material_key: str,
-        material_fingerprint: str,
+        profile_scope_id: str,
         section_id: str,
     ) -> ConversationRecord | None:
         """从旧问题记录推导某个 section 的隐式单消息会话。"""
@@ -302,8 +290,7 @@ class SystemBFileStorage:
         matched = [
             item
             for item in self.list_questions(
-                material_key=material_key,
-                material_fingerprint=material_fingerprint,
+                profile_scope_id=profile_scope_id,
             )
             if item.anchor.section_id == section_id
             and item.conversation_id is None
@@ -315,9 +302,9 @@ class SystemBFileStorage:
             conversation_id=f"legacy::{latest.question_id}",
             created_at=latest.created_at,
             updated_at=latest.created_at,
+            profile_scope_id=latest.profile_scope_id,
             material_key=latest.material_key,
             material_id=latest.material_id,
-            material_fingerprint=latest.material_fingerprint,
             anchor=latest.anchor,
             message_count=1,
         )

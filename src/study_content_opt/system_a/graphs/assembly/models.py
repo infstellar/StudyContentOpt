@@ -14,6 +14,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from study_content_opt.course_registry import CourseScope
 from study_content_opt.domain.models import Chunk, ChunkType, Period, SubtitleUnit
 
 Placement = Literal["before_all", "within_period", "after_all"]
@@ -220,7 +221,7 @@ class SinglePeriodStrategyContext(BaseModel):
 
     作用：
         为逐 period 执行的教学策略提供该 period 的元信息、摘要、
-        可选原始字幕以及 slide 图片开关标记。
+        可选原始字幕、slide 图片开关标记以及已生成的 baseline 片段。
 
     调用场景：
         `input_scope == "single_period"` 的策略在执行时消费该对象。
@@ -232,6 +233,7 @@ class SinglePeriodStrategyContext(BaseModel):
     subtitle_units: list[SubtitleUnit] = Field(default_factory=list)
     include_slide_images: bool = False
     section_plan: PeriodSectionPlan | None = None
+    baseline_fragments: list[StrategyFragment] = Field(default_factory=list)
 
 
 class AllPeriodsStrategyContext(BaseModel):
@@ -624,6 +626,7 @@ class LearningMaterial(BaseModel):
 
     material_id: str
     title: str
+    course_scope: CourseScope | None = None
     content_core: ContentCore
     strategy_plan: StrategyPlan
     fragments: list[StrategyFragment] = Field(default_factory=list)

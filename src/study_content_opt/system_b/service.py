@@ -19,6 +19,7 @@ from typing import Any, Protocol
 from loguru import logger
 
 from study_content_opt.config import AppSettings
+from study_content_opt.course_registry import CourseScope
 from study_content_opt.providers.image_generation import (
     ImageGenerationProviderError,
     generate_drawing_explanation_image,
@@ -215,9 +216,9 @@ class LearnerProfileService:
         conversation = self._resolve_conversation(request=request, snapshot=snapshot)
         next_user_message_order = conversation.message_count + 1
         record = QuestionRecord(
+            profile_scope_id=snapshot.profile_scope_id,
             material_key=snapshot.material_key,
             material_id=snapshot.material_id,
-            material_fingerprint=snapshot.material_fingerprint,
             conversation_id=conversation.conversation_id,
             conversation_message_order=next_user_message_order,
             question_text=request.question_text,
@@ -266,7 +267,7 @@ class LearnerProfileService:
             updated_at=answer.created_at,
             material_key=conversation.material_key,
             material_id=conversation.material_id,
-            material_fingerprint=conversation.material_fingerprint,
+            profile_scope_id=conversation.profile_scope_id,
             anchor=conversation.anchor,
             message_count=next_user_message_order + 1,
         )
@@ -338,8 +339,7 @@ class LearnerProfileService:
         """基于当前 viewer material 构造冻结上下文快照。"""
 
         viewer_material = self.material_service.load_viewer_material(request.material_key)
-        raw_material = self.material_service.load_raw_material(request.material_key)
-        material_fingerprint = compute_material_fingerprint(raw_material)
+        course_scope = self._resolve_course_scope(request.material_key)
         period = self._resolve_period(viewer_material, request.anchor)
         period_sections = [
             self._snapshot_section(section)
@@ -352,9 +352,9 @@ class LearnerProfileService:
             question_section=question_section,
         )
         return QuestionContextSnapshot(
+            profile_scope_id=course_scope.profile_scope_id,
             material_key=request.material_key,
             material_id=viewer_material.material_id,
-            material_fingerprint=material_fingerprint,
             title=viewer_material.title,
             course_overview=(
                 viewer_material.course_overview.content
@@ -399,8 +399,7 @@ class LearnerProfileService:
             if analysis.status != "completed":
                 return None
             analyses = self.storage.list_analyses(
-                material_key=record.material_key,
-                material_fingerprint=record.material_fingerprint,
+                profile_scope_id=record.profile_scope_id,
                 completed_only=True,
             )
             profile = self._generate_profile(analyses)
@@ -411,9 +410,9 @@ class LearnerProfileService:
             self.storage.append_analysis(
                 QuestionAnalysis(
                     question_id=record.question_id,
+                    profile_scope_id=record.profile_scope_id,
                     material_key=record.material_key,
                     material_id=record.material_id,
-                    material_fingerprint=record.material_fingerprint,
                     status="failed",
                     error_message=str(error),
                 )
@@ -424,38 +423,63 @@ class LearnerProfileService:
         self,
         *,
         material_key: str,
-        material_fingerprint: str | None = None,
     ) -> LearnerProfile | None:
-        """读取当前材料版本下的画像。"""
+        """读取当前材料所属课程分类下的画像。"""
 
-        resolved_fingerprint = material_fingerprint
-        if resolved_fingerprint is None:
-            resolved_fingerprint = compute_material_fingerprint(
-                self.material_service.load_raw_material(material_key)
-            )
-        return self.storage.get_profile(
-            material_key=material_key,
-            material_fingerprint=resolved_fingerprint,
-        )
+        course_scope = self._resolve_course_scope(material_key)
+        return self.storage.get_profile(profile_scope_id=course_scope.profile_scope_id)
 
     def get_material_fingerprint(self, material_key: str) -> str:
         """计算指定材料当前原始产物指纹。"""
 
         return compute_material_fingerprint(self.material_service.load_raw_material(material_key))
 
+    def resolve_course_scope(self, material_key: str) -> CourseScope:
+        """读取指定材料的课程分类作用域。"""
+
+        return self._resolve_course_scope(material_key)
+
+    def _resolve_course_scope(self, material_key: str) -> CourseScope:
+        """从当前学习材料原始 JSON 中读取课程分类作用域。
+
+        作用：
+            让 System B 的画像、问题分析和会话边界统一来自 artifact 中已固化的
+            `course_scope`，而不是材料内容指纹。
+
+        关键输入输出：
+            输入为材料 key；输出为 `CourseScope`，缺失或非法时抛出 ValueError。
+
+        调用场景：
+            构造问题快照、读取画像和列出课程会话时调用。
+        """
+
+        raw_material = self.material_service.load_raw_material(material_key)
+        if "course_scope" not in raw_material:
+            raise ValueError(f"learning material is missing course_scope: {material_key}")
+        return CourseScope.model_validate(raw_material["course_scope"])
+
+    def _course_category_from_scope_id(self, profile_scope_id: str) -> str:
+        """从标准画像作用域中提取课程分类。"""
+
+        prefix = "course_category:"
+        if not profile_scope_id.startswith(prefix):
+            raise ValueError(f"unsupported profile_scope_id: {profile_scope_id}")
+        category = profile_scope_id.removeprefix(prefix).strip()
+        if not category:
+            raise ValueError("profile_scope_id must include a course category.")
+        return category
+
     def get_section_conversation(
         self,
         *,
         material_key: str,
         section_id: str,
-        material_fingerprint: str | None = None,
     ) -> ConversationRecord | None:
         """读取某个 section 的兼容历史会话。"""
 
-        resolved_fingerprint = material_fingerprint or self.get_material_fingerprint(material_key)
+        course_scope = self._resolve_course_scope(material_key)
         return self.storage.get_section_conversation(
-            material_key=material_key,
-            material_fingerprint=resolved_fingerprint,
+            profile_scope_id=course_scope.profile_scope_id,
             section_id=section_id,
         )
 
@@ -463,20 +487,19 @@ class LearnerProfileService:
         self,
         *,
         material_key: str,
-        material_fingerprint: str,
     ) -> list[ConversationRecord]:
-        """列出当前课程材料版本下的全部问答线程。
+        """列出当前课程分类下的全部问答线程。
 
         关键输入输出：
-            输入为材料 key 与材料指纹；输出按最近活跃时间倒序排列的会话元数据。
+            输入为材料 key；输出按最近活跃时间倒序排列的会话元数据。
 
         调用场景：
             课程级提问工作区左侧历史栏读取线程列表时调用。
         """
 
+        course_scope = self._resolve_course_scope(material_key)
         return self.storage.list_material_conversations(
-            material_key=material_key,
-            material_fingerprint=material_fingerprint,
+            profile_scope_id=course_scope.profile_scope_id,
         )
 
     def get_conversation_detail(self, conversation_id: str) -> ConversationDetail | None:
@@ -656,19 +679,19 @@ class LearnerProfileService:
         request: QuestionSubmissionRequest,
         snapshot: QuestionContextSnapshot,
     ) -> ConversationRecord:
-        """根据请求和材料指纹定位或创建当前会话。"""
+        """根据请求和课程分类作用域定位或创建当前会话。"""
 
         if request.conversation_id:
             existing = self.storage.get_conversation(request.conversation_id)
             if existing is None:
                 raise ValueError("conversation_id does not exist.")
-            if existing.material_fingerprint != snapshot.material_fingerprint:
-                raise ValueError("conversation material fingerprint does not match current material fingerprint.")
+            if existing.profile_scope_id != snapshot.profile_scope_id:
+                raise ValueError("conversation profile scope does not match current material profile scope.")
             return existing
         created = ConversationRecord(
+            profile_scope_id=snapshot.profile_scope_id,
             material_key=snapshot.material_key,
             material_id=snapshot.material_id,
-            material_fingerprint=snapshot.material_fingerprint,
             anchor=request.anchor,
             message_count=0,
         )
@@ -695,9 +718,9 @@ class LearnerProfileService:
         if parsed_generated is not None:
             return QuestionAnalysis(
                 question_id=record.question_id,
+                profile_scope_id=record.profile_scope_id,
                 material_key=record.material_key,
                 material_id=record.material_id,
-                material_fingerprint=record.material_fingerprint,
                 status="completed",
                 involved_knowledge_points=_coerce_string_list(
                     parsed_generated.get("involved_knowledge_points")
@@ -709,9 +732,9 @@ class LearnerProfileService:
             )
         return QuestionAnalysis(
             question_id=record.question_id,
+            profile_scope_id=record.profile_scope_id,
             material_key=record.material_key,
             material_id=record.material_id,
-            material_fingerprint=record.material_fingerprint,
             status="completed",
             summary=str(generated).strip(),
         )
@@ -734,9 +757,8 @@ class LearnerProfileService:
         parsed_generated = _parse_json_object_text(generated)
         if parsed_generated is not None:
             return LearnerProfile(
-                material_key=first.material_key,
-                material_id=first.material_id,
-                material_fingerprint=first.material_fingerprint,
+                profile_scope_id=first.profile_scope_id,
+                course_category=self._course_category_from_scope_id(first.profile_scope_id),
                 summary=str(parsed_generated.get("summary") or "").strip(),
                 evidence_question_ids=_coerce_string_list(
                     parsed_generated.get("evidence_question_ids")
@@ -744,9 +766,8 @@ class LearnerProfileService:
                 or [analysis.question_id for analysis in analyses],
             )
         return LearnerProfile(
-            material_key=first.material_key,
-            material_id=first.material_id,
-            material_fingerprint=first.material_fingerprint,
+            profile_scope_id=first.profile_scope_id,
+            course_category=self._course_category_from_scope_id(first.profile_scope_id),
             summary=str(generated).strip(),
             evidence_question_ids=[analysis.question_id for analysis in analyses],
         )

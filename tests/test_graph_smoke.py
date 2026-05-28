@@ -21,6 +21,7 @@ from study_content_opt.system_a.graphs.assembly.models import (
     StrategyPlan,
 )
 from study_content_opt.system_a.graphs.assembly.schemas import (
+    LLMPeriodSectionPlanResponse,
     LLMPeriodSummaryResponse,
     LLMRawMaterialSubtitleExplanationResponse,
 )
@@ -195,8 +196,25 @@ def _fake_raw_material_explanation_invoke(**kwargs):
     )
 
 
-def _fake_period_summary_invoke(**kwargs):
-    """返回固定的 period 摘要结构化结果，避免冒烟测试触发真实模型。"""
+def _fake_assembly_invoke(**kwargs):
+    """按 operation 返回固定结构化结果，避免冒烟测试触发真实模型。"""
+
+    if kwargs["operation_name"] == "period_section_plan":
+        period_id = kwargs["cache_input_payload"]["period_id"]
+        return LLMPeriodSectionPlanResponse(
+            sections=[
+                {
+                    "period_id": period_id,
+                    "order": 1,
+                    "title": "主线讲解",
+                    "learning_goal": "理解当前 period 的核心内容。",
+                    "section_role": "exposition",
+                    "source_subtitle_ids": [],
+                    "source_slide_ids": [],
+                    "boundary_rationale": "冒烟测试中用单个 section 承载当前 period。",
+                }
+            ]
+        )
 
     period_id = kwargs["cache_input_payload"]["period_id"]
     if period_id == "period_001":
@@ -260,7 +278,7 @@ def test_graph_smoke(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(
         assembly_nodes,
         "invoke_structured_output_with_cache",
-        _fake_period_summary_invoke,
+        _fake_assembly_invoke,
     )
 
     graph = build_graph(AppSettings(output_dir=tmp_path, llm_model="test-model"))

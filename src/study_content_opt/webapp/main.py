@@ -154,10 +154,10 @@ def create_webapp(
         response_model=LearnerProfileResponse,
     )
     def get_learner_profile(material_key: str) -> LearnerProfileResponse:
-        """读取当前材料版本下的自然语言学习者画像。
+        """读取当前材料所属课程分类下的自然语言学习者画像。
 
         作用：
-            按当前 `learning_material.json` 指纹读取 system_b 已生成的画像。
+            按当前材料的 `course_scope` 读取 system_b 已生成的画像。
 
         关键输入输出：
             输入为材料 key；输出画像摘要、更新时间和证据问题 ID。
@@ -166,20 +166,18 @@ def create_webapp(
             前端需要展示或调试当前画像时调用。
         """
 
-        material_fingerprint = system_b_service.get_material_fingerprint(material_key)
-        profile = system_b_service.get_current_profile(
-            material_key=material_key,
-            material_fingerprint=material_fingerprint,
-        )
+        course_scope = system_b_service.resolve_course_scope(material_key)
+        profile = system_b_service.get_current_profile(material_key=material_key)
         if profile is None:
             return LearnerProfileResponse(
                 material_key=material_key,
-                material_fingerprint=material_fingerprint,
+                profile_scope_id=course_scope.profile_scope_id,
+                course_category=course_scope.course_category,
             )
         return LearnerProfileResponse(
-            material_key=profile.material_key,
-            material_id=profile.material_id,
-            material_fingerprint=profile.material_fingerprint,
+            material_key=material_key,
+            profile_scope_id=profile.profile_scope_id,
+            course_category=profile.course_category,
             summary=profile.summary,
             updated_at=profile.updated_at,
             evidence_question_ids=list(profile.evidence_question_ids),
@@ -285,19 +283,17 @@ def create_webapp(
     ) -> ConversationSummaryResponse | None:
         """读取 section 当前唯一历史会话摘要。"""
 
-        material_fingerprint = system_b_service.get_material_fingerprint(material_key)
         conversation = system_b_service.get_section_conversation(
             material_key=material_key,
             section_id=section_id,
-            material_fingerprint=material_fingerprint,
         )
         if conversation is None:
             return None
         return ConversationSummaryResponse(
             conversation_id=conversation.conversation_id,
+            profile_scope_id=conversation.profile_scope_id,
             material_key=conversation.material_key,
             material_id=conversation.material_id,
-            material_fingerprint=conversation.material_fingerprint,
             message_count=conversation.message_count,
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
@@ -310,32 +306,29 @@ def create_webapp(
         response_model=ConversationListResponse,
     )
     def list_material_question_conversations(material_key: str) -> ConversationListResponse:
-        """读取当前课程材料版本下的全部历史问答线程。
+        """读取当前课程分类下的全部历史问答线程。
 
         作用：
-            为提问工作区左侧栏提供课程级会话索引，只返回当前 material fingerprint。
+            为提问工作区左侧栏提供课程分类级会话索引。
 
         关键输入输出：
-            输入为材料 key；输出当前材料版本的会话摘要列表。
+            输入为材料 key；输出当前课程分类的会话摘要列表。
 
         调用场景：
             前端打开提问工作区、发送新消息后刷新历史栏、页面刷新恢复历史时调用。
         """
 
-        material_fingerprint = system_b_service.get_material_fingerprint(material_key)
-        conversations = system_b_service.list_material_conversations(
-            material_key=material_key,
-            material_fingerprint=material_fingerprint,
-        )
+        course_scope = system_b_service.resolve_course_scope(material_key)
+        conversations = system_b_service.list_material_conversations(material_key=material_key)
         return ConversationListResponse(
             material_key=material_key,
-            material_fingerprint=material_fingerprint,
+            profile_scope_id=course_scope.profile_scope_id,
             items=[
                 ConversationSummaryResponse(
                     conversation_id=conversation.conversation_id,
+                    profile_scope_id=conversation.profile_scope_id,
                     material_key=conversation.material_key,
                     material_id=conversation.material_id,
-                    material_fingerprint=conversation.material_fingerprint,
                     message_count=conversation.message_count,
                     created_at=conversation.created_at,
                     updated_at=conversation.updated_at,
@@ -361,9 +354,9 @@ def create_webapp(
             raise HTTPException(status_code=404, detail="conversation not found")
         return ConversationDetailResponse(
             conversation_id=detail.conversation.conversation_id,
+            profile_scope_id=detail.conversation.profile_scope_id,
             material_key=detail.conversation.material_key,
             material_id=detail.conversation.material_id,
-            material_fingerprint=detail.conversation.material_fingerprint,
             message_count=detail.conversation.message_count,
             created_at=detail.conversation.created_at,
             updated_at=detail.conversation.updated_at,

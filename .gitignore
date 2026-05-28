@@ -7,7 +7,8 @@ artifacts/
 data/bot.db
 class_sub/
 .cache/
-courses/
+courses/*
+!courses/course_registry.json
 frontend/render-basic/node_modules/
 trashbin/
 frontend/render-basic/dist/

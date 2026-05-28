@@ -1,0 +1,66 @@
+{
+  "categories": {
+    "64570": {
+      "name": "工程制图",
+      "material_keys": [
+        "courses_64570_1",
+        "courses_64570_2",
+        "courses_64570_3",
+        "courses_64570_4",
+        "courses_64570_5",
+        "courses_64570_7",
+        "courses_64570_8"
+      ]
+    },
+    "64598": {
+      "name": "极坐标与柱坐标运动学",
+      "material_keys": [
+        "courses_64598_1",
+        "courses_64598_2",
+        "courses_64598_3",
+        "courses_64598_4",
+        "courses_64598_5",
+        "courses_64598_6",
+        "courses_64598_7",
+        "courses_64598_9"
+      ]
+    },
+    "71998": {
+      "name": "信号与系统",
+      "material_keys": [
+        "courses_71998_1",
+        "courses_71998_2",
+        "courses_71998_3",
+        "courses_71998_4",
+        "courses_71998_5",
+        "courses_71998_6",
+        "courses_71998_7",
+        "courses_71998_8",
+        "courses_71998_9",
+        "courses_71998_10",
+        "courses_71998_11"
+      ]
+    },
+    "class-sub": {
+      "name": "课堂字幕样例",
+      "material_keys": [
+        "class_sub_20260317T141057",
+        "class_sub_runs/selected_subtitles_ragflow_2026-03-17T14-22-03",
+        "class_sub_runs/selected_subtitles_ragflow_2026-03-17T14-22-03_allow_raw"
+      ]
+    },
+    "validation": {
+      "name": "验证样例",
+      "material_keys": [
+        "section_plan_validation_small_retry",
+        "system_a_runs/20260317T130924Z_small"
+      ]
+    },
+    "sample": {
+      "name": "测试样例",
+      "material_keys": [
+        "sample_course"
+      ]
+    }
+  }
+}

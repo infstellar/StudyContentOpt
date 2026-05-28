@@ -14,6 +14,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from study_content_opt.course_registry import CourseScope
+
 
 class ViewerCapabilities(BaseModel):
     """viewer 能力开关对象。
@@ -513,7 +515,8 @@ class ViewerMaterial(BaseModel):
     api_version: str = "v1"
     material_key: str
     material_id: str
-    material_fingerprint: str
+    course_scope: CourseScope
+    material_fingerprint: str | None = None
     title: str
     capabilities: ViewerCapabilities = Field(default_factory=ViewerCapabilities)
     course_overview: ViewerCourseOverview | None = None
@@ -734,9 +737,9 @@ class ConversationSummaryResponse(BaseModel):
     """
 
     conversation_id: str
+    profile_scope_id: str
     material_key: str
     material_id: str
-    material_fingerprint: str
     message_count: int
     created_at: str
     updated_at: str
@@ -748,7 +751,7 @@ class ConversationListResponse(BaseModel):
     """课程会话列表响应 DTO。
 
     作用：
-        承载当前 `material_key + material_fingerprint` 范围内的全部历史线程摘要。
+        承载当前课程分类画像作用域内的全部历史线程摘要。
 
     核心字段含义：
         `items` 按最近活跃时间倒序排列；每一项都包含来源锚点、消息数量和预览文本。
@@ -758,7 +761,7 @@ class ConversationListResponse(BaseModel):
     """
 
     material_key: str
-    material_fingerprint: str
+    profile_scope_id: str
     items: list[ConversationSummaryResponse] = Field(default_factory=list)
 
 
@@ -773,9 +776,9 @@ class ConversationDetailResponse(BaseModel):
     """
 
     conversation_id: str
+    profile_scope_id: str
     material_key: str
     material_id: str
-    material_fingerprint: str
     message_count: int
     created_at: str
     updated_at: str
@@ -787,15 +790,15 @@ class LearnerProfileResponse(BaseModel):
     """学习者画像读取响应 DTO。
 
     作用：
-        返回当前材料版本下的自然语言画像摘要和证据问题 ID。
+        返回当前材料所属课程分类下的自然语言画像摘要和证据问题 ID。
 
     调用场景：
         webapp 画像读取接口返回该对象；画像未生成时摘要为空、证据列表为空。
     """
 
     material_key: str
-    material_id: str | None = None
-    material_fingerprint: str
+    profile_scope_id: str
+    course_category: str
     summary: str | None = None
     updated_at: str | None = None
     evidence_question_ids: list[str] = Field(default_factory=list)

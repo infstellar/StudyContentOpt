@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import time
 from pathlib import Path
 
@@ -73,6 +74,7 @@ from study_content_opt.system_a.graphs.assembly.nodes import (
 )
 from study_content_opt.system_a.graphs.assembly.orchestration import normalize_strategy_plan
 from study_content_opt.system_a.graphs.assembly.prompts import (
+    build_faq_strategy_execution_prompt,
     build_orchestration_prompt,
     build_period_section_planning_prompt,
     build_period_summary_prompt,
@@ -271,6 +273,7 @@ class _RecordingSinglePeriodStrategy:
         self.seen_raw_transcripts: list[str | None] = []
         self.seen_include_slide_images: list[bool] = []
         self.seen_section_plan_ids: list[str | None] = []
+        self.seen_baseline_fragment_contents: list[list[str]] = []
 
     def run(self, context) -> list[StrategyFragment]:
         """记录上下文并返回一个最小片段。"""
@@ -279,6 +282,9 @@ class _RecordingSinglePeriodStrategy:
         self.seen_include_slide_images.append(context.include_slide_images)
         self.seen_section_plan_ids.append(
             context.section_plan.period_id if context.section_plan is not None else None
+        )
+        self.seen_baseline_fragment_contents.append(
+            [fragment.content for fragment in context.baseline_fragments]
         )
         return [
             StrategyFragment(
@@ -380,6 +386,43 @@ class _DelayedSinglePeriodStrategy:
                 content_type="测试片段",
                 source_tag=self.source_tag,
                 content=f"{self.name}:{context.period.period_id}",
+            )
+        ]
+
+
+class _OrderRecordingSinglePeriodStrategy:
+    """记录策略执行顺序与 baseline，用于验证 statement 基线执行契约。"""
+
+    input_scope = "single_period"
+    output_placement = "within_period"
+    source_tag = "test"
+    description = "test"
+    applicability_hint = "test"
+    integration_hint = "test"
+    requires_raw_transcript = False
+    requires_slide_images = False
+
+    def __init__(self, *, name: str, call_log: list[str]) -> None:
+        """保存策略名和共享调用日志。"""
+
+        self.name = name
+        self.call_log = call_log
+        self.seen_baseline_fragment_contents: list[list[str]] = []
+
+    def run(self, context) -> list[StrategyFragment]:
+        """记录调用顺序与 baseline 后返回可识别片段。"""
+
+        self.call_log.append(f"{self.name}:{context.period.period_id}")
+        self.seen_baseline_fragment_contents.append(
+            [fragment.content for fragment in context.baseline_fragments]
+        )
+        return [
+            StrategyFragment(
+                strategy_name=self.name,
+                period_id=context.period.period_id,
+                content_type="测试片段",
+                source_tag=self.source_tag,
+                content=f"{self.name} content for {context.period.period_id}",
             )
         ]
 
@@ -656,7 +699,7 @@ def test_build_period_section_plan_records_single_section_emphasis_issue(
 
 
 def test_normalize_strategy_plan_separates_period_and_global_assignments() -> None:
-    """编排结果清洗时应过滤无效项，并为每个 period 补齐必选重述策略。"""
+    """编排结果清洗时应过滤无效项，并为每个 period 补齐 statement baseline。"""
 
     registry = build_default_strategy_registry(AppSettings(llm_model="test-model"))
     plan = normalize_strategy_plan(
@@ -674,8 +717,34 @@ def test_normalize_strategy_plan_separates_period_and_global_assignments() -> No
     )
 
     assert plan.period_strategy_map["period_001"] == ["statement"]
-    assert plan.period_strategy_map["period_002"] == []
+    assert plan.period_strategy_map["period_002"] == ["statement"]
     assert plan.global_strategy_names == []
+
+
+def test_normalize_strategy_plan_forces_statement_once_and_first() -> None:
+    """每个 period 都应只保留一个排在最前的 statement baseline。"""
+
+    registry = build_default_strategy_registry(AppSettings(llm_model="test-model"))
+    plan = normalize_strategy_plan(
+        content_core=ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+        registry=registry,
+        response=LLMStrategyPlanResponse(
+            period_assignments=[
+                LLMPeriodStrategyAssignment(
+                    period_id="period_001",
+                    strategy_names=["multi_perspective", "statement", "statement", "faq"],
+                )
+            ],
+            global_strategy_names=[],
+        ),
+    )
+
+    assert plan.period_strategy_map["period_001"] == [
+        "statement",
+        "multi_perspective",
+        "faq",
+    ]
+    assert plan.period_strategy_map["period_002"] == ["statement"]
 
 
 def test_build_single_period_context_can_include_raw_transcript() -> None:
@@ -696,6 +765,126 @@ def test_build_single_period_context_can_include_raw_transcript() -> None:
     assert context.raw_transcript == "First part introduction. First part detail."
     assert [item.subtitle_id for item in context.subtitle_units] == ["sub_0001", "sub_0002"]
     assert context.include_slide_images is True
+    assert context.baseline_fragments == []
+
+
+def test_build_strategy_execution_prompt_includes_statement_baseline_for_non_statement() -> None:
+    """非 statement 策略 prompt 应展示 statement baseline 并要求互补避重。"""
+
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    context = build_single_period_context(
+        period=_build_periods()[0],
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+        baseline_fragments=[
+            StrategyFragment(
+                strategy_name="statement",
+                period_id="period_001",
+                content_type="基础陈述",
+                source_tag="exposition",
+                content="statement 已经解释了核心定义和主线推导。",
+            )
+        ],
+    )
+
+    prompt = build_strategy_execution_prompt(
+        strategy_name="intuitive_explanation",
+        description="test",
+        applicability_hint="test",
+        source_tag="test",
+        task_instruction="生成直观解释。",
+        context=context,
+        style_instruction="",
+    )
+
+    assert "## statement baseline" in prompt
+    assert "statement 已经解释了核心定义和主线推导。" in prompt
+    assert "互补内容" in prompt
+    assert "避免重复 statement" in prompt
+    assert "可以简短承接" in prompt
+
+
+def test_statement_prompt_does_not_inject_statement_baseline() -> None:
+    """statement 自身 prompt 不应注入 baseline 避重块。"""
+
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    context = build_single_period_context(
+        period=_build_periods()[0],
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+        baseline_fragments=[
+            StrategyFragment(
+                strategy_name="statement",
+                period_id="period_001",
+                content_type="基础陈述",
+                source_tag="exposition",
+                content="不应出现在 statement 自身 prompt 中。",
+            )
+        ],
+    )
+
+    prompt = build_strategy_execution_prompt(
+        strategy_name="statement",
+        description="test",
+        applicability_hint="test",
+        source_tag="test",
+        task_instruction="生成基础陈述。",
+        context=context,
+        style_instruction="",
+    )
+
+    assert "## statement baseline" not in prompt
+    assert "不应出现在 statement 自身 prompt 中。" not in prompt
+
+
+def test_faq_and_quiz_prompts_use_statement_baseline_for_checks() -> None:
+    """FAQ 与 Quiz prompt 应围绕 statement baseline 做澄清和理解检查。"""
+
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    context = build_single_period_context(
+        period=_build_periods()[0],
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+        baseline_fragments=[
+            StrategyFragment(
+                strategy_name="statement",
+                period_id="period_001",
+                content_type="基础陈述",
+                source_tag="exposition",
+                content="statement 已覆盖基础概念。",
+            )
+        ],
+    )
+
+    faq_prompt = build_faq_strategy_execution_prompt(
+        strategy_name="faq",
+        description="test",
+        applicability_hint="test",
+        source_tag="faq",
+        task_instruction="生成 FAQ。",
+        context=context,
+    )
+    quiz_prompt = build_quiz_strategy_execution_prompt(
+        strategy_name="quiz",
+        description="test",
+        applicability_hint="test",
+        source_tag="quiz",
+        task_instruction="生成 Quiz。",
+        context=context,
+    )
+
+    assert "statement 已覆盖基础概念。" in faq_prompt
+    assert "围绕 statement baseline" in faq_prompt
+    assert "避免把答案写成 statement 正文的重复版本" in faq_prompt
+    assert "statement 已覆盖基础概念。" in quiz_prompt
+    assert "围绕 statement baseline" in quiz_prompt
+    assert "避免把解析写成 statement 正文的重复版本" in quiz_prompt
 
 
 def test_build_section_planning_context_uses_minimal_inputs() -> None:
@@ -929,6 +1118,11 @@ def test_build_raw_material_explanation_layer_builds_subtitle_units_and_companio
 def test_execute_strategies_injects_raw_transcript_per_strategy(monkeypatch) -> None:
     """执行层应按策略声明决定是否注入原始字幕和 slide 图片标记。"""
 
+    statement_strategy = _RecordingSinglePeriodStrategy(
+        name="statement",
+        requires_raw_transcript=True,
+        requires_slide_images=False,
+    )
     raw_strategy = _RecordingSinglePeriodStrategy(
         name="needs_raw",
         requires_raw_transcript=True,
@@ -941,7 +1135,7 @@ def test_execute_strategies_injects_raw_transcript_per_strategy(monkeypatch) -> 
     )
     monkeypatch.setattr(
         "study_content_opt.system_a.graphs.assembly.nodes.build_default_strategy_registry",
-        lambda settings: StrategyRegistry([raw_strategy, summary_only_strategy]),
+        lambda settings: StrategyRegistry([statement_strategy, raw_strategy, summary_only_strategy]),
     )
 
     periods = _build_periods()[:1]
@@ -975,12 +1169,115 @@ def test_execute_strategies_injects_raw_transcript_per_strategy(monkeypatch) -> 
         ),
     )
 
-    assert len(state["strategy_fragments"]) == 2
-    assert [fragment.cite_id for fragment in state["strategy_fragments"]] == ["F0001", "F0002"]
+    assert len(state["strategy_fragments"]) == 3
+    assert [fragment.cite_id for fragment in state["strategy_fragments"]] == [
+        "F0001",
+        "F0002",
+        "F0003",
+    ]
+    assert statement_strategy.seen_raw_transcripts == [
+        "First part introduction. First part detail."
+    ]
     assert raw_strategy.seen_raw_transcripts == ["First part introduction. First part detail."]
     assert summary_only_strategy.seen_raw_transcripts == [None]
+    assert statement_strategy.seen_include_slide_images == [False]
     assert raw_strategy.seen_include_slide_images == [True]
     assert summary_only_strategy.seen_include_slide_images == [False]
+    assert statement_strategy.seen_baseline_fragment_contents == [[]]
+    assert raw_strategy.seen_baseline_fragment_contents == [["测试内容。"]]
+    assert summary_only_strategy.seen_baseline_fragment_contents == [["测试内容。"]]
+
+
+def test_execute_strategies_runs_statement_before_parallel_non_statement_strategies(
+    monkeypatch,
+) -> None:
+    """执行层应先运行 statement，再让其他策略并行读取同一 baseline。"""
+
+    call_log: list[str] = []
+    statement_strategy = _OrderRecordingSinglePeriodStrategy(
+        name="statement",
+        call_log=call_log,
+    )
+    first_strategy = _OrderRecordingSinglePeriodStrategy(
+        name="first",
+        call_log=call_log,
+    )
+    second_strategy = _OrderRecordingSinglePeriodStrategy(
+        name="second",
+        call_log=call_log,
+    )
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.build_default_strategy_registry",
+        lambda settings: StrategyRegistry(
+            [statement_strategy, first_strategy, second_strategy]
+        ),
+    )
+
+    state = execute_strategies(
+        {
+            "content_core": ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1]),
+            "strategy_plan": StrategyPlan(
+                period_strategy_map={"period_001": ["statement", "first", "second"]},
+                global_strategy_names=[],
+            ),
+            "subtitle_units": _build_subtitles()[:2],
+        },
+        AppSettings(llm_model="test-model", llm_max_parallel_calls=2),
+    )
+
+    assert call_log[0] == "statement:period_001"
+    assert set(call_log[1:]) == {"first:period_001", "second:period_001"}
+    assert first_strategy.seen_baseline_fragment_contents == [
+        ["statement content for period_001"]
+    ]
+    assert second_strategy.seen_baseline_fragment_contents == [
+        ["statement content for period_001"]
+    ]
+    assert [fragment.strategy_name for fragment in state["strategy_fragments"]] == [
+        "statement",
+        "first",
+        "second",
+    ]
+
+
+def test_execute_strategies_allows_non_statement_after_empty_statement_baseline(
+    monkeypatch,
+) -> None:
+    """statement 成功返回空片段时，其他策略仍应执行并看到空 baseline。"""
+
+    class _EmptyStatementStrategy(_OrderRecordingSinglePeriodStrategy):
+        """返回空结果的 statement 测试桩。"""
+
+        def run(self, context) -> list[StrategyFragment]:
+            self.call_log.append(f"{self.name}:{context.period.period_id}")
+            self.seen_baseline_fragment_contents.append(
+                [fragment.content for fragment in context.baseline_fragments]
+            )
+            return []
+
+    call_log: list[str] = []
+    statement_strategy = _EmptyStatementStrategy(name="statement", call_log=call_log)
+    other_strategy = _OrderRecordingSinglePeriodStrategy(name="faq", call_log=call_log)
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.build_default_strategy_registry",
+        lambda settings: StrategyRegistry([statement_strategy, other_strategy]),
+    )
+
+    state = execute_strategies(
+        {
+            "content_core": ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1]),
+            "strategy_plan": StrategyPlan(
+                period_strategy_map={"period_001": ["statement", "faq"]},
+                global_strategy_names=[],
+            ),
+            "subtitle_units": _build_subtitles()[:2],
+        },
+        AppSettings(llm_model="test-model", llm_max_parallel_calls=2),
+    )
+
+    assert call_log == ["statement:period_001", "faq:period_001"]
+    assert other_strategy.seen_baseline_fragment_contents == [[]]
+    assert [fragment.strategy_name for fragment in state["strategy_fragments"]] == ["faq"]
 
 
 def test_execute_strategies_passes_section_plan_and_builds_contributions(monkeypatch) -> None:
@@ -1240,6 +1537,7 @@ def test_execute_strategies_builds_same_context_variant_once_per_period(monkeypa
         include_raw_transcript,
         include_slide_images,
         section_plan=None,
+        baseline_fragments=None,
     ):
         build_calls.append((include_raw_transcript, include_slide_images))
         return original_builder(
@@ -1249,6 +1547,7 @@ def test_execute_strategies_builds_same_context_variant_once_per_period(monkeypa
             include_raw_transcript=include_raw_transcript,
             include_slide_images=include_slide_images,
             section_plan=section_plan,
+            baseline_fragments=baseline_fragments,
         )
 
     monkeypatch.setattr(
@@ -1411,6 +1710,62 @@ def test_render_artifacts_persists_learning_material(tmp_path: Path) -> None:
     assert (tmp_path / "learning_material.json").exists()
     assert (tmp_path / "learning_material.md").exists()
     assert "课程导读。" in (tmp_path / "learning_material.md").read_text(encoding="utf-8")
+
+
+def test_render_artifacts_writes_registered_course_scope(tmp_path: Path) -> None:
+    """当输出目录能匹配课程注册表时，最终产物应写入 course_scope。"""
+
+    project_root = tmp_path
+    courses_dir = project_root / "courses"
+    courses_dir.mkdir()
+    (courses_dir / "course_registry.json").write_text(
+        json.dumps(
+            {
+                "categories": {
+                    "sample": {
+                        "name": "测试样例",
+                        "material_keys": ["sample_course"],
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    output_dir = project_root / "artifacts" / "sample_course"
+    state = render_artifacts(
+        {
+            "output_dir": str(output_dir),
+            "content_core": ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1]),
+            "course_overview": _build_course_overview(),
+            "strategy_plan": StrategyPlan(
+                period_strategy_map={"period_001": ["statement"]},
+                global_strategy_names=[],
+            ),
+            "strategy_fragments": [],
+            "composed_sections": [
+                ComposedSection(
+                    section_id="section_period_001_001",
+                    placement="within_period",
+                    period_id="period_001",
+                    order=1,
+                    content="第一段正文。",
+                    fused=False,
+                    source_strategy="statement",
+                    source_tag="exposition",
+                    content_type="基础陈述",
+                )
+            ],
+            "subtitle_units": _build_subtitles()[:1],
+            "validation_issues": [],
+        },
+        AppSettings(llm_model="test-model"),
+    )
+
+    assert state["learning_material"].course_scope is not None
+    assert state["learning_material"].course_scope.profile_scope_id == "course_category:sample"
+    material_payload = json.loads((output_dir / "learning_material.json").read_text(encoding="utf-8"))
+    assert material_payload["course_scope"]["course_category"] == "sample"
 
 
 def test_render_artifacts_marks_generation_warnings_in_outputs(tmp_path: Path) -> None:

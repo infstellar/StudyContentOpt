@@ -24,6 +24,7 @@ from study_content_opt.webapp.main import create_webapp
 def _write_sample_material(
     project_root: Path,
     *,
+    include_course_scope: bool = True,
     include_dirty_math: bool = False,
     include_period_metadata: bool = False,
     include_period_summary: bool = False,
@@ -59,6 +60,21 @@ def _write_sample_material(
         image_path.write_bytes(b"fake-image")
     source_pdf = project_root / "courses" / "sample.pdf"
     source_pdf.parent.mkdir(parents=True, exist_ok=True)
+    registry_path = project_root / "courses" / "course_registry.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "categories": {
+                    "sample": {
+                        "name": "测试样例",
+                        "material_keys": ["sample_course"],
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
     source_pdf.write_bytes(b"%PDF-1.4\n")
     fragment_content = "测试正文。"
     fragment_payload: dict[str, object] | None = None
@@ -342,6 +358,12 @@ def _write_sample_material(
             "section_count": 1,
         },
     }
+    if include_course_scope:
+        material_payload["course_scope"] = {
+            "course_category": "sample",
+            "course_category_name": "测试样例",
+            "profile_scope_id": "course_category:sample",
+        }
     if include_course_overview:
         material_payload["course_overview"] = {
             "content": (
@@ -484,7 +506,11 @@ def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
     assert response.status_code == 200
     payload = response.json()
     assert payload["material_key"] == "sample_course"
-    assert payload["material_fingerprint"]
+    assert payload["course_scope"] == {
+        "course_category": "sample",
+        "course_category_name": "测试样例",
+        "profile_scope_id": "course_category:sample",
+    }
     assert payload["capabilities"]["question"] is True
     assert payload["capabilities"]["manual_strategy_invocation"] is True
     assert payload["capabilities"]["available_manual_strategies"] == ["drawing_explanation"]
@@ -513,6 +539,20 @@ def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
         "explanation"
     ] == "这里是在给“自由度”一个学生可理解的入口解释。"
     assert payload["periods"][0]["interactive_blocks"] == []
+
+
+def test_get_viewer_material_rejects_registered_material_without_course_scope(
+    tmp_path: Path,
+) -> None:
+    """已登记材料缺少 course_scope 时应要求迁移。"""
+
+    _write_sample_material(tmp_path, include_course_scope=False)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 400
+    assert "course_scope" in response.json()["detail"]
 
 
 def test_get_viewer_material_allows_historical_material_without_course_overview(
@@ -907,9 +947,9 @@ def _build_question_service(tmp_path: Path) -> LearnerProfileService:
 
         return QuestionAnalysis(
             question_id=record.question_id,
+            profile_scope_id=record.profile_scope_id,
             material_key=record.material_key,
             material_id=record.material_id,
-            material_fingerprint=record.material_fingerprint,
             status="completed",
             involved_knowledge_points=["自由度"],
             possible_blockers=["可能不知道独立变量。"],
@@ -1148,10 +1188,9 @@ def test_stream_question_chat_returns_sse_and_persists_history(tmp_path: Path) -
     assert 'data:{"type":"delta"' in body
     assert "回答：第一问是什么？" in body
     assert '"type":"done"' in body
-    conversation_id = service.list_material_conversations(
-        material_key="sample_course",
-        material_fingerprint=service.get_material_fingerprint("sample_course"),
-    )[0].conversation_id
+    conversation_id = service.list_material_conversations(material_key="sample_course")[
+        0
+    ].conversation_id
     detail = service.get_conversation_detail(conversation_id)
     assert detail is not None
     assert [message.role for message in detail.messages] == ["user", "assistant"]

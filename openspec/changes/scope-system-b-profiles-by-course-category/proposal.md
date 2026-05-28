@@ -2,7 +2,7 @@
 
 当前 System B 使用 `material_key + material_fingerprint` 作为画像和课程会话边界。这个边界适合静态产物版本隔离，但在学习材料会动态更新的场景下会让用户画像随内容重生成而断裂，无法稳定表达用户在同一课程分类下的连续学习状态。
 
-本次变更将 System B 的个性化作用域改为显式登记的 `course_category`，并要求所有可提问材料必须先登记课程分类。问题记录继续保存提问发生时的上下文快照用于追溯；`material_fingerprint` 从 System B 新模型、API 响应和存储索引中移除。
+本次变更将 System B 的个性化作用域改为显式登记的 `course_category`，并要求所有可提问材料必须先登记课程分类。问题记录继续保存提问发生时的上下文快照用于追溯；`material_fingerprint` 从 System B 画像、问题、分析、会话模型、画像/会话 API 响应和存储索引中移除。手动绘图策略的 stale 校验仍保留材料指纹，不属于本次画像作用域变更。
 
 ## What Changes
 
@@ -30,7 +30,7 @@
 
 - 新增课程分类注册表文件，建议位置为 `courses/course_registry.json`。
 - System A 或 artifact 迁移流程需要向 `learning_material.json` 写入 `course_scope`。
-- System B models/storage/service 需要新增 `profile_scope_id` 或等价字段，并移除模型字段、API 响应、存储索引和聚合路径上的 `material_fingerprint`。
+- System B models/storage/service 需要新增 `profile_scope_id` 或等价字段，并移除画像、问题、分析、会话模型字段、画像/会话 API 响应、存储索引和聚合路径上的 `material_fingerprint`。
 - webapp 画像读取和课程会话接口需要改为按 `course_category` 对应的画像作用域读取数据。
 - 需要迁移 `artifacts/system_b/profiles.json`、`questions.jsonl`、`analyses.jsonl`、`conversations.jsonl` 中的历史记录。
 - 测试需要覆盖未登记材料失败、注册表解析、课程分类画像聚合、动态材料更新后画像和会话连续性，以及迁移脚本。
