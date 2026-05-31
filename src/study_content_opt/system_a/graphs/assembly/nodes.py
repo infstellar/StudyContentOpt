@@ -1830,15 +1830,20 @@ def _require_course_overview(state: GraphState) -> CourseOverview:
     return overview
 
 
-def _resolve_render_course_scope(output_dir: Path) -> CourseScope | None:
-    """根据标准 artifacts 输出目录解析课程作用域。
+def _resolve_render_course_scope(
+    *,
+    material_key: str | None,
+    output_dir: Path,
+) -> CourseScope | None:
+    """根据显式材料 key 解析课程作用域。
 
     作用：
-        让新生成的学习材料在可定位课程注册表时固化 `course_scope`。
+        让新生成的学习材料在可定位课程注册表时固化 `course_scope`，
+        并避免从 artifact 物理路径反推材料业务身份。
 
     关键输入输出：
-        输入为最终输出目录；若存在项目级注册表且 material_key 已登记则输出作用域，
-        没有注册表的临时输出目录返回 None。
+        输入为显式材料 key 和最终输出目录；若存在项目级注册表且 material_key 已登记则输出作用域，
+        没有注册表的临时输出目录且未提供 material_key 时返回 None。
 
     调用场景：
         `render_artifacts()` 构造 `LearningMaterial` 前调用。
@@ -1852,15 +1857,17 @@ def _resolve_render_course_scope(output_dir: Path) -> CourseScope | None:
     project_root = Path(*parts[:artifacts_index])
     registry_path = project_root / "courses" / "course_registry.json"
     if not registry_path.exists():
+        if material_key:
+            raise RuntimeError(f"Course registry not found for material key: {material_key}")
         return None
-    material_key = Path(*parts[artifacts_index + 1 :]).as_posix()
-    if not material_key:
+    if not material_key or not material_key.strip():
         return None
+    normalized_key = material_key.strip()
     try:
-        return CourseRegistry.load(registry_path).resolve(material_key)
+        return CourseRegistry.load(registry_path).resolve(normalized_key)
     except CourseRegistryError as error:
         raise RuntimeError(
-            f"Course registry does not contain output material key: {material_key}"
+            f"Course registry does not contain material key: {normalized_key}"
         ) from error
 
 
@@ -1888,7 +1895,10 @@ def render_artifacts(state: GraphState, settings: AppSettings) -> GraphState:
     learning_material = LearningMaterial(
         material_id="learning_material_v1",
         title="System A Learning Material Draft",
-        course_scope=_resolve_render_course_scope(output_dir),
+        course_scope=_resolve_render_course_scope(
+            material_key=state.get("material_key"),
+            output_dir=output_dir,
+        ),
         content_core=state["content_core"],
         strategy_plan=state["strategy_plan"],
         fragments=state.get("strategy_fragments", []),

@@ -14,6 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from study_content_opt.course_registry import CourseRegistryError, load_project_course_registry
+
 
 class CourseInputError(ValueError):
     """课程输入解析错误。
@@ -52,7 +54,8 @@ class ResolvedCourseIdentityInputs:
         把 `course_id` 和 `lesson_id` 展开为课程目录、输入文件与默认输出目录。
 
     核心字段含义：
-        `course_dir` 是课程资料目录；`output_dir` 是默认产物目录。
+        `course_dir` 是课程资料目录；`material_key` 是课程材料业务身份；
+        `output_dir` 是默认产物目录。
 
     调用场景：
         Studio 课程启动 helper 按课程身份构造 LangGraph 初始 state 时使用。
@@ -61,6 +64,7 @@ class ResolvedCourseIdentityInputs:
     course_dir: Path
     transcript_path: Path
     slide_path: Path
+    material_key: str
     output_dir: Path
 
 
@@ -146,12 +150,20 @@ def resolve_course_identity_inputs(
 
     course_dir = project_root / "courses" / course_id / lesson_id
     resolved_inputs = resolve_course_dir_inputs(course_dir)
+    material_key = f"courses_{course_id}_{lesson_id}"
+    try:
+        material_registration = load_project_course_registry(project_root).resolve_material(
+            material_key
+        )
+    except CourseRegistryError as error:
+        raise CourseInputError(str(error)) from error
     resolved_output_dir = (
-        output_dir or project_root / "artifacts" / f"courses_{course_id}_{lesson_id}"
+        output_dir or project_root / "artifacts" / material_registration.artifact_path
     )
     return ResolvedCourseIdentityInputs(
         course_dir=course_dir,
         transcript_path=resolved_inputs.transcript_path,
         slide_path=resolved_inputs.slide_path,
+        material_key=material_key,
         output_dir=resolved_output_dir,
     )

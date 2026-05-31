@@ -14,7 +14,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from study_content_opt.course_registry import CourseRegistry, CourseScope
+from study_content_opt.course_registry import (
+    CourseMaterialRegistration,
+    CourseRegistry,
+    CourseScope,
+)
 
 
 @dataclass
@@ -26,6 +30,7 @@ class CourseScopeMigrationResult:
     """
 
     planned_writes: list[Path] = field(default_factory=list)
+    skipped_debug_artifacts: list[Path] = field(default_factory=list)
 
 
 def migrate_system_b_course_scope(
@@ -80,6 +85,12 @@ def migrate_system_b_course_scope(
             result=result,
             dry_run=dry_run,
         )
+    _migrate_conversation_messages(
+        registry=registry,
+        data_dir=data_dir,
+        result=result,
+        dry_run=dry_run,
+    )
     return result
 
 
@@ -93,7 +104,13 @@ def _collect_unregistered_material_keys(
 
     material_keys: set[str] = set()
     for material_path in artifacts_dir.rglob("learning_material.json"):
-        material_keys.add(material_path.parent.relative_to(artifacts_dir).as_posix())
+        material_key = material_path.parent.relative_to(artifacts_dir).as_posix()
+        if _is_debug_artifact_key(material_key):
+            try:
+                registry.resolve_material(material_key)
+            except ValueError:
+                continue
+        material_keys.add(material_key)
     profiles_path = data_dir / "profiles.json"
     if profiles_path.exists():
         for legacy_key, raw_profile in _read_json_object(profiles_path).items():
@@ -130,16 +147,37 @@ def _migrate_learning_materials(
 ) -> None:
     """为历史 learning_material.json 写入 course_scope。"""
 
-    for material_path in sorted(artifacts_dir.rglob("learning_material.json")):
-        material_key = material_path.parent.relative_to(artifacts_dir).as_posix()
-        scope = registry.resolve(material_key)
+    for registration in registry.iter_materials():
+        material_path = _find_source_material_path(
+            artifacts_dir=artifacts_dir,
+            registration=registration,
+        )
+        if material_path is None:
+            continue
+        scope = registration.scope
         payload = _read_json_object(material_path)
         if payload.get("course_scope") == scope.model_dump(mode="json"):
-            continue
+            target_path = _target_material_path(
+                artifacts_dir=artifacts_dir,
+                registration=registration,
+            )
+            if material_path == target_path:
+                continue
         payload["course_scope"] = scope.model_dump(mode="json")
-        result.planned_writes.append(material_path)
+        target_path = _target_material_path(
+            artifacts_dir=artifacts_dir,
+            registration=registration,
+        )
+        result.planned_writes.append(target_path)
         if not dry_run:
-            _write_json(material_path, payload)
+            _write_json(target_path, payload)
+    for material_path in sorted(artifacts_dir.rglob("learning_material.json")):
+        material_key = material_path.parent.relative_to(artifacts_dir).as_posix()
+        if _is_debug_artifact_key(material_key):
+            try:
+                registry.resolve_material(material_key)
+            except ValueError:
+                result.skipped_debug_artifacts.append(material_path.parent)
 
 
 def _migrate_profiles(
@@ -154,11 +192,18 @@ def _migrate_profiles(
     if not profiles_path.exists():
         return
     raw_profiles = _read_json_object(profiles_path)
-    migrated: dict[str, dict[str, Any]] = {}
+    migrated_by_path: dict[Path, dict[str, dict[str, Any]]] = {}
     for legacy_key, raw_profile in raw_profiles.items():
         if not isinstance(raw_profile, dict):
             continue
-        scope = _scope_from_profile(registry, legacy_key, raw_profile)
+        registration = _registration_from_profile(registry, legacy_key, raw_profile)
+        scope = registration.scope
+        target_path = _system_b_file_path(
+            data_dir=profiles_path.parent,
+            registration=registration,
+            filename="profiles.json",
+        )
+        migrated = migrated_by_path.setdefault(target_path, {})
         existing = migrated.get(scope.profile_scope_id)
         profile = _migrate_profile_payload(raw_profile, scope)
         if existing is None:
@@ -173,10 +218,10 @@ def _migrate_profiles(
                 *profile.get("evidence_question_ids", []),
             ]
         )
-    if raw_profiles != migrated:
-        result.planned_writes.append(profiles_path)
-    if raw_profiles != migrated and not dry_run:
-        _write_json(profiles_path, migrated)
+    for target_path, migrated in migrated_by_path.items():
+        result.planned_writes.append(target_path)
+        if not dry_run:
+            _write_json(target_path, migrated)
 
 
 def _migrate_jsonl_records(
@@ -190,24 +235,71 @@ def _migrate_jsonl_records(
 
     if not path.exists():
         return
-    migrated: list[dict[str, Any]] = []
-    changed = False
+    migrated_by_path: dict[Path, list[dict[str, Any]]] = {}
     for record in _read_jsonl(path):
         material_key = str(record.get("material_key") or "").strip()
-        scope = registry.resolve(material_key)
-        before = dict(record)
+        registration = registry.resolve_material(material_key)
+        scope = registration.scope
         record["profile_scope_id"] = scope.profile_scope_id
         record.pop("material_fingerprint", None)
         snapshot = record.get("context_snapshot")
         if isinstance(snapshot, dict):
             snapshot["profile_scope_id"] = scope.profile_scope_id
             snapshot.pop("material_fingerprint", None)
-        changed = changed or record != before
-        migrated.append(record)
-    if changed:
-        result.planned_writes.append(path)
+        target_path = _system_b_file_path(
+            data_dir=path.parent,
+            registration=registration,
+            filename=path.name,
+        )
+        migrated_by_path.setdefault(target_path, []).append(record)
+    for target_path, migrated in migrated_by_path.items():
+        result.planned_writes.append(target_path)
         if not dry_run:
-            _write_jsonl(path, migrated)
+            _write_jsonl(target_path, migrated)
+
+
+def _migrate_conversation_messages(
+    *,
+    registry: CourseRegistry,
+    data_dir: Path,
+    result: CourseScopeMigrationResult,
+    dry_run: bool,
+) -> None:
+    """根据 conversations 归属迁移 conversation messages。"""
+
+    path = data_dir / "conversation_messages.jsonl"
+    if not path.exists():
+        return
+    conversation_partitions: dict[str, CourseMaterialRegistration] = {}
+    conversations_path = data_dir / "conversations.jsonl"
+    if conversations_path.exists():
+        for record in _read_jsonl(conversations_path):
+            conversation_id = str(record.get("conversation_id") or "").strip()
+            material_key = str(record.get("material_key") or "").strip()
+            if conversation_id and material_key:
+                conversation_partitions[conversation_id] = registry.resolve_material(material_key)
+    migrated_by_path: dict[Path, list[dict[str, Any]]] = {}
+    unresolved: list[str] = []
+    for record in _read_jsonl(path):
+        conversation_id = str(record.get("conversation_id") or "").strip()
+        registration = conversation_partitions.get(conversation_id)
+        if registration is None:
+            unresolved.append(conversation_id or "<blank>")
+            continue
+        target_path = _system_b_file_path(
+            data_dir=data_dir,
+            registration=registration,
+            filename=path.name,
+        )
+        migrated_by_path.setdefault(target_path, []).append(record)
+    if unresolved:
+        raise ValueError(
+            "Cannot resolve conversation message partition(s): " + ", ".join(unresolved)
+        )
+    for target_path, migrated in migrated_by_path.items():
+        result.planned_writes.append(target_path)
+        if not dry_run:
+            _write_jsonl(target_path, migrated)
 
 
 def _migrate_profile_payload(raw_profile: dict[str, Any], scope: CourseScope) -> dict[str, Any]:
@@ -238,6 +330,23 @@ def _scope_from_profile(
         return CourseScope.from_category(course_category)
     material_key = _material_key_from_profile(legacy_key, raw_profile)
     return registry.resolve(material_key)
+
+
+def _registration_from_profile(
+    registry: CourseRegistry,
+    legacy_key: str,
+    raw_profile: dict[str, Any],
+) -> CourseMaterialRegistration:
+    """从画像 payload 或旧 key 解析材料注册信息。"""
+
+    profile_scope_id = str(raw_profile.get("profile_scope_id") or legacy_key).strip()
+    if profile_scope_id.startswith("course_category:"):
+        system_b_path = registry.resolve_system_b_path_for_scope(profile_scope_id)
+        for registration in registry.iter_materials():
+            if registration.system_b_path == system_b_path:
+                return registration
+    material_key = _material_key_from_profile(legacy_key, raw_profile)
+    return registry.resolve_material(material_key)
 
 
 def _material_key_from_profile(legacy_key: str, raw_profile: dict[str, Any]) -> str:
@@ -277,6 +386,7 @@ def _read_json_object(path: Path) -> dict[str, Any]:
 def _write_json(path: Path, payload: object) -> None:
     """写入格式化 JSON。"""
 
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -297,7 +407,52 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     """写入 JSONL 对象列表。"""
 
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n",
         encoding="utf-8",
     )
+
+
+def _target_material_path(
+    *,
+    artifacts_dir: Path,
+    registration: CourseMaterialRegistration,
+) -> Path:
+    """计算迁移后的 learning_material.json 目标路径。"""
+
+    return artifacts_dir / registration.artifact_path / "learning_material.json"
+
+
+def _find_source_material_path(
+    *,
+    artifacts_dir: Path,
+    registration: CourseMaterialRegistration,
+) -> Path | None:
+    """查找某个登记材料的历史或目标 artifact 文件。"""
+
+    candidates = [
+        _target_material_path(artifacts_dir=artifacts_dir, registration=registration),
+        artifacts_dir / registration.material_key / "learning_material.json",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _system_b_file_path(
+    *,
+    data_dir: Path,
+    registration: CourseMaterialRegistration,
+    filename: str,
+) -> Path:
+    """计算 System B 课程分片文件路径。"""
+
+    return data_dir / registration.system_b_path / filename
+
+
+def _is_debug_artifact_key(material_key: str) -> bool:
+    """判断 artifact 相对路径是否位于 debug 隔离区。"""
+
+    return material_key == "debug" or material_key.startswith("debug/")

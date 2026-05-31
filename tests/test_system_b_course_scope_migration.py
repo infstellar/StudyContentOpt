@@ -41,7 +41,13 @@ def _build_project(tmp_path: Path) -> tuple[Path, Path]:
         "categories": {
             "sample": {
                 "name": "测试样例",
-                "material_keys": ["sample_course"],
+                "system_b_path": "sample",
+                "materials": [
+                    {
+                        "material_key": "sample_course",
+                        "artifact_path": "sample/sample_course",
+                    }
+                ],
             }
         }
     }
@@ -112,6 +118,19 @@ def _build_project(tmp_path: Path) -> tuple[Path, Path]:
             }
         ],
     )
+    _write_jsonl(
+        data_dir / "conversation_messages.jsonl",
+        [
+            {
+                "message_id": "m1",
+                "conversation_id": "c1",
+                "question_id": "q1",
+                "role": "user",
+                "message_order": 1,
+                "content": "什么是自由度？",
+            }
+        ],
+    )
     return artifacts_dir, data_dir
 
 
@@ -131,6 +150,7 @@ def test_migration_dry_run_does_not_write_files(tmp_path: Path) -> None:
         (artifacts_dir / "sample_course" / "learning_material.json").read_text(encoding="utf-8")
     )
     assert "course_scope" not in material
+    assert not (artifacts_dir / "sample" / "sample_course" / "learning_material.json").exists()
     assert result.planned_writes
 
 
@@ -147,31 +167,35 @@ def test_migration_writes_course_scope_and_removes_material_fingerprint(
         data_dir=data_dir,
     )
 
-    material = json.loads(
-        (artifacts_dir / "sample_course" / "learning_material.json").read_text(encoding="utf-8")
-    )
+    target_material_path = artifacts_dir / "sample" / "sample_course" / "learning_material.json"
+    material = json.loads(target_material_path.read_text(encoding="utf-8"))
     assert material["course_scope"]["profile_scope_id"] == "course_category:sample"
 
-    profiles = json.loads((data_dir / "profiles.json").read_text(encoding="utf-8"))
+    partition_dir = data_dir / "sample"
+    profiles = json.loads((partition_dir / "profiles.json").read_text(encoding="utf-8"))
     assert list(profiles) == ["course_category:sample"]
     assert profiles["course_category:sample"]["course_category"] == "sample"
     assert "material_fingerprint" not in profiles["course_category:sample"]
 
-    question = json.loads((data_dir / "questions.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    question = json.loads((partition_dir / "questions.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert question["profile_scope_id"] == "course_category:sample"
     assert "material_fingerprint" not in question
     assert question["context_snapshot"]["profile_scope_id"] == "course_category:sample"
     assert "material_fingerprint" not in question["context_snapshot"]
 
-    analysis = json.loads((data_dir / "analyses.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    analysis = json.loads((partition_dir / "analyses.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert analysis["profile_scope_id"] == "course_category:sample"
     assert "material_fingerprint" not in analysis
 
     conversation = json.loads(
-        (data_dir / "conversations.jsonl").read_text(encoding="utf-8").splitlines()[0]
+        (partition_dir / "conversations.jsonl").read_text(encoding="utf-8").splitlines()[0]
     )
     assert conversation["profile_scope_id"] == "course_category:sample"
     assert "material_fingerprint" not in conversation
+    message = json.loads(
+        (partition_dir / "conversation_messages.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    )
+    assert message["conversation_id"] == "c1"
 
 
 def test_migration_merges_profiles_in_same_course_category(tmp_path: Path) -> None:
@@ -184,7 +208,17 @@ def test_migration_merges_profiles_in_same_course_category(tmp_path: Path) -> No
             "categories": {
                 "sample": {
                     "name": "测试样例",
-                    "material_keys": ["sample_course", "sample_course_next"],
+                    "system_b_path": "sample",
+                    "materials": [
+                        {
+                            "material_key": "sample_course",
+                            "artifact_path": "sample/sample_course",
+                        },
+                        {
+                            "material_key": "sample_course_next",
+                            "artifact_path": "sample/sample_course_next",
+                        },
+                    ],
                 }
             }
         },
@@ -221,7 +255,7 @@ def test_migration_merges_profiles_in_same_course_category(tmp_path: Path) -> No
         data_dir=data_dir,
     )
 
-    profiles = json.loads((data_dir / "profiles.json").read_text(encoding="utf-8"))
+    profiles = json.loads((data_dir / "sample" / "profiles.json").read_text(encoding="utf-8"))
     assert list(profiles) == ["course_category:sample"]
     assert profiles["course_category:sample"]["summary"] == "旧画像一\n\n旧画像二"
     assert profiles["course_category:sample"]["evidence_question_ids"] == ["q1", "q2", "q3"]
@@ -242,3 +276,26 @@ def test_migration_rejects_unregistered_material(tmp_path: Path) -> None:
             artifacts_dir=artifacts_dir,
             data_dir=data_dir,
         )
+
+
+def test_migration_skips_unregistered_debug_artifact(tmp_path: Path) -> None:
+    """未登记 debug artifact 应默认跳过，不阻塞正式迁移。"""
+
+    artifacts_dir, data_dir = _build_project(tmp_path)
+    _write_json(
+        artifacts_dir / "debug" / "probe" / "learning_material.json",
+        {"material_id": "debug_material", "title": "调试材料"},
+    )
+
+    migrate_system_b_course_scope(
+        project_root=tmp_path,
+        artifacts_dir=artifacts_dir,
+        data_dir=data_dir,
+    )
+
+    debug_material = json.loads(
+        (artifacts_dir / "debug" / "probe" / "learning_material.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert "course_scope" not in debug_material

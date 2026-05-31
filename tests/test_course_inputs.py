@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,33 @@ def _create_valid_course_dir(course_dir: Path) -> tuple[Path, Path]:
     transcript_path.write_text("demo", encoding="utf-8")
     slide_path.write_bytes(b"%PDF-1.4\n")
     return transcript_path, slide_path
+
+
+def _write_course_registry(project_root: Path) -> None:
+    """写入包含显式 artifact_path 的课程注册表。"""
+
+    registry_path = project_root / "courses" / "course_registry.json"
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    registry_path.write_text(
+        json.dumps(
+            {
+                "categories": {
+                    "71998": {
+                        "name": "信号与系统",
+                        "system_b_path": "71998",
+                        "materials": [
+                            {
+                                "material_key": "courses_71998_1",
+                                "artifact_path": "71998/courses_71998_1",
+                            }
+                        ],
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
 
 
 def test_resolve_course_dir_inputs_accepts_single_txt_and_pdf(tmp_path: Path) -> None:
@@ -94,10 +122,11 @@ def test_resolve_course_identity_inputs_rejects_non_numeric_ids(tmp_path: Path) 
 
 
 def test_resolve_course_identity_inputs_builds_default_output_dir(tmp_path: Path) -> None:
-    """课程身份解析应生成与现有课程脚本一致的默认输出目录。"""
+    """课程身份解析应通过注册表生成 material_key 与默认输出目录。"""
 
     course_dir = tmp_path / "courses" / "71998" / "1"
     transcript_path, slide_path = _create_valid_course_dir(course_dir)
+    _write_course_registry(tmp_path)
 
     resolved = resolve_course_identity_inputs(
         project_root=tmp_path,
@@ -108,4 +137,5 @@ def test_resolve_course_identity_inputs_builds_default_output_dir(tmp_path: Path
     assert resolved.course_dir == course_dir
     assert resolved.transcript_path == transcript_path
     assert resolved.slide_path == slide_path
-    assert resolved.output_dir == tmp_path / "artifacts" / "courses_71998_1"
+    assert resolved.material_key == "courses_71998_1"
+    assert resolved.output_dir == tmp_path / "artifacts" / "71998" / "courses_71998_1"

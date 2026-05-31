@@ -46,6 +46,7 @@ class GraphState(TypedDict, total=False):
     transcript_path: str
     slide_path: str | None
     output_dir: str
+    material_key: str
     course_cache_key: str
     raw_transcript_text: str
     subtitle_units: list[SubtitleUnit]

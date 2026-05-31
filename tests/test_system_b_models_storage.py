@@ -26,6 +26,7 @@ from study_content_opt.system_b.models import (
     SnapshotSection,
 )
 from study_content_opt.system_b.storage import SystemBFileStorage
+from study_content_opt.system_b.storage import SystemBStorageConflictError
 
 
 def _build_snapshot() -> QuestionContextSnapshot:
@@ -172,6 +173,96 @@ def test_file_storage_round_trips_questions_analyses_and_profiles(tmp_path: Path
     assert storage.get_profile(
         profile_scope_id="course_category:sample",
     ) == profile
+
+
+def test_file_storage_partitions_records_by_profile_scope(tmp_path: Path) -> None:
+    """启用课程分片后，记录应写入各自课程目录。"""
+
+    storage = SystemBFileStorage(
+        tmp_path / "system_b",
+        system_b_path_resolver=lambda profile_scope_id: {
+            "course_category:sample": "sample",
+            "course_category:other": "other",
+        }[profile_scope_id],
+    )
+    snapshot = _build_snapshot()
+    sample_record = QuestionRecord(
+        question_id="q1",
+        profile_scope_id="course_category:sample",
+        material_key="sample_course",
+        material_id="material_test",
+        question_text="什么是自由度？",
+        anchor=QuestionAnchor(anchor_type="material"),
+        context_snapshot=snapshot,
+    )
+    other_record = sample_record.model_copy(
+        update={
+            "question_id": "q2",
+            "profile_scope_id": "course_category:other",
+            "material_key": "other_course",
+        }
+    )
+
+    storage.append_question(sample_record)
+    storage.append_question(other_record)
+
+    assert (tmp_path / "system_b" / "sample" / "questions.jsonl").is_file()
+    assert (tmp_path / "system_b" / "other" / "questions.jsonl").is_file()
+    assert storage.list_questions(profile_scope_id="course_category:sample") == [sample_record]
+    assert storage.list_questions(profile_scope_id="course_category:other") == [other_record]
+    assert storage.get_question("q1") == sample_record
+
+
+def test_file_storage_scans_partitions_for_conversation_detail_and_detects_conflicts(
+    tmp_path: Path,
+) -> None:
+    """只按 conversation_id 查询详情时，应扫描分片并拒绝多命中。"""
+
+    storage = SystemBFileStorage(
+        tmp_path / "system_b",
+        system_b_path_resolver=lambda profile_scope_id: {
+            "course_category:sample": "sample",
+            "course_category:other": "other",
+        }[profile_scope_id],
+    )
+    sample_conversation = ConversationRecord(
+        conversation_id="conversation_001",
+        profile_scope_id="course_category:sample",
+        material_key="sample_course",
+        material_id="material_test",
+        anchor=QuestionAnchor(anchor_type="material"),
+        message_count=1,
+    )
+    sample_message = ConversationMessage(
+        conversation_id="conversation_001",
+        question_id="q1",
+        role="user",
+        message_order=1,
+        content="样例问题",
+    )
+
+    assert storage.get_conversation_detail("missing") is None
+
+    storage.append_conversation(sample_conversation)
+    storage.append_conversation_message(sample_message)
+
+    detail = storage.get_conversation_detail("conversation_001")
+    assert detail == ConversationDetail(
+        conversation=sample_conversation,
+        messages=[sample_message],
+    )
+
+    storage.append_conversation(
+        sample_conversation.model_copy(
+            update={
+                "profile_scope_id": "course_category:other",
+                "material_key": "other_course",
+            }
+        )
+    )
+
+    with pytest.raises(SystemBStorageConflictError, match="conversation_001"):
+        storage.get_conversation_detail("conversation_001")
 
 
 def test_file_storage_round_trips_conversations_and_messages(tmp_path: Path) -> None:

@@ -883,26 +883,48 @@ def build_orchestration_prompt(
     *,
     period_brief_text: str,
     strategy_catalog_text: str,
+    optional_strategy_catalog_text: str = "",
+    global_strategy_catalog_text: str = "",
 ) -> str:
-    """构造策略编排 prompt。"""
+    """构造策略编排 prompt。
+
+    作用：
+        告诉 LLM-A 默认启用策略只能被排除，可选策略只能带理由主动启用。
+
+    关键输入输出：
+        输入为 period 摘要、默认策略目录、可选策略目录与全局策略目录；输出为完整编排 prompt。
+
+    调用场景：
+        `plan_strategies_with_llm()` 在调用 `strategy_orchestration` 前使用。
+    """
 
     return f"""
 你是教学策略编排器。你的任务是阅读课程内容摘要，并为每个 period 充分分配教学策略，
 确保学生能从多个维度理解内容；同时判断是否需要执行全局策略。
 你要在“丰富和多角度”与“忠实老师主线”之间同时保持平衡，避免把补充内容自动升级为重点。
 始终记住老师的主线，不要让补充解释盖过主线。
+默认情况下，所有默认启用的 single_period 策略都应该分配给每个 period。
+可选 single_period 策略默认不分配，只有当某个 period 有明确需要时才启用。
+你只需要指出例外：默认策略中哪些 period 不适合执行哪些策略，以及可选策略中哪些 period 明确需要启用。
 
-策略列表：
-{strategy_catalog_text}
+默认启用 single_period 策略列表：
+{strategy_catalog_text or "无"}
+
+可选 single_period 策略列表：
+{optional_strategy_catalog_text or "无"}
+
+全局 all_periods 策略列表：
+{global_strategy_catalog_text or "无"}
 
 编排要求：
 1. 只从给定策略列表中选择。
-2. `single_period` 策略放入对应的 period_assignments。
-3. `all_periods` 策略只能放入 global_strategy_names，且只执行一次。
-4. 鼓励为每个 period 充分分配策略，让内容尽可能丰富和多角度。优先保证核心策略（如 statement）覆盖所有 period。
-5. 只有当某个 period 的内容极度单薄（如仅含过渡语）时，才考虑减少分配。
-6. 分配策略时要优先服务老师这一段真正强调的内容；对只是补充说明、背景铺垫或延伸例子的部分，可以分配，但不要让它们盖过主线。
-7. 如果某个策略更适合展开补充说明，也要保证输出仍然服务老师的主线，而不是把补充本身写成主旨。
+2. 默认启用的 `single_period` 策略默认分配到每个 period；如需排除，请放入 period_exclusions。
+3. 可选 `single_period` 策略默认不分配；如需启用，请放入 period_inclusions。
+4. `all_periods` 策略只能放入 global_strategy_names，且只执行一次。
+5. 除非有明确例外，所有默认启用的 single_period 策略都应保留在默认计划中。
+6. 如果要排除或启用某个策略，必须给出非空原因，并说明该 period 为什么不适合或需要该策略。
+7. 分配策略时要优先服务老师这一段真正强调的内容；对只是补充说明、背景铺垫或延伸例子的部分，可以保留默认分配，但不要让它们盖过主线。
+8. 如果某个策略更适合展开补充说明，也要保证输出仍然服务老师的主线，而不是把补充本身写成主旨。
 
 {render_structured_output_example(
     title="结构化输出格式示例",

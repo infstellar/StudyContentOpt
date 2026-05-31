@@ -54,7 +54,7 @@
 
 备选方案是继续用 `course_category + material_key` 推导 `artifact_path`。该方案少写注册表字段，但仍保留命名约定；未来若要改目录名、使用中文课程名或合并历史目录，需要继续改代码或迁移 key，因此不采用。
 
-### 2. System A 在 state 中携带显式 material_ke
+### 2. System A 在 state 中携带显式 material_key
 
 课程身份解析应生成：
 

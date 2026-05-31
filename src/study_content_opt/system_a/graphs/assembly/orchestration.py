@@ -15,7 +15,12 @@ from study_content_opt.config import AppSettings
 from study_content_opt.providers.llm import build_text_model
 from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
 from study_content_opt.system_a.graphs.assembly.context_builders import build_period_briefs
-from study_content_opt.system_a.graphs.assembly.models import ContentCore, StrategyPlan
+from study_content_opt.system_a.graphs.assembly.models import (
+    ContentCore,
+    StrategyExclusion,
+    StrategyInclusion,
+    StrategyPlan,
+)
 from study_content_opt.system_a.graphs.assembly.prompts import (
     build_orchestration_prompt,
     render_period_brief,
@@ -58,6 +63,63 @@ def _ensure_mandatory_period_strategies(
             strategy_names.insert(0, strategy_name)
 
 
+def _build_default_period_strategy_map(
+    *,
+    content_core: ContentCore,
+    registry: StrategyRegistry,
+) -> dict[str, list[str]]:
+    """构造默认全量 period 策略计划。
+
+    作用：
+        在 LLM-A 排除项生效前，为每个 period 分配全部自动 single-period 策略。
+
+    关键输入输出：
+        输入为内容内核与策略注册表；输出为 period_id 到策略名列表的映射。
+
+    调用场景：
+        `normalize_strategy_plan()` 在清洗 LLM-A 排除项前调用。
+    """
+
+    auto_period_strategy_names = [
+        strategy.name
+        for strategy in registry.list_all()
+        if strategy.input_scope == "single_period"
+        and getattr(strategy, "automatic_assignment_enabled", True)
+    ]
+    return {
+        period.period_id: list(auto_period_strategy_names)
+        for period in content_core.periods
+    }
+
+
+def _sort_period_strategy_names(
+    *,
+    strategy_names: list[str],
+    registry: StrategyRegistry,
+) -> list[str]:
+    """按注册表顺序稳定排列 period 策略名。
+
+    作用：
+        optional 策略被 inclusion 加回后，仍保持和 registry 一致的执行顺序。
+
+    关键输入输出：
+        输入为某个 period 已清洗后的策略名列表；输出为去重且按注册顺序排列的列表。
+
+    调用场景：
+        `normalize_strategy_plan()` 在应用 inclusion/exclusion 后、补齐 mandatory 策略前调用。
+    """
+
+    order = {name: index for index, name in enumerate(registry.names())}
+    seen: set[str] = set()
+    unique_names: list[str] = []
+    for strategy_name in strategy_names:
+        if strategy_name in seen:
+            continue
+        seen.add(strategy_name)
+        unique_names.append(strategy_name)
+    return sorted(unique_names, key=lambda name: order.get(name, len(order)))
+
+
 def normalize_strategy_plan(
     *,
     content_core: ContentCore,
@@ -67,33 +129,122 @@ def normalize_strategy_plan(
     """清洗并约束 LLM-A 输出的策略计划。"""
 
     valid_period_ids = {period.period_id for period in content_core.periods}
-    period_strategy_map = {period.period_id: [] for period in content_core.periods}
+    period_strategy_map = _build_default_period_strategy_map(
+        content_core=content_core,
+        registry=registry,
+    )
     logger.info(
         "Normalizing strategy plan",
         raw_period_assignment_count=len(response.period_assignments),
+        raw_period_exclusion_count=len(response.period_exclusions),
+        raw_period_inclusion_count=len(response.period_inclusions),
         raw_global_strategy_count=len(response.global_strategy_names),
         valid_period_count=len(valid_period_ids),
     )
 
-    for assignment in response.period_assignments:
-        if assignment.period_id not in valid_period_ids:
-            logger.warning(f"Ignoring unknown period assignment: period_id={assignment.period_id}")
+    period_exclusions: list[StrategyExclusion] = []
+    seen_exclusions: set[tuple[str, str]] = set()
+    for exclusion in response.period_exclusions:
+        period_id = exclusion.period_id.strip()
+        strategy_name = exclusion.strategy_name.strip()
+        reason = exclusion.reason.strip()
+        if period_id not in valid_period_ids:
+            logger.warning(f"Ignoring unknown period strategy exclusion: period_id={period_id}")
             continue
-        normalized_names: list[str] = []
-        for name in assignment.strategy_names:
-            if name not in registry.names():
-                logger.warning(f"Ignoring unknown strategy name: {name}")
-                continue
-            strategy = registry.get(name)
-            if strategy.input_scope != "single_period":
-                logger.warning(
-                    f"Ignoring non-single-period strategy in period assignment: "
-                    f"strategy={name} period={assignment.period_id}"
-                )
-                continue
-            if name not in normalized_names:
-                normalized_names.append(name)
-        period_strategy_map[assignment.period_id] = normalized_names
+        if strategy_name not in registry.names():
+            logger.warning(f"Ignoring unknown strategy exclusion name: {strategy_name}")
+            continue
+        strategy = registry.get(strategy_name)
+        if strategy.input_scope != "single_period":
+            logger.warning(
+                f"Ignoring non-single-period strategy exclusion: "
+                f"strategy={strategy_name} period={period_id}"
+            )
+            continue
+        if not getattr(strategy, "automatic_assignment_enabled", True):
+            logger.warning(
+                f"Ignoring non-automatic strategy exclusion: "
+                f"strategy={strategy_name} period={period_id}"
+            )
+            continue
+        if strategy_name in MANDATORY_PERIOD_STRATEGY_NAMES:
+            logger.warning(
+                f"Ignoring mandatory strategy exclusion: "
+                f"strategy={strategy_name} period={period_id}"
+            )
+            continue
+        if not reason:
+            logger.warning(
+                f"Ignoring strategy exclusion without reason: "
+                f"strategy={strategy_name} period={period_id}"
+            )
+            continue
+        exclusion_key = (period_id, strategy_name)
+        if exclusion_key in seen_exclusions:
+            logger.warning(
+                f"Ignoring duplicate strategy exclusion: "
+                f"strategy={strategy_name} period={period_id}"
+            )
+            continue
+        seen_exclusions.add(exclusion_key)
+        if strategy_name in period_strategy_map[period_id]:
+            period_strategy_map[period_id].remove(strategy_name)
+        period_exclusions.append(
+            StrategyExclusion(
+                period_id=period_id,
+                strategy_name=strategy_name,
+                reason=reason,
+            )
+        )
+
+    period_inclusions: list[StrategyInclusion] = []
+    seen_inclusions: set[tuple[str, str]] = set()
+    for inclusion in response.period_inclusions:
+        period_id = inclusion.period_id.strip()
+        strategy_name = inclusion.strategy_name.strip()
+        reason = inclusion.reason.strip()
+        if period_id not in valid_period_ids:
+            logger.warning(f"Ignoring unknown period strategy inclusion: period_id={period_id}")
+            continue
+        if strategy_name not in registry.names():
+            logger.warning(f"Ignoring unknown strategy inclusion name: {strategy_name}")
+            continue
+        strategy = registry.get(strategy_name)
+        if strategy.input_scope != "single_period":
+            logger.warning(
+                f"Ignoring non-single-period strategy inclusion: "
+                f"strategy={strategy_name} period={period_id}"
+            )
+            continue
+        if getattr(strategy, "automatic_assignment_enabled", True):
+            logger.warning(
+                f"Ignoring default-enabled strategy inclusion: "
+                f"strategy={strategy_name} period={period_id}"
+            )
+            continue
+        if not reason:
+            logger.warning(
+                f"Ignoring strategy inclusion without reason: "
+                f"strategy={strategy_name} period={period_id}"
+            )
+            continue
+        inclusion_key = (period_id, strategy_name)
+        if inclusion_key in seen_inclusions:
+            logger.warning(
+                f"Ignoring duplicate strategy inclusion: "
+                f"strategy={strategy_name} period={period_id}"
+            )
+            continue
+        seen_inclusions.add(inclusion_key)
+        if strategy_name not in period_strategy_map[period_id]:
+            period_strategy_map[period_id].append(strategy_name)
+        period_inclusions.append(
+            StrategyInclusion(
+                period_id=period_id,
+                strategy_name=strategy_name,
+                reason=reason,
+            )
+        )
 
     global_strategy_names: list[str] = []
     for name in response.global_strategy_names:
@@ -109,16 +260,11 @@ def normalize_strategy_plan(
         if name not in global_strategy_names:
             global_strategy_names.append(name)
 
-    # 这里给出最保守兜底：如果编排器完全没有给出可用计划，则至少让每个 period 有正文策略。
-    if (
-        content_core.periods
-        and not any(period_strategy_map.values())
-        and not global_strategy_names
-        and "statement" in registry.names()
-    ):
-        logger.warning("Falling back to default statement strategy for all periods")
-        for period in content_core.periods:
-            period_strategy_map[period.period_id] = ["statement"]
+    for period_id, strategy_names in period_strategy_map.items():
+        period_strategy_map[period_id] = _sort_period_strategy_names(
+            strategy_names=strategy_names,
+            registry=registry,
+        )
 
     _ensure_mandatory_period_strategies(
         period_strategy_map=period_strategy_map,
@@ -129,11 +275,15 @@ def normalize_strategy_plan(
         "Normalized strategy plan",
         assigned_period_count=sum(1 for names in period_strategy_map.values() if names),
         total_period_strategy_count=sum(len(names) for names in period_strategy_map.values()),
+        period_exclusion_count=len(period_exclusions),
+        period_inclusion_count=len(period_inclusions),
         global_strategy_count=len(global_strategy_names),
     )
     return StrategyPlan(
         period_strategy_map=period_strategy_map,
         global_strategy_names=global_strategy_names,
+        period_exclusions=period_exclusions,
+        period_inclusions=period_inclusions,
     )
 
 
@@ -156,7 +306,17 @@ def plan_strategies_with_llm(
     )
     prompt = build_orchestration_prompt(
         period_brief_text=period_brief_text,
-        strategy_catalog_text=registry.build_catalog_for_prompt(),
+        strategy_catalog_text=registry.build_catalog_for_prompt(
+            input_scope="single_period",
+            automatic_assignment_enabled=True,
+        ),
+        optional_strategy_catalog_text=registry.build_catalog_for_prompt(
+            input_scope="single_period",
+            automatic_assignment_enabled=False,
+        ),
+        global_strategy_catalog_text=registry.build_catalog_for_prompt(
+            input_scope="all_periods",
+        ),
     )
     response = invoke_structured_output_with_cache(
         settings=settings,
@@ -172,6 +332,8 @@ def plan_strategies_with_llm(
     logger.info(
         "Received LLM strategy orchestration response",
         period_assignment_count=len(response.period_assignments),
+        period_exclusion_count=len(response.period_exclusions),
+        period_inclusion_count=len(response.period_inclusions),
         global_strategy_count=len(response.global_strategy_names),
     )
     return normalize_strategy_plan(

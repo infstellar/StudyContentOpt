@@ -79,10 +79,18 @@ QUIZ_FRAGMENT_EXAMPLE: JSONPayload = {
 }
 
 STRATEGY_PLAN_EXAMPLE: JSONPayload = {
-    "period_assignments": [
+    "period_exclusions": [
         {
             "period_id": "period_fake_example",
-            "strategy_names": ["statement", "intuitive_explanation"],
+            "strategy_name": "quiz",
+            "reason": "该 period 仅为过渡说明，缺少可用于出题的核心概念。",
+        }
+    ],
+    "period_inclusions": [
+        {
+            "period_id": "period_fake_example",
+            "strategy_name": "faq",
+            "reason": "该 period 包含常见误区，适合用问答形式补充澄清。",
         }
     ],
     "global_strategy_names": ["overview"],

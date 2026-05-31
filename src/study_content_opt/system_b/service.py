@@ -193,12 +193,16 @@ class LearnerProfileService:
         material_service: MaterialServiceProtocol,
         data_dir: Path,
         settings: AppSettings | None = None,
+        system_b_path_resolver: Callable[[str], str] | None = None,
     ) -> LearnerProfileService:
         """用默认文件存储创建服务实例。"""
 
         return cls(
             material_service=material_service,
-            storage=SystemBFileStorage(data_dir),
+            storage=SystemBFileStorage(
+                data_dir,
+                system_b_path_resolver=system_b_path_resolver,
+            ),
             settings=settings,
         )
 

@@ -84,6 +84,12 @@ strategy_execution_vision_intuitive_explanation:
   - provider: google_genai
     model: gemini-3.1-pro
 
+# 视觉 worked_example 策略：基于画面信息生成逐步示例讲解。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token，包含视觉输入。
+strategy_execution_vision_worked_example:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
 # 视觉 faq 策略：基于画面信息生成问答式讲解。
 # 调用画像：中到高频（按 period 和策略选择触发），中等 token，包含视觉输入。
 strategy_execution_vision_faq:
@@ -117,6 +123,12 @@ strategy_execution_text_statement:
 # 文本 intuitive_explanation 策略：基于字幕和上下文生成直觉化解释。
 # 调用画像：中到高频（按 period 和策略选择触发），中等 token。
 strategy_execution_text_intuitive_explanation:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 文本 worked_example 策略：基于字幕和上下文生成逐步示例讲解。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token。
+strategy_execution_text_worked_example:
   - provider: google_genai
     model: gemini-3.1-pro
 

@@ -7,9 +7,13 @@
  *   `App.vue` 遍历 period interactive blocks 时调用。
  */
 
-import { reactive } from "vue";
+import { computed, reactive } from "vue";
 
-import type { ViewerQuizInteractiveBlock } from "../types";
+import type {
+  ViewerQuizInteractiveBlock,
+  ViewerQuizOptionPayload,
+  ViewerQuizQuestionPayload,
+} from "../types";
 
 const props = defineProps<{
   block: ViewerQuizInteractiveBlock;
@@ -17,6 +21,59 @@ const props = defineProps<{
 
 const selectedOptions = reactive<Record<string, string>>({});
 const expandedHints = reactive<Record<string, boolean>>({});
+const questionsWithDisplayOptions = computed(() =>
+  props.block.structured_payload.questions.map((question) => ({
+    ...question,
+    display_options: buildStableShuffledOptions(question),
+  })),
+);
+
+/**
+ * 作用：
+ *   为单个 Quiz 小问生成稳定随机的展示选项顺序。
+ *
+ * 关键输入输出：
+ *   输入小问结构与当前 block 的稳定身份字段，输出不改写原始 payload 的选项副本。
+ *
+ * 调用场景：
+ *   模板渲染选项列表前调用，避免正确答案长期出现在固定位置。
+ */
+function buildStableShuffledOptions(
+  question: ViewerQuizQuestionPayload,
+): ViewerQuizOptionPayload[] {
+  const seed = [
+    props.block.period_id,
+    props.block.block_id,
+    question.question_id,
+    ...question.options.map((option) => `${option.option_id}:${option.text}`),
+  ].join("|");
+  const options = [...question.options];
+
+  for (let index = options.length - 1; index > 0; index -= 1) {
+    const swapIndex = stableHash(`${seed}:${index}`) % (index + 1);
+    [options[index], options[swapIndex]] = [options[swapIndex], options[index]];
+  }
+
+  return options;
+}
+
+/**
+ * 作用：
+ *   把稳定字符串映射为可复现的非负整数。
+ *
+ * 调用场景：
+ *   确定性 shuffle 需要伪随机数时使用，避免重渲染时选项跳动。
+ */
+function stableHash(value: string): number {
+  let hash = 2166136261;
+
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+
+  return hash >>> 0;
+}
 
 /**
  * 作用：
@@ -53,7 +110,7 @@ function isCorrect(questionId: string, correctOptionId: string): boolean {
 
     <div class="quiz-question-list">
       <article
-        v-for="(question, questionIndex) in props.block.structured_payload.questions"
+        v-for="(question, questionIndex) in questionsWithDisplayOptions"
         :key="question.question_id"
         class="quiz-question"
       >
@@ -64,7 +121,7 @@ function isCorrect(questionId: string, correctOptionId: string): boolean {
 
         <div class="quiz-options">
           <label
-            v-for="option in question.options"
+            v-for="option in question.display_options"
             :key="option.option_id"
             class="quiz-option"
             :class="{

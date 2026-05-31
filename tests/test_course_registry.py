@@ -28,7 +28,7 @@ def _write_registry(path: Path, payload: dict[str, object]) -> None:
 
 
 def test_registry_resolves_registered_material_without_name_fallback(tmp_path: Path) -> None:
-    """注册表应只按显式登记解析课程分类。"""
+    """注册表应只按显式登记解析课程分类与物理路径。"""
 
     registry_path = tmp_path / "course_registry.json"
     _write_registry(
@@ -37,7 +37,17 @@ def test_registry_resolves_registered_material_without_name_fallback(tmp_path: P
             "categories": {
                 "71998": {
                     "name": "信号与系统",
-                    "material_keys": ["courses_71998_10", "courses_71998_11"],
+                    "system_b_path": "71998",
+                    "materials": [
+                        {
+                            "material_key": "courses_71998_10",
+                            "artifact_path": "71998/courses_71998_10",
+                        },
+                        {
+                            "material_key": "courses_71998_11",
+                            "artifact_path": "71998/courses_71998_11",
+                        },
+                    ],
                 }
             }
         },
@@ -50,6 +60,10 @@ def test_registry_resolves_registered_material_without_name_fallback(tmp_path: P
         course_category_name="信号与系统",
         profile_scope_id="course_category:71998",
     )
+    material = registry.resolve_material("courses_71998_10")
+    assert material.material_key == "courses_71998_10"
+    assert material.artifact_path == "71998/courses_71998_10"
+    assert material.system_b_path == "71998"
     with pytest.raises(CourseRegistryError, match="not registered"):
         registry.resolve("courses_71998_99")
 
@@ -62,11 +76,115 @@ def test_registry_rejects_duplicate_material_keys(tmp_path: Path) -> None:
         registry_path,
         {
             "categories": {
-                "71998": {"material_keys": ["courses_shared_1"]},
-                "64570": {"material_keys": ["courses_shared_1"]},
+                "71998": {
+                    "system_b_path": "71998",
+                    "materials": [
+                        {
+                            "material_key": "courses_shared_1",
+                            "artifact_path": "71998/courses_shared_1",
+                        }
+                    ],
+                },
+                "64570": {
+                    "system_b_path": "64570",
+                    "materials": [
+                        {
+                            "material_key": "courses_shared_1",
+                            "artifact_path": "64570/courses_shared_1",
+                        }
+                    ],
+                },
             }
         },
     )
 
     with pytest.raises(CourseRegistryError, match="courses_shared_1"):
         CourseRegistry.load(registry_path)
+
+
+def test_registry_rejects_duplicate_artifact_paths(tmp_path: Path) -> None:
+    """两个材料不得登记到同一个 artifact_path。"""
+
+    registry_path = tmp_path / "course_registry.json"
+    _write_registry(
+        registry_path,
+        {
+            "categories": {
+                "71998": {
+                    "system_b_path": "71998",
+                    "materials": [
+                        {
+                            "material_key": "courses_71998_1",
+                            "artifact_path": "71998/shared",
+                        },
+                        {
+                            "material_key": "courses_71998_2",
+                            "artifact_path": "71998/shared",
+                        },
+                    ],
+                }
+            }
+        },
+    )
+
+    with pytest.raises(CourseRegistryError, match="artifact_path"):
+        CourseRegistry.load(registry_path)
+
+
+def test_registry_rejects_paths_escaping_storage_roots(tmp_path: Path) -> None:
+    """artifact_path 与 system_b_path 必须是安全相对路径。"""
+
+    registry_path = tmp_path / "course_registry.json"
+    _write_registry(
+        registry_path,
+        {
+            "categories": {
+                "71998": {
+                    "system_b_path": "../system_b_escape",
+                    "materials": [
+                        {
+                            "material_key": "courses_71998_1",
+                            "artifact_path": "../escape",
+                        }
+                    ],
+                }
+            }
+        },
+    )
+
+    with pytest.raises(CourseRegistryError, match="path"):
+        CourseRegistry.load(registry_path)
+
+
+def test_registry_accepts_explicit_debug_artifact_registration(tmp_path: Path) -> None:
+    """debug artifact 可以显式登记到独立调试作用域。"""
+
+    registry_path = tmp_path / "course_registry.json"
+    _write_registry(
+        registry_path,
+        {
+            "categories": {
+                "debug-signal-test": {
+                    "name": "信号调试样例",
+                    "system_b_path": "debug/signal-test",
+                    "materials": [
+                        {
+                            "material_key": "debug_signal_test_001",
+                            "artifact_path": "debug/signal-test/run_001",
+                        }
+                    ],
+                }
+            }
+        },
+    )
+
+    registry = CourseRegistry.load(registry_path)
+
+    material = registry.resolve_material("debug_signal_test_001")
+    assert material.scope == CourseScope(
+        course_category="debug-signal-test",
+        course_category_name="信号调试样例",
+        profile_scope_id="course_category:debug-signal-test",
+    )
+    assert material.artifact_path == "debug/signal-test/run_001"
+    assert material.system_b_path == "debug/signal-test"

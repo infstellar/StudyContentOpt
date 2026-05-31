@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -72,6 +73,26 @@ def _create_valid_course_dir(project_root: Path) -> tuple[Path, Path]:
     slide_path = course_dir / "slides.pdf"
     transcript_path.write_text("demo", encoding="utf-8")
     slide_path.write_bytes(b"%PDF-1.4\n")
+    (project_root / "courses" / "course_registry.json").write_text(
+        json.dumps(
+            {
+                "categories": {
+                    "71998": {
+                        "name": "信号与系统",
+                        "system_b_path": "71998",
+                        "materials": [
+                            {
+                                "material_key": "courses_71998_1",
+                                "artifact_path": "71998/courses_71998_1",
+                            }
+                        ],
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
     return transcript_path, slide_path
 
 
@@ -91,7 +112,8 @@ def test_build_studio_course_initial_state_matches_cli_inputs(tmp_path: Path) ->
     assert request.initial_state == {
         "transcript_path": str(transcript_path),
         "slide_path": str(slide_path),
-        "output_dir": str(tmp_path / "artifacts" / "courses_71998_1"),
+        "output_dir": str(tmp_path / "artifacts" / "71998" / "courses_71998_1"),
+        "material_key": "courses_71998_1",
         "course_cache_key": build_course_cache_key(
             transcript_path=transcript_path,
             slide_path=slide_path,
@@ -130,8 +152,9 @@ def test_submit_studio_course_run_uses_langgraph_sdk(tmp_path: Path, monkeypatch
     assert fake_client.created_run_args == ("thread-test", "system_a")
     assert fake_client.created_run_kwargs is not None
     assert fake_client.created_run_kwargs["input"]["output_dir"].endswith(
-        "artifacts/courses_71998_1"
+        "artifacts/71998/courses_71998_1"
     )
+    assert fake_client.created_run_kwargs["input"]["material_key"] == "courses_71998_1"
 
 
 def test_submit_studio_course_run_reports_server_connection_failure(
@@ -190,4 +213,4 @@ def test_studio_course_run_cli_outputs_thread_run_and_studio_url(
     assert "https://smith.langchain.com/studio/?baseUrl=http://127.0.0.1:2024" in result.output
     assert "thread-test" in result.output
     assert "run-test" in result.output
-    assert "artifacts/courses_71998_1" in result.output
+    assert "artifacts/71998/courses_71998_1" in result.output

@@ -23,9 +23,41 @@ class LLMPeriodStrategyAssignment(BaseModel):
     strategy_names: list[str] = Field(default_factory=list)
 
 
+class LLMPeriodStrategyExclusion(BaseModel):
+    """单个 period 的策略排除项。
+
+    作用：
+        表达 LLM-A 认为当前 period 不需要执行某个自动策略的例外理由。
+
+    调用场景：
+        `strategy_orchestration` 结构化输出阶段使用该对象承载排除语义。
+    """
+
+    period_id: str
+    strategy_name: str
+    reason: str = ""
+
+
+class LLMPeriodStrategyInclusion(BaseModel):
+    """单个 period 的可选策略启用项。
+
+    作用：
+        表达 LLM-A 认为当前 period 需要额外执行某个非默认策略的理由。
+
+    调用场景：
+        `strategy_orchestration` 结构化输出阶段使用该对象承载可选策略 opt-in 语义。
+    """
+
+    period_id: str
+    strategy_name: str
+    reason: str = ""
+
+
 class LLMStrategyPlanResponse(BaseModel):
     """LLM-A 编排器的结构化输出。"""
 
+    period_exclusions: list[LLMPeriodStrategyExclusion] = Field(default_factory=list)
+    period_inclusions: list[LLMPeriodStrategyInclusion] = Field(default_factory=list)
     period_assignments: list[LLMPeriodStrategyAssignment] = Field(default_factory=list)
     global_strategy_names: list[str] = Field(default_factory=list)
 

@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from study_content_opt.config import AppSettings
 from study_content_opt.system_b.models import DrawingExplanationPayload, QuestionAnalysis
+from study_content_opt.system_b.models import LearnerProfile
 from study_content_opt.system_b.service import LearnerProfileService
 from study_content_opt.system_b.storage import SystemBFileStorage
 from study_content_opt.webapp.main import create_webapp
@@ -51,7 +52,7 @@ def _write_sample_material(
         每个测试在构造临时 app 前调用。
     """
 
-    artifacts_dir = project_root / "artifacts" / "sample_course"
+    artifacts_dir = project_root / "artifacts" / "sample" / "sample_course"
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = project_root / ".cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -67,7 +68,13 @@ def _write_sample_material(
                 "categories": {
                     "sample": {
                         "name": "测试样例",
-                        "material_keys": ["sample_course"],
+                        "system_b_path": "sample",
+                        "materials": [
+                            {
+                                "material_key": "sample_course",
+                                "artifact_path": "sample/sample_course",
+                            }
+                        ],
                     }
                 }
             },
@@ -488,7 +495,7 @@ def test_list_materials_returns_available_items(tmp_path: Path) -> None:
         {
             "key": "sample_course",
             "title": "Viewer Sample Material",
-            "path_label": "artifacts/sample_course",
+            "path_label": "artifacts/sample/sample_course",
             "period_count": 1,
             "section_count": 1,
         }
@@ -1319,6 +1326,25 @@ def test_default_system_b_service_receives_webapp_settings(tmp_path: Path) -> No
     )
 
     assert app.state.learner_profile_service.settings is settings
+
+
+def test_default_system_b_service_uses_course_partition_storage(tmp_path: Path) -> None:
+    """默认 system_b 服务应按注册表 system_b_path 写入课程分片目录。"""
+
+    _write_sample_material(tmp_path)
+    app = create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path)
+    profile = LearnerProfile(
+        profile_id="profile_sample",
+        profile_scope_id="course_category:sample",
+        course_category="sample",
+        summary="样例画像。",
+        evidence_question_ids=["q1"],
+    )
+
+    app.state.learner_profile_service.storage.save_profile(profile)
+
+    assert (tmp_path / "artifacts" / "system_b" / "sample" / "profiles.json").is_file()
+    assert not (tmp_path / "artifacts" / "system_b" / "profiles.json").exists()
 
 
 def test_post_manual_strategy_invocation_returns_success_payload(tmp_path: Path) -> None:

@@ -143,20 +143,23 @@ class ArtifactMaterialService:
             材料列表接口调用。
         """
 
-        material_paths = sorted(self.artifacts_dir.rglob("learning_material.json"))
         summaries: list[ViewerMaterialSummary] = []
-        for material_path in material_paths:
-            key = material_path.parent.relative_to(self.artifacts_dir).as_posix()
+        for registration in self.course_registry.iter_materials():
+            material_path = self._material_json_path_from_artifact_path(
+                registration.artifact_path
+            )
+            if not material_path.is_file():
+                continue
             learning_material = self._load_learning_material(material_path)
             try:
                 # 列表展示名优先使用相对仓库根目录的路径，
                 # 这样能稳定区分不同产物目录，又不会把绝对路径直接暴露给前端。
                 path_label = material_path.parent.relative_to(self.project_root).as_posix()
             except ValueError:
-                path_label = key
+                path_label = registration.artifact_path
             summaries.append(
                 ViewerMaterialSummary(
-                    key=key,
+                    key=registration.material_key,
                     title=learning_material.title,
                     path_label=path_label,
                     period_count=len(learning_material.content_core.periods),
@@ -349,7 +352,14 @@ class ArtifactMaterialService:
     def _resolve_material_json_path(self, material_key: str) -> Path:
         """把材料 key 解析为 JSON 文件路径。"""
 
-        candidate = (self.artifacts_dir / material_key / "learning_material.json").resolve()
+        try:
+            registration = self.course_registry.resolve_material(material_key)
+        except CourseRegistryError as error:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(error),
+            ) from error
+        candidate = self._material_json_path_from_artifact_path(registration.artifact_path)
         if not candidate.is_relative_to(self.artifacts_dir):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -361,6 +371,11 @@ class ArtifactMaterialService:
                 detail="Learning material not found.",
             )
         return candidate
+
+    def _material_json_path_from_artifact_path(self, artifact_path: str) -> Path:
+        """把注册表 artifact_path 转换为学习材料 JSON 路径。"""
+
+        return (self.artifacts_dir / artifact_path / "learning_material.json").resolve()
 
     def _load_learning_material(self, material_path: Path) -> LearningMaterial:
         """读取并校验单个学习材料文件。"""

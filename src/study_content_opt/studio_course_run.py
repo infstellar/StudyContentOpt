@@ -158,6 +158,7 @@ def build_studio_course_run_request(
         "transcript_path": str(resolved_inputs.transcript_path),
         "slide_path": str(resolved_inputs.slide_path),
         "output_dir": str(resolved_inputs.output_dir),
+        "material_key": resolved_inputs.material_key,
         "course_cache_key": course_cache_key,
     }
     return StudioCourseRunRequest(

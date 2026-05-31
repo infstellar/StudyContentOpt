@@ -31,6 +31,7 @@ function buildQuizBlock(): ViewerQuizInteractiveBlock {
           options: [
             { option_id: "A", text: "独立变量个数" },
             { option_id: "B", text: "样本总数" },
+            { option_id: "C", text: "章节页数" },
           ],
           correct_option_id: "A",
           hint: "关注“独立”这个关键词。",
@@ -103,5 +104,50 @@ describe("QuizInteractiveBlock", () => {
     expect(wrapper.text()).toContain("答对了");
     expect(wrapper.text()).toContain("估计参数后，自由度可能小于样本数量。");
     expect(wrapper.text()).not.toContain("自由度描述系统状态所需的独立变量个数。");
+  });
+
+  it("稳定打乱选项展示顺序，且不改写原始 quiz payload", () => {
+    const quizBlock = buildQuizBlock();
+    const originalOptionIds = quizBlock.structured_payload.questions[0].options.map(
+      (option) => option.option_id,
+    );
+    const originalPayload = JSON.stringify(quizBlock.structured_payload);
+
+    const firstWrapper = mount(QuizInteractiveBlock, {
+      props: {
+        block: quizBlock,
+      },
+    });
+    const secondWrapper = mount(QuizInteractiveBlock, {
+      props: {
+        block: quizBlock,
+      },
+    });
+
+    const getFirstQuestionOptionIds = (wrapper: typeof firstWrapper): string[] =>
+      wrapper
+        .findAll(".quiz-question")[0]
+        .findAll(".quiz-option-id")
+        .map((optionId) => optionId.text());
+
+    const firstOrder = getFirstQuestionOptionIds(firstWrapper);
+    const secondOrder = getFirstQuestionOptionIds(secondWrapper);
+
+    expect(firstOrder).not.toEqual(originalOptionIds);
+    expect(firstOrder).toEqual(secondOrder);
+    expect(JSON.stringify(quizBlock.structured_payload)).toBe(originalPayload);
+  });
+
+  it("选项打乱后仍按原始 option_id 判题", async () => {
+    const wrapper = mount(QuizInteractiveBlock, {
+      props: {
+        block: buildQuizBlock(),
+      },
+    });
+
+    await wrapper.get("input[name='q1'][value='A']").setValue();
+
+    expect(wrapper.text()).toContain("答对了");
+    expect(wrapper.text()).toContain("自由度描述系统状态所需的独立变量个数。");
   });
 });

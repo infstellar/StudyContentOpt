@@ -87,6 +87,7 @@ class BaseLLMTeachingStrategy(ABC):
     composition_mode: CompositionMode = "compose_into_article"
     requires_raw_transcript: bool = False
     requires_slide_images: bool = False
+    automatic_assignment_enabled: bool = True
 
     def __init__(self, settings: AppSettings) -> None:
         """保存全局配置，供运行时创建模型实例。"""

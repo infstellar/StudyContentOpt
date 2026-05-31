@@ -89,7 +89,8 @@ from study_content_opt.system_a.graphs.assembly.schemas import (
     LLMComposedSectionResponse,
     LLMFAQStrategyFragmentResponse,
     LLMPeriodSectionPlanResponse,
-    LLMPeriodStrategyAssignment,
+    LLMPeriodStrategyExclusion,
+    LLMPeriodStrategyInclusion,
     LLMPeriodSummaryResponse,
     LLMRawMaterialSubtitleExplanationResponse,
     LLMStrategyFragmentResponse,
@@ -698,42 +699,60 @@ def test_build_period_section_plan_records_single_section_emphasis_issue(
     assert any("may miss teacher emphasis allocation" in item for item in state["validation_issues"])
 
 
-def test_normalize_strategy_plan_separates_period_and_global_assignments() -> None:
-    """编排结果清洗时应过滤无效项，并为每个 period 补齐 statement baseline。"""
+def test_normalize_strategy_plan_defaults_to_all_default_enabled_single_period_strategies() -> None:
+    """没有有效 inclusion 时，每个 period 应默认包含所有默认启用的 single_period 策略。"""
 
     registry = build_default_strategy_registry(AppSettings(llm_model="test-model"))
     plan = normalize_strategy_plan(
         content_core=ContentCore(periods=_build_periods(), chunks=_build_chunks()),
         registry=registry,
         response=LLMStrategyPlanResponse(
-            period_assignments=[
-                LLMPeriodStrategyAssignment(
+            period_exclusions=[
+                LLMPeriodStrategyExclusion(
                     period_id="period_001",
-                    strategy_names=["statement", "overview", "unknown"],
+                    strategy_name="overview",
+                    reason="过渡段无需展开",
                 )
             ],
             global_strategy_names=["overview", "statement", "unknown"],
         ),
     )
 
-    assert plan.period_strategy_map["period_001"] == ["statement"]
-    assert plan.period_strategy_map["period_002"] == ["statement"]
+    assert plan.period_strategy_map["period_001"] == [
+        "statement",
+        "intuitive_explanation",
+        "worked_example",
+        "rhetorical_question",
+        "multi_perspective",
+        "quiz",
+    ]
+    assert plan.period_strategy_map["period_002"] == [
+        "statement",
+        "intuitive_explanation",
+        "worked_example",
+        "rhetorical_question",
+        "multi_perspective",
+        "quiz",
+    ]
     assert plan.global_strategy_names == []
+    assert plan.period_exclusions == []
+    assert plan.period_inclusions == []
 
 
-def test_normalize_strategy_plan_forces_statement_once_and_first() -> None:
-    """每个 period 都应只保留一个排在最前的 statement baseline。"""
+def test_normalize_strategy_plan_applies_reasoned_exclusions() -> None:
+    """有效排除项应移除对应策略并保留排除原因。"""
 
     registry = build_default_strategy_registry(AppSettings(llm_model="test-model"))
     plan = normalize_strategy_plan(
         content_core=ContentCore(periods=_build_periods(), chunks=_build_chunks()),
         registry=registry,
         response=LLMStrategyPlanResponse(
-            period_assignments=[
-                LLMPeriodStrategyAssignment(
+            period_exclusions=[
+                LLMPeriodStrategyExclusion(
                     period_id="period_001",
-                    strategy_names=["multi_perspective", "statement", "statement", "faq"],
-                )
+                    strategy_name="quiz",
+                    reason="该段缺少明确考点",
+                ),
             ],
             global_strategy_names=[],
         ),
@@ -741,10 +760,176 @@ def test_normalize_strategy_plan_forces_statement_once_and_first() -> None:
 
     assert plan.period_strategy_map["period_001"] == [
         "statement",
+        "intuitive_explanation",
+        "worked_example",
+        "rhetorical_question",
+        "multi_perspective",
+    ]
+    assert plan.period_strategy_map["period_002"] == [
+        "statement",
+        "intuitive_explanation",
+        "worked_example",
+        "rhetorical_question",
+        "multi_perspective",
+        "quiz",
+    ]
+    assert [item.strategy_name for item in plan.period_exclusions] == ["quiz"]
+    assert [item.reason for item in plan.period_exclusions] == [
+        "该段缺少明确考点",
+    ]
+
+
+def test_normalize_strategy_plan_applies_reasoned_optional_inclusions() -> None:
+    """有效 inclusion 应把可选策略加入对应 period 并保留启用原因。"""
+
+    registry = build_default_strategy_registry(AppSettings(llm_model="test-model"))
+    plan = normalize_strategy_plan(
+        content_core=ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+        registry=registry,
+        response=LLMStrategyPlanResponse(
+            period_inclusions=[
+                LLMPeriodStrategyInclusion(
+                    period_id="period_001",
+                    strategy_name="faq",
+                    reason="该段涉及常见误区，适合补充问答澄清",
+                ),
+            ],
+            global_strategy_names=[],
+        ),
+    )
+
+    assert plan.period_strategy_map["period_001"] == [
+        "statement",
+        "intuitive_explanation",
+        "worked_example",
+        "rhetorical_question",
         "multi_perspective",
         "faq",
+        "quiz",
     ]
-    assert plan.period_strategy_map["period_002"] == ["statement"]
+    assert plan.period_strategy_map["period_002"] == [
+        "statement",
+        "intuitive_explanation",
+        "worked_example",
+        "rhetorical_question",
+        "multi_perspective",
+        "quiz",
+    ]
+    assert [item.strategy_name for item in plan.period_inclusions] == ["faq"]
+    assert [item.reason for item in plan.period_inclusions] == [
+        "该段涉及常见误区，适合补充问答澄清",
+    ]
+
+
+def test_normalize_strategy_plan_ignores_invalid_exclusions() -> None:
+    """无理由或非法排除项不应影响默认分配。"""
+
+    registry = build_default_strategy_registry(AppSettings(llm_model="test-model"))
+    plan = normalize_strategy_plan(
+        content_core=ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+        registry=registry,
+        response=LLMStrategyPlanResponse(
+            period_exclusions=[
+                LLMPeriodStrategyExclusion(
+                    period_id="period_001",
+                    strategy_name="statement",
+                    reason="不应排除基线",
+                ),
+                LLMPeriodStrategyExclusion(
+                    period_id="period_001",
+                    strategy_name="unknown",
+                    reason="未知策略",
+                ),
+                LLMPeriodStrategyExclusion(
+                    period_id="period_999",
+                    strategy_name="faq",
+                    reason="未知 period",
+                ),
+                LLMPeriodStrategyExclusion(
+                    period_id="period_001",
+                    strategy_name="faq",
+                    reason="",
+                ),
+            ],
+            global_strategy_names=[],
+        ),
+    )
+
+    assert plan.period_strategy_map["period_001"] == [
+        "statement",
+        "intuitive_explanation",
+        "worked_example",
+        "rhetorical_question",
+        "multi_perspective",
+        "quiz",
+    ]
+    assert plan.period_strategy_map["period_002"] == [
+        "statement",
+        "intuitive_explanation",
+        "worked_example",
+        "rhetorical_question",
+        "multi_perspective",
+        "quiz",
+    ]
+    assert plan.period_exclusions == []
+
+
+def test_normalize_strategy_plan_ignores_invalid_optional_inclusions() -> None:
+    """无理由或非法 inclusion 不应把策略加入 period 计划。"""
+
+    registry = build_default_strategy_registry(AppSettings(llm_model="test-model"))
+    plan = normalize_strategy_plan(
+        content_core=ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+        registry=registry,
+        response=LLMStrategyPlanResponse(
+            period_inclusions=[
+                LLMPeriodStrategyInclusion(
+                    period_id="period_001",
+                    strategy_name="faq",
+                    reason="",
+                ),
+                LLMPeriodStrategyInclusion(
+                    period_id="period_001",
+                    strategy_name="quiz",
+                    reason="默认启用策略不应通过 optional inclusion 加入",
+                ),
+                LLMPeriodStrategyInclusion(
+                    period_id="period_999",
+                    strategy_name="faq",
+                    reason="未知 period",
+                ),
+                LLMPeriodStrategyInclusion(
+                    period_id="period_001",
+                    strategy_name="unknown",
+                    reason="未知策略",
+                ),
+            ],
+            global_strategy_names=[],
+        ),
+    )
+
+    assert "faq" not in plan.period_strategy_map["period_001"]
+    assert "faq" not in plan.period_strategy_map["period_002"]
+    assert plan.period_inclusions == []
+
+
+def test_normalize_strategy_plan_skips_manual_only_auto_assignment_disabled_strategy() -> None:
+    """自动分配关闭的策略不应进入默认 period 计划。"""
+
+    registry = build_default_strategy_registry(AppSettings(llm_model="test-model"))
+    manual_only = _StaticStrategy(name="manual_only_strategy", output_placement="within_period")
+    manual_only.automatic_assignment_enabled = False
+    manual_only.input_scope = "single_period"
+    registry.register(manual_only)
+
+    plan = normalize_strategy_plan(
+        content_core=ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+        registry=registry,
+        response=LLMStrategyPlanResponse(),
+    )
+
+    assert "manual_only_strategy" not in plan.period_strategy_map["period_001"]
+    assert "manual_only_strategy" not in plan.period_strategy_map["period_002"]
 
 
 def test_build_single_period_context_can_include_raw_transcript() -> None:
@@ -1713,7 +1898,7 @@ def test_render_artifacts_persists_learning_material(tmp_path: Path) -> None:
 
 
 def test_render_artifacts_writes_registered_course_scope(tmp_path: Path) -> None:
-    """当输出目录能匹配课程注册表时，最终产物应写入 course_scope。"""
+    """最终产物应使用显式 material_key 写入 course_scope。"""
 
     project_root = tmp_path
     courses_dir = project_root / "courses"
@@ -1724,7 +1909,13 @@ def test_render_artifacts_writes_registered_course_scope(tmp_path: Path) -> None
                 "categories": {
                     "sample": {
                         "name": "测试样例",
-                        "material_keys": ["sample_course"],
+                        "system_b_path": "sample",
+                        "materials": [
+                            {
+                                "material_key": "sample_course",
+                                "artifact_path": "sample/renamed_sample_course",
+                            }
+                        ],
                     }
                 }
             },
@@ -1732,10 +1923,11 @@ def test_render_artifacts_writes_registered_course_scope(tmp_path: Path) -> None
         ),
         encoding="utf-8",
     )
-    output_dir = project_root / "artifacts" / "sample_course"
+    output_dir = project_root / "artifacts" / "sample" / "renamed_sample_course"
     state = render_artifacts(
         {
             "output_dir": str(output_dir),
+            "material_key": "sample_course",
             "content_core": ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1]),
             "course_overview": _build_course_overview(),
             "strategy_plan": StrategyPlan(
@@ -2703,13 +2895,17 @@ def test_build_orchestration_prompt_balances_richness_with_mainline() -> None:
 
     prompt = build_orchestration_prompt(
         period_brief_text="period_001: 导论",
-        strategy_catalog_text="statement, faq, multi_perspective",
+        strategy_catalog_text="statement, multi_perspective",
+        optional_strategy_catalog_text="faq",
     )
 
     assert "丰富和多角度" in prompt
     assert "老师的主线" in prompt
     assert "避免把补充内容自动升级为重点" in prompt
-    assert '"period_assignments"' in prompt
+    assert "默认情况下，所有默认启用的 single_period 策略都应该分配给每个 period" in prompt
+    assert "可选 single_period 策略默认不分配" in prompt
+    assert '"period_exclusions"' in prompt
+    assert '"period_inclusions"' in prompt
     assert '"global_strategy_names"' in prompt
     assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in prompt
 
@@ -3874,6 +4070,15 @@ def test_compose_within_period_skips_interactive_quiz_fragments(
         ),
         StrategyFragment(
             cite_id="F0002",
+            strategy_name="worked_example",
+            period_id=period.period_id,
+            content_type="逐步示例",
+            source_tag="worked_example",
+            content="WORKED_EXAMPLE_CONTENT 应进入正文融合。",
+            contribution_role="example",
+        ),
+        StrategyFragment(
+            cite_id="F0003",
             strategy_name="quiz",
             period_id=period.period_id,
             content_type="快速理解检查",
@@ -3887,6 +4092,7 @@ def test_compose_within_period_skips_interactive_quiz_fragments(
         prompt = kwargs["cache_input_payload"]["prompt"]
         writing_style = kwargs["cache_input_payload"]["writing_style"]
         assert "需要 LLM-B 组合的正文" in prompt
+        assert "WORKED_EXAMPLE_CONTENT" in prompt
         assert "QUIZ_ANSWER_LEAK" not in prompt
         assert "组合正文要自然清楚。" in prompt
         assert writing_style["injected"] is True
@@ -4209,6 +4415,135 @@ def test_quiz_strategy_emits_interactive_payload_without_answer_leakage(
     assert "正确答案" not in fragment.content
 
 
+def test_worked_example_strategy_is_registered_as_article_strategy(
+    tmp_path: Path,
+) -> None:
+    """默认策略注册表应包含正文融合型 worked example 策略。"""
+
+    registry = build_default_strategy_registry(
+        AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    )
+    strategy = registry.get("worked_example")
+    catalog = registry.build_catalog_for_prompt()
+
+    assert "worked_example" in registry.names()
+    assert strategy.input_scope == "single_period"
+    assert strategy.output_placement == "within_period"
+    assert strategy.composition_mode == "compose_into_article"
+    assert strategy.requires_raw_transcript is True
+    assert strategy.requires_slide_images is True
+    assert "step-by-step" in catalog
+    assert "不适合纯过渡" in catalog
+
+
+def test_worked_example_prompt_requires_step_mapping_and_baseline_complement(
+    tmp_path: Path,
+) -> None:
+    """worked example prompt 应强调逐步示例、抽象映射、回扣概念和 baseline 互补。"""
+
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    section_plan = PeriodSectionPlan(
+        period_id="period_001",
+        sections=[
+            PlannedSection(
+                section_id="section_period_001_001",
+                period_id="period_001",
+                order=1,
+                title="概念入口",
+                learning_goal="理解自由度如何落到具体变量。",
+                section_role="exposition",
+                source_subtitle_ids=["sub_0001"],
+                boundary_rationale="测试 worked example 的 section 锚点。",
+            )
+        ],
+    )
+    context = build_single_period_context(
+        period=_build_periods()[0],
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+        section_plan=section_plan,
+        baseline_fragments=[
+            StrategyFragment(
+                strategy_name="statement",
+                period_id="period_001",
+                content_type="基础陈述",
+                source_tag="exposition",
+                content="statement 已经解释了核心定义和主线推导。",
+            )
+        ],
+    )
+    registry = build_default_strategy_registry(
+        AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    )
+
+    prompt = registry.get("worked_example").build_prompt(context)
+
+    assert "- name: worked_example" in prompt
+    assert "step-by-step" in prompt
+    assert "2 到 5" in prompt
+    assert "对应抽象概念" in prompt
+    assert "回到当前概念" in prompt
+    assert "contribution_role" in prompt
+    assert "`example`" in prompt
+    assert "section_period_001_001" in prompt
+    assert "statement 已经解释了核心定义和主线推导。" in prompt
+    assert "避免重复 statement" in prompt
+    assert "source_subtitle_ids" in prompt
+    assert "source_slide_ids" in prompt
+
+
+def test_worked_example_strategy_emits_article_fragment_with_example_role(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """worked example 策略应输出正文融合 fragment，并保留 example 角色和来源。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    chunks = [item for item in _build_chunks() if item.period_id == period.period_id]
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    context = build_single_period_context(
+        period=period,
+        chunks=chunks,
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+
+    def _fake_invoke(**kwargs):
+        return LLMStrategyFragmentResponse(
+            fragments=[
+                {
+                    "content_type": "逐步示例",
+                    "content": "### 小例子\n\n第 1 步：选两个独立变量。\n\n第 2 步：说明它们如何决定状态。",
+                    "section_id": "section_period_001_001",
+                    "contribution_role": "example",
+                    "source_subtitle_ids": ["sub_0001"],
+                    "source_slide_ids": [],
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.strategies.base.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+    registry = build_default_strategy_registry(settings)
+
+    fragments = registry.get("worked_example").run(context)
+
+    assert len(fragments) == 1
+    fragment = fragments[0]
+    assert fragment.strategy_name == "worked_example"
+    assert fragment.composition_mode == "compose_into_article"
+    assert fragment.target_section_id == "section_period_001_001"
+    assert fragment.contribution_role == "example"
+    assert fragment.source_subtitle_ids == ["sub_0001"]
+    assert fragment.structured_payload is None
+
+
 def test_default_strategy_registry_includes_quiz_strategy(tmp_path: Path) -> None:
     """默认策略注册表应包含 quiz，并让编排器能够选择该策略。"""
 
@@ -4220,6 +4555,20 @@ def test_default_strategy_registry_includes_quiz_strategy(tmp_path: Path) -> Non
     assert "quiz" in registry.names()
     assert quiz.output_placement == "within_period"
     assert quiz.input_scope == "single_period"
+
+
+def test_default_strategy_registry_marks_faq_as_optional_strategy(tmp_path: Path) -> None:
+    """FAQ 应保留在注册表中，但不参与默认自动分配。"""
+
+    registry = build_default_strategy_registry(
+        AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    )
+    faq = registry.get("faq")
+
+    assert "faq" in registry.names()
+    assert faq.output_placement == "within_period"
+    assert faq.input_scope == "single_period"
+    assert faq.automatic_assignment_enabled is False
 
 
 def test_default_strategy_registry_includes_intuitive_explanation_strategy(

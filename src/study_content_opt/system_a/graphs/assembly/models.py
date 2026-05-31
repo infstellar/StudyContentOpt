@@ -252,11 +252,44 @@ class AllPeriodsStrategyContext(BaseModel):
 StrategyContext = SinglePeriodStrategyContext | AllPeriodsStrategyContext
 
 
+class StrategyExclusion(BaseModel):
+    """策略排除诊断记录。
+
+    作用：
+        记录编排阶段被 LLM-A 排除的 period-strategy 组合及其原因，
+        方便后续排查为什么某个 period 没有执行某个策略。
+
+    调用场景：
+        `normalize_strategy_plan()` 在应用有效排除项后写入图状态或学习材料诊断信息。
+    """
+
+    period_id: str
+    strategy_name: str
+    reason: str
+
+
+class StrategyInclusion(BaseModel):
+    """可选策略启用诊断记录。
+
+    作用：
+        记录编排阶段被 LLM-A 主动启用的 optional period-strategy 组合及其原因，
+        方便后续排查为什么某个默认关闭的策略进入了执行计划。
+
+    调用场景：
+        `normalize_strategy_plan()` 在应用有效 inclusion 后写入图状态或学习材料诊断信息。
+    """
+
+    period_id: str
+    strategy_name: str
+    reason: str
+
+
 class StrategyPlan(BaseModel):
     """策略编排结果对象。
 
     作用：
-        统一描述逐 period 策略分配和全局策略分配，避免把两类策略硬塞进同一张表。
+        统一描述逐 period 策略分配、全局策略分配和 inclusion/exclusion 诊断信息，
+        避免把不同策略作用域硬塞进同一张表。
 
     调用场景：
         `orchestrate_strategies()` 节点产出后，`execute_strategies()` 节点据此执行策略。
@@ -264,6 +297,8 @@ class StrategyPlan(BaseModel):
 
     period_strategy_map: dict[str, list[str]] = Field(default_factory=dict)
     global_strategy_names: list[str] = Field(default_factory=list)
+    period_exclusions: list[StrategyExclusion] = Field(default_factory=list)
+    period_inclusions: list[StrategyInclusion] = Field(default_factory=list)
 
 
 class FAQStructuredPayload(BaseModel):

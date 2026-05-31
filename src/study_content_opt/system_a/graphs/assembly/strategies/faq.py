@@ -29,7 +29,10 @@ from study_content_opt.system_a.graphs.assembly.strategies.base import BaseLLMTe
 
 
 class FAQStrategy(BaseLLMTeachingStrategy):
-    """预设问答策略实现。"""
+    """预设问答策略实现。
+
+    该策略默认不参与 period 全量分配，仅在编排器认为存在明确答疑价值时启用。
+    """
 
     name = "faq"
     input_scope = "single_period"
@@ -41,6 +44,7 @@ class FAQStrategy(BaseLLMTeachingStrategy):
     integration_hint = "适合放在 period 内容末尾，作为答疑补充和理解巩固。"
     requires_raw_transcript = True
     requires_slide_images = True
+    automatic_assignment_enabled = False
 
     def build_task_instruction(self) -> str:
         """返回预设问答策略的专属任务说明。"""

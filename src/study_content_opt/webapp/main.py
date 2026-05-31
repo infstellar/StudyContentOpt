@@ -80,6 +80,7 @@ def create_webapp(
         material_service=material_service,
         data_dir=resolved_artifacts_dir / "system_b",
         settings=resolved_settings,
+        system_b_path_resolver=material_service.course_registry.resolve_system_b_path_for_scope,
     )
     viewer_text_polishing_service = text_polishing_service or ViewerTextPolishingService(
         settings=resolved_settings

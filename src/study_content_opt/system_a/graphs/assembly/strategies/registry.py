@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from study_content_opt.config import AppSettings
+from study_content_opt.system_a.graphs.assembly.models import InputScope
 from study_content_opt.system_a.graphs.assembly.strategies.base import TeachingStrategy
 from study_content_opt.system_a.graphs.assembly.strategies.faq import FAQStrategy
 from study_content_opt.system_a.graphs.assembly.strategies.intuitive_explanation import (
@@ -23,6 +24,9 @@ from study_content_opt.system_a.graphs.assembly.strategies.rhetorical_question i
     RhetoricalQuestionStrategy,
 )
 from study_content_opt.system_a.graphs.assembly.strategies.statement import StatementStrategy
+from study_content_opt.system_a.graphs.assembly.strategies.worked_example import (
+    WorkedExampleStrategy,
+)
 
 MANDATORY_PERIOD_STRATEGY_NAMES: tuple[str, ...] = ("statement",)
 
@@ -70,8 +74,17 @@ class StrategyRegistry:
 
         return list(self._strategies)
 
-    def build_catalog_for_prompt(self) -> str:
-        """渲染给 LLM-A 使用的策略目录。"""
+    def build_catalog_for_prompt(
+        self,
+        *,
+        input_scope: InputScope | None = None,
+        automatic_assignment_enabled: bool | None = None,
+    ) -> str:
+        """渲染给 LLM-A 使用的策略目录。
+
+        关键输入输出：
+            可按策略作用域和默认自动分配资格过滤；输出为 prompt 中的策略目录文本。
+        """
 
         return "\n".join(
             (
@@ -82,6 +95,12 @@ class StrategyRegistry:
                 f"  applicability_hint: {item.applicability_hint}"
             )
             for item in self.list_all()
+            if (input_scope is None or item.input_scope == input_scope)
+            and (
+                automatic_assignment_enabled is None
+                or getattr(item, "automatic_assignment_enabled", True)
+                is automatic_assignment_enabled
+            )
         )
 
 
@@ -92,6 +111,7 @@ def build_default_strategy_registry(settings: AppSettings) -> StrategyRegistry:
         [
             StatementStrategy(settings),
             IntuitiveExplanationStrategy(settings),
+            WorkedExampleStrategy(settings),
             RhetoricalQuestionStrategy(settings),
             MultiPerspectiveStrategy(settings),
             FAQStrategy(settings),

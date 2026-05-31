@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import TypeVar
 
@@ -27,6 +28,17 @@ from study_content_opt.system_b.models import (
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 
+class SystemBStorageConflictError(RuntimeError):
+    """System B 存储冲突错误。
+
+    作用：
+        表示按全局 ID 兼容查询时，在多个课程分片中发现同一记录。
+
+    调用场景：
+        仅按 `conversation_id` 查询详情且多分片命中时抛出。
+    """
+
+
 class SystemBFileStorage:
     """System B 本地文件存储。
 
@@ -42,10 +54,21 @@ class SystemBFileStorage:
         webapp 创建 `LearnerProfileService` 时注入该对象。
     """
 
-    def __init__(self, data_dir: Path) -> None:
-        """初始化并确保数据目录存在。"""
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        system_b_path_resolver: Callable[[str], str] | None = None,
+    ) -> None:
+        """初始化并确保数据目录存在。
+
+        关键输入输出：
+            `system_b_path_resolver` 为空时沿用单目录存储；
+            非空时按 `profile_scope_id` 解析课程分片子目录。
+        """
 
         self.data_dir = data_dir
+        self._system_b_path_resolver = system_b_path_resolver
         self.questions_path = self.data_dir / "questions.jsonl"
         self.analyses_path = self.data_dir / "analyses.jsonl"
         self.conversations_path = self.data_dir / "conversations.jsonl"
@@ -56,12 +79,12 @@ class SystemBFileStorage:
     def append_question(self, record: QuestionRecord) -> None:
         """追加保存一条问题记录。"""
 
-        self._append_jsonl(self.questions_path, record)
+        self._append_jsonl(self._path_for_scope("questions.jsonl", record.profile_scope_id), record)
 
     def get_question(self, question_id: str) -> QuestionRecord | None:
         """按问题 ID 读取问题记录。"""
 
-        for record in self._read_jsonl(self.questions_path, QuestionRecord):
+        for record in self._read_jsonl_all("questions.jsonl", QuestionRecord):
             if record.question_id == question_id:
                 return record
         return None
@@ -75,33 +98,53 @@ class SystemBFileStorage:
 
         return [
             record
-            for record in self._read_jsonl(self.questions_path, QuestionRecord)
+            for record in self._read_jsonl(
+                self._path_for_scope("questions.jsonl", profile_scope_id),
+                QuestionRecord,
+            )
             if record.profile_scope_id == profile_scope_id
         ]
 
     def append_analysis(self, analysis: QuestionAnalysis) -> None:
         """追加保存一条问题分析记录。"""
 
-        self._append_jsonl(self.analyses_path, analysis)
+        self._append_jsonl(
+            self._path_for_scope("analyses.jsonl", analysis.profile_scope_id),
+            analysis,
+        )
 
     def append_conversation(self, conversation: ConversationRecord) -> None:
         """追加保存一条会话元数据记录。"""
 
-        self._append_jsonl(self.conversations_path, conversation)
+        self._append_jsonl(
+            self._path_for_scope("conversations.jsonl", conversation.profile_scope_id),
+            conversation,
+        )
 
     def append_conversation_message(self, message: ConversationMessage) -> None:
         """追加保存一条会话消息记录。"""
 
-        self._append_jsonl(self.conversation_messages_path, message)
+        conversation = self.get_conversation(message.conversation_id)
+        path = (
+            self._path_for_scope("conversation_messages.jsonl", conversation.profile_scope_id)
+            if conversation is not None
+            else self.conversation_messages_path
+        )
+        self._append_jsonl(path, message)
 
     def get_conversation(self, conversation_id: str) -> ConversationRecord | None:
         """按会话 ID 读取最新一条会话元数据。"""
 
         matched = [
             item
-            for item in self._read_jsonl(self.conversations_path, ConversationRecord)
+            for item in self._read_jsonl_all("conversations.jsonl", ConversationRecord)
             if item.conversation_id == conversation_id
         ]
+        matched_scope_ids = {item.profile_scope_id for item in matched}
+        if len(matched_scope_ids) > 1:
+            raise SystemBStorageConflictError(
+                f"conversation_id is present in multiple course partitions: {conversation_id}"
+            )
         if matched:
             return matched[-1]
         return self._build_legacy_conversation(conversation_id)
@@ -116,7 +159,10 @@ class SystemBFileStorage:
 
         matched = [
             item
-            for item in self._read_jsonl(self.conversations_path, ConversationRecord)
+            for item in self._read_jsonl(
+                self._path_for_scope("conversations.jsonl", profile_scope_id),
+                ConversationRecord,
+            )
             if item.profile_scope_id == profile_scope_id
             and item.anchor.section_id == section_id
         ]
@@ -146,7 +192,10 @@ class SystemBFileStorage:
         """
 
         latest_by_id: dict[str, ConversationRecord] = {}
-        for item in self._read_jsonl(self.conversations_path, ConversationRecord):
+        for item in self._read_jsonl(
+            self._path_for_scope("conversations.jsonl", profile_scope_id),
+            ConversationRecord,
+        ):
             if item.profile_scope_id != profile_scope_id:
                 continue
             latest_by_id[item.conversation_id] = item
@@ -161,7 +210,7 @@ class SystemBFileStorage:
 
         explicit_messages = [
             item
-            for item in self._read_jsonl(self.conversation_messages_path, ConversationMessage)
+            for item in self._read_conversation_messages(conversation_id)
             if item.conversation_id == conversation_id
         ]
         if explicit_messages:
@@ -184,7 +233,7 @@ class SystemBFileStorage:
 
         matched = [
             item
-            for item in self._read_jsonl(self.analyses_path, QuestionAnalysis)
+            for item in self._read_jsonl_all("analyses.jsonl", QuestionAnalysis)
             if item.question_id == question_id
         ]
         return matched[-1] if matched else None
@@ -199,7 +248,10 @@ class SystemBFileStorage:
 
         analyses = [
             analysis
-            for analysis in self._read_jsonl(self.analyses_path, QuestionAnalysis)
+            for analysis in self._read_jsonl(
+                self._path_for_scope("analyses.jsonl", profile_scope_id),
+                QuestionAnalysis,
+            )
             if analysis.profile_scope_id == profile_scope_id
         ]
         if completed_only:
@@ -209,9 +261,11 @@ class SystemBFileStorage:
     def save_profile(self, profile: LearnerProfile) -> None:
         """保存当前画像，并按画像作用域覆盖同范围旧画像。"""
 
-        profiles = self._read_profiles()
+        profiles_path = self._path_for_scope("profiles.json", profile.profile_scope_id)
+        profiles = self._read_profiles(profiles_path)
         profiles[self._profile_key(profile.profile_scope_id)] = profile.model_dump(mode="json")
-        self.profiles_path.write_text(
+        profiles_path.parent.mkdir(parents=True, exist_ok=True)
+        profiles_path.write_text(
             json.dumps(profiles, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
@@ -223,7 +277,9 @@ class SystemBFileStorage:
     ) -> LearnerProfile | None:
         """按画像作用域读取当前画像。"""
 
-        payload = self._read_profiles().get(self._profile_key(profile_scope_id))
+        payload = self._read_profiles(
+            self._path_for_scope("profiles.json", profile_scope_id)
+        ).get(self._profile_key(profile_scope_id))
         if payload is None:
             return None
         return LearnerProfile.model_validate(payload)
@@ -231,6 +287,7 @@ class SystemBFileStorage:
     def _append_jsonl(self, path: Path, model: BaseModel) -> None:
         """把单个模型追加写入 JSONL 文件。"""
 
+        path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as file:
             file.write(json.dumps(model.model_dump(mode="json"), ensure_ascii=False))
             file.write("\n")
@@ -247,12 +304,49 @@ class SystemBFileStorage:
             items.append(model_type.model_validate(json.loads(line)))
         return items
 
-    def _read_profiles(self) -> dict[str, object]:
+    def _read_jsonl_all(self, filename: str, model_type: type[_ModelT]) -> list[_ModelT]:
+        """读取单目录或所有课程分片中的 JSONL 文件。"""
+
+        items: list[_ModelT] = []
+        for path in self._candidate_paths(filename):
+            items.extend(self._read_jsonl(path, model_type))
+        return items
+
+    def _read_conversation_messages(self, conversation_id: str) -> list[ConversationMessage]:
+        """读取会话消息，优先定位到 conversation 所属课程分片。"""
+
+        conversation = self.get_conversation(conversation_id)
+        if conversation is not None:
+            return self._read_jsonl(
+                self._path_for_scope(
+                    "conversation_messages.jsonl",
+                    conversation.profile_scope_id,
+                ),
+                ConversationMessage,
+            )
+        return self._read_jsonl_all("conversation_messages.jsonl", ConversationMessage)
+
+    def _read_profiles(self, path: Path) -> dict[str, object]:
         """读取画像索引文件，文件缺失时返回空索引。"""
 
-        if not self.profiles_path.exists():
+        if not path.exists():
             return {}
-        return json.loads(self.profiles_path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def _path_for_scope(self, filename: str, profile_scope_id: str) -> Path:
+        """按画像作用域解析文件路径。"""
+
+        if self._system_b_path_resolver is None:
+            return self.data_dir / filename
+        relative_path = self._system_b_path_resolver(profile_scope_id)
+        return self.data_dir / relative_path / filename
+
+    def _candidate_paths(self, filename: str) -> list[Path]:
+        """列出读取单条记录时需要扫描的候选文件。"""
+
+        if self._system_b_path_resolver is None:
+            return [self.data_dir / filename]
+        return sorted(self.data_dir.rglob(filename))
 
     def _profile_key(self, profile_scope_id: str) -> str:
         """生成画像隔离键。"""
