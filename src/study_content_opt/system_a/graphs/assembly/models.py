@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from study_content_opt.course_registry import CourseScope
 from study_content_opt.domain.models import Chunk, ChunkType, Period, SubtitleUnit
+from study_content_opt.material_editing.models import LinePatchRecord
 
 Placement = Literal["before_all", "within_period", "after_all"]
 InputScope = Literal["single_period", "all_periods"]
@@ -669,6 +670,7 @@ class LearningMaterial(BaseModel):
     section_contributions: list[SectionContribution] = Field(default_factory=list)
     adaptive_period_blocks: list[AdaptivePeriodBlock] = Field(default_factory=list)
     sections: list[ComposedSection] = Field(default_factory=list)
+    line_patches: list[LinePatchRecord] = Field(default_factory=list)
     course_overview: CourseOverview | None = None
     raw_material_explanation_layer: RawMaterialExplanationLayer | None = None
     period_metadata: list[PeriodMetadata] = Field(default_factory=list)

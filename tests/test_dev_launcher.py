@@ -73,6 +73,17 @@ def test_course_in_studio_launcher_help_mentions_legacy_notice() -> None:
     assert "run_course_in_tmux.sh" in result.stdout
 
 
+def test_course_tmux_launcher_uses_course_identity_instead_of_legacy_output_path() -> None:
+    """验证课程 tmux 脚本不再硬编码旧式顶层产物目录。"""
+
+    script_path = PROJECT_ROOT / "run_course_in_tmux.sh"
+    script_text = script_path.read_text(encoding="utf-8")
+
+    assert "--course-id %q --lesson-id %q" in script_text
+    assert "artifacts/courses_${COURSE_ID}_${LESSON_ID}" not in script_text
+    assert "COURSE_DIR=\"$PROJECT_ROOT/courses/$COURSE_ID/$LESSON_ID\"" not in script_text
+
+
 def test_frontend_dev_port_and_proxy_target_are_aligned() -> None:
     """验证前端开发端口与代理目标已经统一到新的本地联调约定。"""
 

@@ -127,6 +127,8 @@ class ArtifactMaterialService:
         self.artifacts_dir = artifacts_dir.resolve()
         self.project_root = project_root.resolve()
         self.settings = settings
+        self._course_registry_path = self.project_root / "courses" / "course_registry.json"
+        self._course_registry_mtime_ns = self._course_registry_path.stat().st_mtime_ns
         self.course_registry = load_project_course_registry(self.project_root)
 
     def list_materials(self) -> list[ViewerMaterialSummary]:
@@ -143,6 +145,7 @@ class ArtifactMaterialService:
             材料列表接口调用。
         """
 
+        self._reload_course_registry_if_changed()
         summaries: list[ViewerMaterialSummary] = []
         for registration in self.course_registry.iter_materials():
             material_path = self._material_json_path_from_artifact_path(
@@ -352,6 +355,7 @@ class ArtifactMaterialService:
     def _resolve_material_json_path(self, material_key: str) -> Path:
         """把材料 key 解析为 JSON 文件路径。"""
 
+        self._reload_course_registry_if_changed()
         try:
             registration = self.course_registry.resolve_material(material_key)
         except CourseRegistryError as error:
@@ -376,6 +380,26 @@ class ArtifactMaterialService:
         """把注册表 artifact_path 转换为学习材料 JSON 路径。"""
 
         return (self.artifacts_dir / artifact_path / "learning_material.json").resolve()
+
+    def _reload_course_registry_if_changed(self) -> None:
+        """在课程注册表文件变更后自动重载内存缓存。
+
+        作用：
+            让本地 viewer 在新增或迁移材料后，通过刷新页面即可看到最新注册表，
+            不必重启 FastAPI 后端。
+
+        关键输入输出：
+            无显式输入；若注册表 mtime 发生变化，则更新 `course_registry` 缓存。
+
+        调用场景：
+            材料列表和材料详情解析注册表前调用。
+        """
+
+        current_mtime_ns = self._course_registry_path.stat().st_mtime_ns
+        if current_mtime_ns == self._course_registry_mtime_ns:
+            return
+        self.course_registry = load_project_course_registry(self.project_root)
+        self._course_registry_mtime_ns = current_mtime_ns
 
     def _load_learning_material(self, material_path: Path) -> LearningMaterial:
         """读取并校验单个学习材料文件。"""

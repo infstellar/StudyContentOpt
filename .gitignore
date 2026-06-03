@@ -9,6 +9,7 @@ class_sub/
 .cache/
 courses/*
 !courses/course_registry.json
+!courses/download_course_materials.sh
 frontend/render-basic/node_modules/
 trashbin/
 frontend/render-basic/dist/
@@ -22,3 +23,4 @@ error.log
 .langgraph_api/
 docs/system_a_langgraph_expanded.png
 config/llm_route_chains.yaml
+courses/course_registry.json

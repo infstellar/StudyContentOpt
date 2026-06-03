@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from typer.testing import CliRunner
@@ -182,6 +183,143 @@ def test_run_accepts_course_dir_and_resolves_single_txt_and_pdf(
     assert dummy_graph.captured_state["slide_path"] == str(slide_path)
     assert dummy_graph.captured_state["output_dir"] == str(output_dir)
     assert dummy_graph.captured_config is None
+    assert flush_calls == ["flushed"]
+
+
+def test_run_accepts_course_identity_and_uses_registered_artifact_path(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证课程身份模式会通过注册表选择产物目录并传递 material_key。"""
+
+    course_dir = tmp_path / "courses" / "71998" / "13"
+    course_dir.mkdir(parents=True)
+    transcript_path = course_dir / "subtitle_ragflow.txt"
+    slide_path = course_dir / "ppt_71998_557998.pdf"
+    transcript_path.write_text("demo transcript", encoding="utf-8")
+    slide_path.write_bytes(b"%PDF-1.4\n")
+    registry_path = tmp_path / "courses" / "course_registry.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "categories": {
+                    "71998": {
+                        "name": "信号与系统",
+                        "system_b_path": "71998",
+                        "materials": [
+                            {
+                                "material_key": "courses_71998_13",
+                                "artifact_path": "71998/courses_71998_13",
+                            }
+                        ],
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SCO_LLM_MODEL", "test-model")
+    dummy_graph = _patch_cli_runtime(monkeypatch)
+    flush_calls = _patch_langfuse_cli_runtime(monkeypatch)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            "--course-id",
+            "71998",
+            "--lesson-id",
+            "13",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert dummy_graph.captured_state is not None
+    assert dummy_graph.captured_state["transcript_path"] == str(transcript_path)
+    assert dummy_graph.captured_state["slide_path"] == str(slide_path)
+    assert dummy_graph.captured_state["output_dir"] == str(
+        tmp_path / "artifacts" / "71998" / "courses_71998_13"
+    )
+    assert dummy_graph.captured_state["material_key"] == "courses_71998_13"
+    assert flush_calls == ["flushed"]
+
+
+def test_run_maps_legacy_lesson_order_to_stable_sub_id(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证 CLI 课程身份模式会按当前 manifest 把旧序号映射到 sub_id。"""
+
+    course_root = tmp_path / "courses" / "71998"
+    course_dir = course_root / "524606"
+    course_dir.mkdir(parents=True)
+    transcript_path = course_dir / "subtitle_ragflow.txt"
+    slide_path = course_dir / "ppt_71998_524606.pdf"
+    transcript_path.write_text("demo transcript", encoding="utf-8")
+    slide_path.write_bytes(b"%PDF-1.4\n")
+    (course_root / ".course_materials_manifest.json").write_text(
+        json.dumps(
+            {
+                "course_id": "71998",
+                "lessons": [
+                    {
+                        "order": 1,
+                        "sub_id": "524606",
+                        "title": "2026-03-16第1-2节",
+                        "video_name": "第一课",
+                        "files": [],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "courses" / "course_registry.json").write_text(
+        json.dumps(
+            {
+                "categories": {
+                    "71998": {
+                        "name": "信号与系统",
+                        "system_b_path": "71998",
+                        "materials": [
+                            {
+                                "material_key": "courses_71998_524606",
+                                "artifact_path": "71998/courses_71998_524606",
+                            }
+                        ],
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SCO_LLM_MODEL", "test-model")
+    dummy_graph = _patch_cli_runtime(monkeypatch)
+    flush_calls = _patch_langfuse_cli_runtime(monkeypatch)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            "--course-id",
+            "71998",
+            "--lesson-id",
+            "1",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert dummy_graph.captured_state is not None
+    assert dummy_graph.captured_state["transcript_path"] == str(transcript_path)
+    assert dummy_graph.captured_state["slide_path"] == str(slide_path)
+    assert dummy_graph.captured_state["output_dir"] == str(
+        tmp_path / "artifacts" / "71998" / "courses_71998_524606"
+    )
+    assert dummy_graph.captured_state["material_key"] == "courses_71998_524606"
     assert flush_calls == ["flushed"]
 
 

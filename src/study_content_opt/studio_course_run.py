@@ -1,7 +1,7 @@
 """LangGraph Studio 课程运行模块。
 
 作用：
-    按课程 ID 和课次编号构造系统 A 图初始 state，并通过 LangGraph 本地
+    按课程 ID 和课次身份构造系统 A 图初始 state，并通过 LangGraph 本地
     Agent Server 发起 Studio 可见的运行。
 
 调用场景：
@@ -238,7 +238,7 @@ def submit_studio_course_run(
 @app.command()
 def run(
     course_id: Annotated[str, typer.Option(help="课程 ID，例如 71998")],
-    lesson_id: Annotated[str, typer.Option(help="课次编号，例如 1")],
+    lesson_id: Annotated[str, typer.Option(help="课次身份，优先使用 sub_id，旧序号兼容")],
     project_root: Annotated[
         Path | None,
         typer.Option(help="项目根目录"),

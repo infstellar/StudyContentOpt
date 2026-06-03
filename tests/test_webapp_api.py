@@ -502,6 +502,51 @@ def test_list_materials_returns_available_items(tmp_path: Path) -> None:
     ]
 
 
+def test_list_materials_reloads_course_registry_after_file_changes(tmp_path: Path) -> None:
+    """验证后端运行中修改课程注册表后，材料列表请求会自动重载注册表。"""
+
+    _write_sample_material(tmp_path)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    first_response = client.get("/api/materials")
+
+    assert first_response.status_code == 200
+    assert [item["key"] for item in first_response.json()] == ["sample_course"]
+
+    registry_path = tmp_path / "courses" / "course_registry.json"
+    registry_payload = json.loads(registry_path.read_text(encoding="utf-8"))
+    registry_payload["categories"]["sample"]["materials"].append(
+        {
+            "material_key": "sample_course_next",
+            "artifact_path": "sample/sample_course_next",
+        }
+    )
+    registry_path.write_text(
+        json.dumps(registry_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    next_artifacts_dir = tmp_path / "artifacts" / "sample" / "sample_course_next"
+    next_artifacts_dir.mkdir(parents=True)
+    next_material = json.loads(
+        (tmp_path / "artifacts" / "sample" / "sample_course" / "learning_material.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    next_material["title"] = "Viewer Sample Material Next"
+    (next_artifacts_dir / "learning_material.json").write_text(
+        json.dumps(next_material, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    second_response = client.get("/api/materials")
+
+    assert second_response.status_code == 200
+    assert [item["key"] for item in second_response.json()] == [
+        "sample_course",
+        "sample_course_next",
+    ]
+
+
 def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
     """验证材料详情接口会返回按阅读视图组织好的 DTO。"""
 

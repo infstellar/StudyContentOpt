@@ -17,7 +17,11 @@ from rich.console import Console
 
 from study_content_opt.config import AppSettings
 from study_content_opt.course_cache import build_course_cache_key
-from study_content_opt.course_inputs import CourseInputError, resolve_course_dir_inputs
+from study_content_opt.course_inputs import (
+    CourseInputError,
+    resolve_course_dir_inputs,
+    resolve_course_identity_inputs,
+)
 from study_content_opt.langfuse_tracing import (
     build_langfuse_invoke_config,
     flush_langfuse_traces,
@@ -47,6 +51,8 @@ def run(
     transcript: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
     slides: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
     course_dir: Annotated[Path | None, typer.Option(exists=True, file_okay=False)] = None,
+    course_id: Annotated[str | None, typer.Option()] = None,
+    lesson_id: Annotated[str | None, typer.Option()] = None,
     output_dir: Annotated[Path | None, typer.Option(file_okay=False)] = None,
 ) -> None:
     """执行一轮完整的离线处理流程。
@@ -60,6 +66,29 @@ def run(
 
     if course_dir is not None and (transcript is not None or slides is not None):
         raise typer.BadParameter("`--course-dir` 不能和 `--transcript` / `--slides` 同时使用。")
+    if (course_id is None) != (lesson_id is None):
+        raise typer.BadParameter("`--course-id` 和 `--lesson-id` 必须同时提供。")
+    if course_id is not None and (
+        course_dir is not None or transcript is not None or slides is not None
+    ):
+        raise typer.BadParameter(
+            "`--course-id` / `--lesson-id` 不能和 `--course-dir` / `--transcript` / `--slides` 同时使用。"
+        )
+    material_key: str | None = None
+    if course_id is not None and lesson_id is not None:
+        try:
+            resolved_identity_inputs = resolve_course_identity_inputs(
+                project_root=Path.cwd(),
+                course_id=course_id,
+                lesson_id=lesson_id,
+                output_dir=output_dir,
+            )
+        except CourseInputError as error:
+            raise typer.BadParameter(str(error)) from error
+        transcript = resolved_identity_inputs.transcript_path
+        slides = resolved_identity_inputs.slide_path
+        output_dir = resolved_identity_inputs.output_dir
+        material_key = resolved_identity_inputs.material_key
     if course_dir is not None:
         try:
             resolved_inputs = resolve_course_dir_inputs(course_dir)
@@ -110,6 +139,8 @@ def run(
         "output_dir": str(chosen_output_dir),
         "course_cache_key": course_cache_key,
     }
+    if material_key is not None:
+        initial_state["material_key"] = material_key
     logger.debug(
         "Invoking compiled graph",
         initial_state=summarize_mapping_for_logging(initial_state),
