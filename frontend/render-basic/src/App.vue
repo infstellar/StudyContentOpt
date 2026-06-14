@@ -136,6 +136,12 @@ interface SelectionQuestionToolbarState {
   style: Record<string, string>;
 }
 
+interface MaterialCourseGroup {
+  courseId: string;
+  courseName: string;
+  materials: ViewerMaterialSummary[];
+}
+
 const materials = ref<ViewerMaterialSummary[]>([]);
 const currentMaterial = ref<ViewerMaterial | null>(null);
 const selectedMaterialKey = ref<string>("");
@@ -143,6 +149,7 @@ const activePeriodId = ref<string>("");
 const activeAuxiliaryEntryId = ref<string>("");
 const selectedSlideInstanceId = ref<string>("");
 const isMaterialsPanelCollapsed = ref(false);
+const collapsedMaterialCourseIds = ref<Record<string, boolean>>({});
 const previewingSlide = ref<ViewerSlide | null>(null);
 const loading = ref(false);
 const errorMessage = ref("");
@@ -281,6 +288,41 @@ const availableManualStrategies = computed(
 const textPolishingMinLength = computed(
   () => currentMaterial.value?.capabilities.text_polishing_min_length ?? 0
 );
+const groupedMaterials = computed<MaterialCourseGroup[]>(() => {
+  const groups = new Map<
+    string,
+    { courseName: string; materials: Array<{ material: ViewerMaterialSummary; index: number }> }
+  >();
+  materials.value.forEach((material, index) => {
+    const courseId = material.course_id || "unknown";
+    const existingGroup = groups.get(courseId);
+    if (existingGroup) {
+      existingGroup.materials.push({ material, index });
+    } else {
+      groups.set(courseId, {
+        courseName: material.course_name || courseId,
+        materials: [{ material, index }],
+      });
+    }
+  });
+  return [...groups.entries()].map(([courseId, group]) => ({
+    courseId,
+    courseName: group.courseName,
+    materials: group.materials
+      .sort((left, right) => {
+        const leftOrder = left.material.lesson_order ?? Number.MAX_SAFE_INTEGER;
+        const rightOrder = right.material.lesson_order ?? Number.MAX_SAFE_INTEGER;
+        if (leftOrder !== rightOrder) {
+          return leftOrder - rightOrder;
+        }
+        if (left.index !== right.index) {
+          return left.index - right.index;
+        }
+        return left.material.key.localeCompare(right.material.key);
+      })
+      .map((item) => item.material),
+  }));
+});
 const renderedSections = computed(() => {
   if (!currentMaterial.value || !activePeriod.value) {
     return [];
@@ -437,6 +479,7 @@ async function loadMaterial(materialKey: string): Promise<void> {
     closeQuestionComposer();
     closeSelectionQuestionToolbar();
     selectedMaterialKey.value = materialKey;
+    expandMaterialCourseForKey(materialKey);
     activePeriodId.value = material.periods[0]?.period_id ?? "";
     activeAuxiliaryEntryId.value = "";
     selectedSlideInstanceId.value = material.periods[0]?.slides[0]?.slide_instance_id ?? "";
@@ -2272,6 +2315,79 @@ function toggleMaterialsPanel(): void {
 
 /**
  * 作用：
+ *   切换单个课程组的折叠状态。
+ *
+ * 关键输入输出：
+ *   输入为课程分组 id；输出为更新后的课程组折叠状态。
+ *
+ * 调用场景：
+ *   用户在 Materials 区点击课程组标题时调用。
+ */
+function toggleMaterialCourseGroup(courseId: string): void {
+  collapsedMaterialCourseIds.value = {
+    ...collapsedMaterialCourseIds.value,
+    [courseId]: !collapsedMaterialCourseIds.value[courseId],
+  };
+}
+
+/**
+ * 作用：
+ *   判断指定课程组是否处于折叠状态。
+ *
+ * 调用场景：
+ *   Materials 区渲染课程组内材料入口前调用。
+ */
+function isMaterialCourseCollapsed(courseId: string): boolean {
+  return Boolean(collapsedMaterialCourseIds.value[courseId]);
+}
+
+/**
+ * 作用：
+ *   展开指定材料所属课程组，确保当前 active 材料始终可见。
+ *
+ * 关键输入输出：
+ *   输入为材料 key；输出为必要时更新后的课程组折叠状态。
+ *
+ * 调用场景：
+ *   页面首次加载材料或用户切换材料后调用。
+ */
+function expandMaterialCourseForKey(materialKey: string): void {
+  const matchedMaterial = materials.value.find((material) => material.key === materialKey);
+  if (!matchedMaterial || !collapsedMaterialCourseIds.value[matchedMaterial.course_id]) {
+    return;
+  }
+  const nextState = { ...collapsedMaterialCourseIds.value };
+  delete nextState[matchedMaterial.course_id];
+  collapsedMaterialCourseIds.value = nextState;
+}
+
+/**
+ * 作用：
+ *   生成用于测试定位的稳定 id 片段，兼容 material key 中的斜杠等字符。
+ *
+ * 调用场景：
+ *   Materials 区给课程组和材料按钮写入 `data-testid` 时调用。
+ */
+function toTestIdSegment(value: string): string {
+  return value.replace(/[^A-Za-z0-9_-]+/g, "_");
+}
+
+/**
+ * 作用：
+ *   把课次 order 格式化为短标签；缺失 order 时保持为空。
+ *
+ * 调用场景：
+ *   材料按钮需要显示课次序号时调用，避免空 order 显示“未排序”。
+ */
+function formatLessonOrder(material: ViewerMaterialSummary): string | null {
+  if (material.lesson_order === null || material.lesson_order === undefined) {
+    return null;
+  }
+  return String(material.lesson_order).padStart(2, "0");
+}
+
+/**
+ * 作用：
  *   把后端返回的字符串列表整理成紧凑的调试展示文本。
  *
  * 关键输入输出：
@@ -2528,17 +2644,52 @@ watch(questionDeepChatHistory, () => {
             {{ isMaterialsPanelCollapsed ? "展开" : "收起" }}
           </button>
         </div>
-        <div v-if="!isMaterialsPanelCollapsed">
-          <button
-            v-for="material in materials"
-            :key="material.key"
-            class="nav-button"
-            :class="{ active: material.key === selectedMaterialKey }"
-            @click="loadMaterial(material.key)"
+        <div v-if="!isMaterialsPanelCollapsed" class="material-course-list">
+          <div
+            v-for="group in groupedMaterials"
+            :key="group.courseId"
+            class="material-course-group"
+            data-testid="material-course-group"
           >
-            <span>{{ material.path_label }}</span>
-            <small>{{ material.period_count }} periods</small>
-          </button>
+            <button
+              type="button"
+              class="material-course-toggle"
+              :data-testid="`material-course-toggle-${toTestIdSegment(group.courseId)}`"
+              @click="toggleMaterialCourseGroup(group.courseId)"
+            >
+              <span class="material-course-title">
+                <strong>{{ group.courseName }}</strong>
+                <small>{{ group.courseId }}</small>
+              </span>
+              <span class="material-course-meta">
+                {{ group.materials.length }} 个材料
+                <span aria-hidden="true">
+                  {{ isMaterialCourseCollapsed(group.courseId) ? "▸" : "▾" }}
+                </span>
+              </span>
+            </button>
+            <div
+              v-if="!isMaterialCourseCollapsed(group.courseId)"
+              class="material-course-items"
+            >
+              <button
+                v-for="material in group.materials"
+                :key="material.key"
+                class="nav-button material-nav-button"
+                :class="{ active: material.key === selectedMaterialKey }"
+                :data-testid="`material-button-${toTestIdSegment(material.key)}`"
+                @click="loadMaterial(material.key)"
+              >
+                <span class="material-nav-title">
+                  <span v-if="formatLessonOrder(material)" class="material-order">
+                    {{ formatLessonOrder(material) }}
+                  </span>
+                  <span>{{ material.path_label }}</span>
+                </span>
+                <small>{{ material.period_count }} periods</small>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 

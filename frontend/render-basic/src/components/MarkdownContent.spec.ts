@@ -26,6 +26,26 @@ describe("MarkdownContent cite companion", () => {
     typesetElementMock.mockClear();
   });
 
+  it("会把 PPT Markdown 图片渲染为正文流图片", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content:
+          "第一行正文。\n\n![PPT 第 1 页：共轭整理](https://viewer.example.com/api/assets?path=slides/slide_0001.png)\n\n*图示说明。*",
+        citationSources: [],
+      },
+    });
+
+    await flushPromises();
+
+    const image = wrapper.get(".markdown-content img");
+    expect(image.attributes("src")).toBe(
+      "https://viewer.example.com/api/assets?path=slides/slide_0001.png"
+    );
+    expect(image.attributes("alt")).toBe("PPT 第 1 页：共轭整理");
+    expect(wrapper.text()).toContain("图示说明。");
+  });
+
   it("会在单个 cite token 中同时展示短类别和 cite id", async () => {
     const wrapper = mount(MarkdownContent, {
       attachTo: document.body,

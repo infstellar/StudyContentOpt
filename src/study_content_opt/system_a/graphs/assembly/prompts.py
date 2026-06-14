@@ -13,12 +13,13 @@ from study_content_opt.domain.models import SlideUnit, SubtitleUnit
 from study_content_opt.prompts.structured_output_examples import (
     COMPOSED_SECTION_EXAMPLE,
     FAQ_FRAGMENT_EXAMPLE,
+    GLOBAL_STRATEGY_PLAN_EXAMPLE,
+    PERIOD_STRATEGY_PLAN_EXAMPLE,
     PERIOD_SUMMARY_EXAMPLE,
     QUIZ_FRAGMENT_EXAMPLE,
     RAW_MATERIAL_EXPLANATION_EXAMPLE,
     RAW_MATERIAL_RESTATEMENT_EXAMPLE,
     STRATEGY_FRAGMENT_EXAMPLE,
-    STRATEGY_PLAN_EXAMPLE,
     render_structured_output_example,
 )
 from study_content_opt.system_a.graphs.assembly.models import (
@@ -28,6 +29,9 @@ from study_content_opt.system_a.graphs.assembly.models import (
     SectionPlanningContext,
     SinglePeriodStrategyContext,
     StrategyFragment,
+)
+from study_content_opt.system_a.graphs.assembly.ppt_line_insertion import (
+    PPTPeriodInsertionContext,
 )
 
 
@@ -242,6 +246,82 @@ def render_slide_units_for_reference(slide_units: list[SlideUnit]) -> str:
         if unit.formula_notes:
             rendered_lines.append(f"  formula_notes: {', '.join(unit.formula_notes)}")
     return "\n".join(rendered_lines)
+
+
+def build_ppt_line_insertion_prompt(context: PPTPeriodInsertionContext) -> str:
+    """构造 PPT 正文行级插入 prompt。
+
+    作用：
+        要求模型基于当前 period 的最终正文行快照和已分类 PPT 候选，
+        输出可转换为 line patch 的 Markdown 图片插入计划。
+
+    关键输入输出：
+        输入为单个 period 的正文行快照和 PPT 候选；输出为纯文本 prompt。
+
+    调用场景：
+        `insert_ppt_line_patches()` 在 `compose_fragments` 后、`render_artifacts` 前调用。
+    """
+
+    line_block = "\n".join(
+        (
+            f"- section_id: {line.section_id} | line {line.line_number} | "
+            f"text: {line.text or '（空行）'}"
+        )
+        for line in context.line_snapshots
+    )
+    slide_lines: list[str] = []
+    for slide in context.slide_candidates:
+        slide_lines.append(
+            "- "
+            f"slide_id: {slide.slide_id} | page_index: {slide.page_index} | "
+            f"slide_type: {slide.slide_type} | visual_content_type: {slide.visual_content_type}"
+        )
+        slide_lines.append(f"  image_url: {slide.image_url}")
+        slide_lines.append(f"  summary: {slide.summary or '无摘要。'}")
+        if slide.extracted_text:
+            slide_lines.append(f"  extracted_text: {slide.extracted_text}")
+        if slide.visual_entities:
+            slide_lines.append(f"  visual_entities: {', '.join(slide.visual_entities)}")
+        if slide.formula_notes:
+            slide_lines.append(f"  formula_notes: {', '.join(slide.formula_notes)}")
+    slide_block = "\n".join(slide_lines)
+    return f"""
+你是一名课程学习材料编辑，正在把 PPT 图片以 Markdown 图片语法插入最终正文。
+
+## 当前 period
+- period_id: {context.period_id}
+- title: {context.period_title}
+- teaching_goal: {context.period_teaching_goal}
+
+## 当前 period 的最终正文行快照
+{line_block or "无正文行。"}
+
+## 当前 period 已分类 PPT 候选
+{slide_block or "无 PPT 候选。"}
+
+## 任务
+1. 只在当前 period 的正文行快照内选择插入位置。
+   PPT 已经按 period 分类，不要重新判断 slide 属于哪个 period。
+2. 输出 `insertions` 数组；没有强相关、能提升理解的 PPT 时返回空数组。
+3. 只允许 `insert_before` 或 `insert_after`。
+4. 每条插入必须指向一个真实 section 的单行：`start_line` 等于 `end_line`。
+5. `match_text` 必须逐字等于目标行的 `text`。
+6. `markdown` 必须使用完整 Markdown 图片语法，图片地址必须使用给定 `image_url`，不得写本地路径。
+7. 同一页 PPT 可以在不同相关位置多次插入；不设置严格最大插入数量。
+8. 跳过标题页、过渡页、纯目录页、`other`、弱相关或没有视觉增益的 slide。
+9. 优先插入含公式、图形、曲线、框图、流程或关键视觉对照的 slide，并放在解释同一概念的正文行附近。
+10. 不要紧贴 section 标题后插入，除非该行已经直接介绍对应概念。
+
+## 输出格式
+只返回符合 schema 的 JSON，不要输出额外解释。每条插入包含：
+- op
+- target.period_id / target.section_id / target.start_line / target.end_line
+- match_text
+- markdown
+- slide_id
+- slide_url
+- reason
+""".strip()
 
 
 def render_fragment_provenance_reference_block(context: SinglePeriodStrategyContext) -> str:
@@ -879,33 +959,30 @@ def build_section_composition_prompt(
 """.strip()
 
 
-def build_orchestration_prompt(
+def build_period_strategy_orchestration_prompt(
     *,
     period_brief_text: str,
     strategy_catalog_text: str,
     optional_strategy_catalog_text: str = "",
-    global_strategy_catalog_text: str = "",
 ) -> str:
-    """构造策略编排 prompt。
+    """构造单 period 策略编排 prompt。
 
     作用：
-        告诉 LLM-A 默认启用策略只能被排除，可选策略只能带理由主动启用。
+        告诉编排器只判断当前 period 的默认策略排除项和 optional 策略启用项。
 
     关键输入输出：
-        输入为 period 摘要、默认策略目录、可选策略目录与全局策略目录；输出为完整编排 prompt。
+        输入为单个 period 摘要、默认策略目录和可选策略目录；
+        输出为只适用于 `period_strategy_orchestration` 的 prompt。
 
     调用场景：
-        `plan_strategies_with_llm()` 在调用 `strategy_orchestration` 前使用。
+        `plan_strategies_with_llm()` 为每个 period 并发调用策略编排器前使用。
     """
 
     return f"""
-你是教学策略编排器。你的任务是阅读课程内容摘要，并为每个 period 充分分配教学策略，
-确保学生能从多个维度理解内容；同时判断是否需要执行全局策略。
-你要在“丰富和多角度”与“忠实老师主线”之间同时保持平衡，避免把补充内容自动升级为重点。
-始终记住老师的主线，不要让补充解释盖过主线。
-默认情况下，所有默认启用的 single_period 策略都应该分配给每个 period。
-可选 single_period 策略默认不分配，只有当某个 period 有明确需要时才启用。
-你只需要指出例外：默认策略中哪些 period 不适合执行哪些策略，以及可选策略中哪些 period 明确需要启用。
+你是教学策略编排器。你的任务是只阅读当前这一个 period 的内容摘要，
+判断默认启用的 single_period 策略中是否有不适合执行的例外，
+以及默认关闭的 optional single_period 策略是否有明确需要启用。
+你不能判断其他 period，也不能决定全局 all_periods 策略。
 
 默认启用 single_period 策略列表：
 {strategy_catalog_text or "无"}
@@ -913,25 +990,63 @@ def build_orchestration_prompt(
 可选 single_period 策略列表：
 {optional_strategy_catalog_text or "无"}
 
+编排要求：
+1. 只从给定 single_period 策略列表中选择。
+2. 默认启用的策略默认保留；如需排除，请放入 period_exclusions。
+3. 可选策略默认不分配；如需启用，请放入 period_inclusions。
+4. 每个排除或启用项必须使用当前 period 的 period_id，并提供非空原因。
+5. 不要返回 global_strategy_names，不要判断 all_periods 策略。
+6. 保持老师主线优先；可排除不适合当前 period 的补充策略，但不能排除强制基线策略。
+
+{render_structured_output_example(
+    title="结构化输出格式示例",
+    payload=PERIOD_STRATEGY_PLAN_EXAMPLE,
+)}
+
+当前 period 摘要：
+{period_brief_text}
+""".strip()
+
+
+def build_global_strategy_orchestration_prompt(
+    *,
+    period_brief_text: str,
+    global_strategy_catalog_text: str = "",
+) -> str:
+    """构造全局策略编排 prompt。
+
+    作用：
+        告诉编排器只判断整课级 all_periods 策略是否执行。
+
+    关键输入输出：
+        输入为整课 period 摘要和全局策略目录；输出为只返回
+        `global_strategy_names` 的 prompt。
+
+    调用场景：
+        `plan_strategies_with_llm()` 在存在 all_periods 策略时调用一次。
+    """
+
+    return f"""
+你是教学策略编排器。你的任务是阅读整课 period 摘要，只判断是否需要执行全局 all_periods 策略。
+你不能判断单个 period 的策略排除项或 optional 启用项。
+
 全局 all_periods 策略列表：
 {global_strategy_catalog_text or "无"}
 
 编排要求：
-1. 只从给定策略列表中选择。
-2. 默认启用的 `single_period` 策略默认分配到每个 period；如需排除，请放入 period_exclusions。
-3. 可选 `single_period` 策略默认不分配；如需启用，请放入 period_inclusions。
-4. `all_periods` 策略只能放入 global_strategy_names，且只执行一次。
-5. 除非有明确例外，所有默认启用的 single_period 策略都应保留在默认计划中。
-6. 如果要排除或启用某个策略，必须给出非空原因，并说明该 period 为什么不适合或需要该策略。
-7. 分配策略时要优先服务老师这一段真正强调的内容；对只是补充说明、背景铺垫或延伸例子的部分，可以保留默认分配，但不要让它们盖过主线。
-8. 如果某个策略更适合展开补充说明，也要保证输出仍然服务老师的主线，而不是把补充本身写成主旨。
+1. 只从给定 all_periods 策略列表中选择。
+2. 适合整课统一生成一次的策略放入 global_strategy_names。
+3. 不要返回 period_exclusions 或 period_inclusions。
+4. 如果没有合适的全局策略，请返回空的 global_strategy_names 列表。
 
 {render_structured_output_example(
     title="结构化输出格式示例",
-    payload=STRATEGY_PLAN_EXAMPLE,
+    payload=GLOBAL_STRATEGY_PLAN_EXAMPLE,
+    empty_payload={"global_strategy_names": []},
+    empty_result_note="如果没有合适的全局策略，请保留 JSON 外壳并返回空列表。",
 )}
 
-课程摘要：
+课程 period 摘要：
 {period_brief_text}
 """.strip()
 

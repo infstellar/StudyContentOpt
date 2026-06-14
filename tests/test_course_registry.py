@@ -68,6 +68,44 @@ def test_registry_resolves_registered_material_without_name_fallback(tmp_path: P
         registry.resolve("courses_71998_99")
 
 
+def test_registry_preserves_material_registration_order_for_display_fallback(
+    tmp_path: Path,
+) -> None:
+    """注册表应保留人工登记顺序，供 viewer 在缺少课次 order 时稳定展示。"""
+
+    registry_path = tmp_path / "course_registry.json"
+    _write_registry(
+        registry_path,
+        {
+            "categories": {
+                "sample": {
+                    "name": "样例课程",
+                    "system_b_path": "sample",
+                    "materials": [
+                        {
+                            "material_key": "zeta_material",
+                            "artifact_path": "sample/zeta",
+                        },
+                        {
+                            "material_key": "alpha_material",
+                            "artifact_path": "sample/alpha",
+                        },
+                    ],
+                }
+            }
+        },
+    )
+
+    registry = CourseRegistry.load(registry_path)
+
+    materials = registry.iter_materials()
+    assert [material.material_key for material in materials] == [
+        "zeta_material",
+        "alpha_material",
+    ]
+    assert [material.registry_order for material in materials] == [0, 1]
+
+
 def test_registry_rejects_duplicate_material_keys(tmp_path: Path) -> None:
     """同一个 material_key 不得登记到多个课程分类。"""
 

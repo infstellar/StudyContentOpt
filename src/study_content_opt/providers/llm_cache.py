@@ -2058,6 +2058,8 @@ def _should_try_openai_streaming_structured_fallback(
         return True
     if "Structured Output response does not have a 'parsed' field" in error_text:
         return True
+    if "'str' object has no attribute 'output'" in error_text:
+        return True
     if "bad_response_body" in error_text:
         return True
     return False

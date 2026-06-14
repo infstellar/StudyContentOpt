@@ -20,6 +20,7 @@ from study_content_opt.system_a.graphs.assembly.nodes import (
     build_raw_material_explanation_layer,
     compose_fragments,
     execute_strategies,
+    insert_ppt_line_patches,
     orchestrate_strategies,
     render_artifacts,
 )
@@ -53,6 +54,7 @@ def build_assembly_subgraph(settings: AppSettings):
             ("orchestrate_strategies", bind_node(orchestrate_strategies, settings)),
             ("execute_strategies", bind_node(execute_strategies, settings)),
             ("compose_fragments", bind_node(compose_fragments, settings)),
+            ("insert_ppt_line_patches", bind_node(insert_ppt_line_patches, settings)),
             ("render_artifacts", bind_node(render_artifacts, settings)),
         ]
     )

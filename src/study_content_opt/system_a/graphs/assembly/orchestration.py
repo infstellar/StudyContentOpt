@@ -14,18 +14,25 @@ from loguru import logger
 from study_content_opt.config import AppSettings
 from study_content_opt.providers.llm import build_text_model
 from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
+from study_content_opt.providers.parallel import run_parallel
 from study_content_opt.system_a.graphs.assembly.context_builders import build_period_briefs
 from study_content_opt.system_a.graphs.assembly.models import (
     ContentCore,
+    PeriodBrief,
     StrategyExclusion,
     StrategyInclusion,
     StrategyPlan,
 )
 from study_content_opt.system_a.graphs.assembly.prompts import (
-    build_orchestration_prompt,
+    build_global_strategy_orchestration_prompt,
+    build_period_strategy_orchestration_prompt,
     render_period_brief,
 )
-from study_content_opt.system_a.graphs.assembly.schemas import LLMStrategyPlanResponse
+from study_content_opt.system_a.graphs.assembly.schemas import (
+    LLMGlobalStrategyPlanResponse,
+    LLMPeriodStrategyPlanResponse,
+    LLMStrategyPlanResponse,
+)
 from study_content_opt.system_a.graphs.assembly.strategies.registry import (
     MANDATORY_PERIOD_STRATEGY_NAMES,
     StrategyRegistry,
@@ -57,7 +64,7 @@ def _ensure_mandatory_period_strategies(
         strategy = registry.get(strategy_name)
         if strategy.input_scope != "single_period":
             continue
-        for period_id, strategy_names in period_strategy_map.items():
+        for strategy_names in period_strategy_map.values():
             if strategy_name in strategy_names:
                 strategy_names.remove(strategy_name)
             strategy_names.insert(0, strategy_name)
@@ -293,44 +300,67 @@ def plan_strategies_with_llm(
     registry: StrategyRegistry,
     settings: AppSettings,
 ) -> StrategyPlan:
-    """使用 LLM-A 生成策略编排计划。"""
+    """使用 LLM-A 逐 period 生成策略编排计划。
 
-    period_brief_text = "\n\n".join(
-        render_period_brief(item) for item in build_period_briefs(content_core)
-    ) or "无 period 摘要。"
+    作用：
+        将 single-period 策略例外判断拆成每个 period 独立调用，
+        并把 all-periods 策略判断拆成单独的全局调用。
+
+    关键输入输出：
+        输入为内容内核、策略注册表和应用配置；输出仍为下游兼容的 `StrategyPlan`。
+
+    调用场景：
+        `orchestrate_strategies()` 节点在普通策略执行前调用。
+    """
+
+    period_briefs = build_period_briefs(content_core)
+    period_brief_text = (
+        "\n\n".join(render_period_brief(item) for item in period_briefs)
+        or "无 period 摘要。"
+    )
+    default_strategy_catalog_text = registry.build_catalog_for_prompt(
+        input_scope="single_period",
+        automatic_assignment_enabled=True,
+    )
+    optional_strategy_catalog_text = registry.build_catalog_for_prompt(
+        input_scope="single_period",
+        automatic_assignment_enabled=False,
+    )
+    global_strategy_catalog_text = registry.build_catalog_for_prompt(
+        input_scope="all_periods",
+    )
     logger.info(
-        "Invoking LLM for strategy orchestration",
+        "Invoking LLM for split strategy orchestration",
         period_count=len(content_core.periods),
         chunk_count=len(content_core.chunks),
         strategy_count=len(registry.names()),
     )
-    prompt = build_orchestration_prompt(
-        period_brief_text=period_brief_text,
-        strategy_catalog_text=registry.build_catalog_for_prompt(
-            input_scope="single_period",
-            automatic_assignment_enabled=True,
-        ),
-        optional_strategy_catalog_text=registry.build_catalog_for_prompt(
-            input_scope="single_period",
-            automatic_assignment_enabled=False,
-        ),
-        global_strategy_catalog_text=registry.build_catalog_for_prompt(
-            input_scope="all_periods",
-        ),
+
+    period_responses = run_parallel(
+        tasks=[
+            lambda period_brief=period_brief: _invoke_period_strategy_orchestration(
+                period_brief=period_brief,
+                strategy_catalog_text=default_strategy_catalog_text,
+                optional_strategy_catalog_text=optional_strategy_catalog_text,
+                settings=settings,
+            )
+            for period_brief in period_briefs
+        ],
+        max_workers=settings.llm_max_parallel_calls,
     )
-    response = invoke_structured_output_with_cache(
+    global_response = _invoke_global_strategy_orchestration(
+        period_brief_text=period_brief_text,
+        global_strategy_catalog_text=global_strategy_catalog_text,
         settings=settings,
-        schema=LLMStrategyPlanResponse,
-        model_factory=build_text_model,
-        invoke_input=prompt,
-        operation_name="strategy_orchestration",
-        model_role="text",
-        cache_input_payload={
-            "prompt": prompt,
-        },
+    )
+
+    response = _merge_split_orchestration_responses(
+        period_briefs=period_briefs,
+        period_responses=period_responses,
+        global_response=global_response,
     )
     logger.info(
-        "Received LLM strategy orchestration response",
+        "Received split LLM strategy orchestration response",
         period_assignment_count=len(response.period_assignments),
         period_exclusion_count=len(response.period_exclusions),
         period_inclusion_count=len(response.period_inclusions),
@@ -340,4 +370,126 @@ def plan_strategies_with_llm(
         content_core=content_core,
         registry=registry,
         response=response,
+    )
+
+
+def _invoke_period_strategy_orchestration(
+    *,
+    period_brief: PeriodBrief,
+    strategy_catalog_text: str,
+    optional_strategy_catalog_text: str,
+    settings: AppSettings,
+) -> LLMPeriodStrategyPlanResponse:
+    """调用单个 period 的策略编排器。
+
+    作用：
+        为一个 period 生成默认策略排除项和 optional 策略启用项。
+
+    关键输入输出：
+        输入为当前 period brief、策略目录和配置；
+        输出为仅属于该 period 的结构化编排响应。
+
+    调用场景：
+        `plan_strategies_with_llm()` 通过 `run_parallel()` 并发调用。
+    """
+
+    period_id = period_brief.period.period_id
+    prompt = build_period_strategy_orchestration_prompt(
+        period_brief_text=render_period_brief(period_brief),
+        strategy_catalog_text=strategy_catalog_text,
+        optional_strategy_catalog_text=optional_strategy_catalog_text,
+    )
+    logger.info(
+        "Invoking LLM for period strategy orchestration",
+        period_id=period_id,
+    )
+    return invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMPeriodStrategyPlanResponse,
+        model_factory=build_text_model,
+        invoke_input=prompt,
+        operation_name="period_strategy_orchestration",
+        model_role="text",
+        cache_input_payload={
+            "period_id": period_id,
+            "prompt": prompt,
+        },
+    )
+
+
+def _invoke_global_strategy_orchestration(
+    *,
+    period_brief_text: str,
+    global_strategy_catalog_text: str,
+    settings: AppSettings,
+) -> LLMGlobalStrategyPlanResponse:
+    """调用整课级全局策略编排器。
+
+    作用：
+        只判断 all-periods 策略是否需要执行；没有全局策略目录时直接返回空结果。
+
+    关键输入输出：
+        输入为整课 period brief 文本、全局策略目录和配置；
+        输出为全局策略名列表的结构化响应。
+
+    调用场景：
+        `plan_strategies_with_llm()` 在 period 级编排完成后调用。
+    """
+
+    if not global_strategy_catalog_text.strip():
+        logger.info("Skipping global strategy orchestration because catalog is empty")
+        return LLMGlobalStrategyPlanResponse()
+
+    prompt = build_global_strategy_orchestration_prompt(
+        period_brief_text=period_brief_text,
+        global_strategy_catalog_text=global_strategy_catalog_text,
+    )
+    logger.info("Invoking LLM for global strategy orchestration")
+    return invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMGlobalStrategyPlanResponse,
+        model_factory=build_text_model,
+        invoke_input=prompt,
+        operation_name="global_strategy_orchestration",
+        model_role="text",
+        cache_input_payload={
+            "prompt": prompt,
+        },
+    )
+
+
+def _merge_split_orchestration_responses(
+    *,
+    period_briefs: list[PeriodBrief],
+    period_responses: list[LLMPeriodStrategyPlanResponse],
+    global_response: LLMGlobalStrategyPlanResponse,
+) -> LLMStrategyPlanResponse:
+    """合并拆分后的 period 级和全局编排响应。
+
+    作用：
+        只保留属于当前 period 的 period 级输出，再汇总成旧归一化函数可消费的结构。
+
+    关键输入输出：
+        输入为按 period 顺序排列的响应和全局响应；
+        输出为兼容 `normalize_strategy_plan()` 的响应对象。
+
+    调用场景：
+        `plan_strategies_with_llm()` 在并发调用完成后、执行归一化前调用。
+    """
+
+    period_exclusions = []
+    period_inclusions = []
+    for period_brief, response in zip(period_briefs, period_responses, strict=True):
+        period_id = period_brief.period.period_id
+        period_exclusions.extend(
+            item for item in response.period_exclusions if item.period_id.strip() == period_id
+        )
+        period_inclusions.extend(
+            item for item in response.period_inclusions if item.period_id.strip() == period_id
+        )
+
+    return LLMStrategyPlanResponse(
+        period_exclusions=period_exclusions,
+        period_inclusions=period_inclusions,
+        global_strategy_names=list(global_response.global_strategy_names),
     )

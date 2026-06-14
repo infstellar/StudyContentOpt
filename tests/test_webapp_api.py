@@ -15,8 +15,19 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from study_content_opt.config import AppSettings
-from study_content_opt.system_b.models import DrawingExplanationPayload, QuestionAnalysis
-from study_content_opt.system_b.models import LearnerProfile
+from study_content_opt.material_editing import (
+    LinePatchMatch,
+    LinePatchPayload,
+    LinePatchRequest,
+    LinePatchTarget,
+    MaterialLinePatchService,
+)
+from study_content_opt.system_a.graphs.assembly.models import LearningMaterial
+from study_content_opt.system_b.models import (
+    DrawingExplanationPayload,
+    LearnerProfile,
+    QuestionAnalysis,
+)
 from study_content_opt.system_b.service import LearnerProfileService
 from study_content_opt.system_b.storage import SystemBFileStorage
 from study_content_opt.webapp.main import create_webapp
@@ -39,6 +50,7 @@ def _write_sample_material(
     include_section_plan_and_adaptive_blocks: bool = False,
     include_section_source_range: bool = False,
     include_administrative_chunk: bool = False,
+    include_line_patch: bool = False,
 ) -> None:
     """写入一份最小学习材料样例。
 
@@ -371,6 +383,37 @@ def _write_sample_material(
             "course_category_name": "测试样例",
             "profile_scope_id": "course_category:sample",
         }
+    if include_line_patch:
+        base_material = LearningMaterial.model_validate(material_payload)
+        batch = MaterialLinePatchService().build_patch_batch(
+            material=base_material,
+            batch_id="viewer_ppt_batch_0001",
+            batch_sequence=1,
+            requests=[
+                LinePatchRequest(
+                    op="insert_after",
+                    target=LinePatchTarget(
+                        period_id="period_001",
+                        section_id="section_period_001_001",
+                        start_line=3,
+                        end_line=3,
+                    ),
+                    match=LinePatchMatch(text="测试正文。"),
+                    payload=LinePatchPayload(
+                        kind="markdown",
+                        content=(
+                            "![PPT 第 1 页](https://viewer.example.com/s1.png)\n\n"
+                            "*正文内 PPT 图示。*"
+                        ),
+                        slide_id="slide_0001",
+                    ),
+                )
+            ],
+        )
+        material_payload["line_patches"] = [
+            patch.model_dump(mode="json")
+            for patch in batch.patches
+        ]
     if include_course_overview:
         material_payload["course_overview"] = {
             "content": (
@@ -481,6 +524,36 @@ def _write_sample_material(
     )
 
 
+def _copy_sample_artifact(
+    project_root: Path,
+    *,
+    artifact_path: str,
+    title: str,
+) -> None:
+    """复制样例学习材料到指定 artifact 目录，并替换标题。
+
+    作用：
+        让材料列表测试能快速构造多个已注册材料，而不用重复维护完整
+        `learning_material.json` 结构。
+
+    关键输入输出：
+        输入为项目根目录、artifact 相对路径和标题；输出为写入磁盘的材料文件。
+
+    调用场景：
+        `/api/materials` 分组排序测试需要构造多课程、多课次材料时调用。
+    """
+
+    source_path = project_root / "artifacts" / "sample" / "sample_course" / "learning_material.json"
+    payload = json.loads(source_path.read_text(encoding="utf-8"))
+    payload["title"] = title
+    target_dir = project_root / "artifacts" / artifact_path
+    target_dir.mkdir(parents=True, exist_ok=True)
+    (target_dir / "learning_material.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
 def test_list_materials_returns_available_items(tmp_path: Path) -> None:
     """验证材料列表接口会返回临时产物目录中的样例材料。"""
 
@@ -498,6 +571,10 @@ def test_list_materials_returns_available_items(tmp_path: Path) -> None:
             "path_label": "artifacts/sample/sample_course",
             "period_count": 1,
             "section_count": 1,
+            "course_id": "sample",
+            "course_name": "测试样例",
+            "lesson_id": None,
+            "lesson_order": None,
         }
     ]
 
@@ -547,6 +624,116 @@ def test_list_materials_reloads_course_registry_after_file_changes(tmp_path: Pat
     ]
 
 
+def test_list_materials_returns_course_metadata_and_lesson_order(
+    tmp_path: Path,
+) -> None:
+    """材料列表接口应返回课程分组元数据，并按课次 order 稳定排序。"""
+
+    _write_sample_material(tmp_path)
+    artifact_titles = {
+        "71998/courses_71998_10": "旧序号第 10 讲",
+        "71998/courses_71998_2": "旧序号第 2 讲",
+        "71998/courses_71998_524638": "稳定 sub_id 课次",
+        "debug/zeta": "调试样例 Z",
+        "debug/alpha": "调试样例 A",
+    }
+    for artifact_path, title in artifact_titles.items():
+        _copy_sample_artifact(tmp_path, artifact_path=artifact_path, title=title)
+    registry_path = tmp_path / "courses" / "course_registry.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "categories": {
+                    "71998": {
+                        "name": "信号与系统",
+                        "system_b_path": "71998",
+                        "materials": [
+                            {
+                                "material_key": "courses_71998_10",
+                                "artifact_path": "71998/courses_71998_10",
+                            },
+                            {
+                                "material_key": "courses_71998_2",
+                                "artifact_path": "71998/courses_71998_2",
+                            },
+                            {
+                                "material_key": "courses_71998_524638",
+                                "artifact_path": "71998/courses_71998_524638",
+                            },
+                        ],
+                    },
+                    "debug-sample": {
+                        "name": "调试样例",
+                        "system_b_path": "debug-sample",
+                        "materials": [
+                            {
+                                "material_key": "zeta_material",
+                                "artifact_path": "debug/zeta",
+                            },
+                            {
+                                "material_key": "alpha_material",
+                                "artifact_path": "debug/alpha",
+                            },
+                        ],
+                    },
+                }
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    manifest_path = tmp_path / "courses" / "71998" / ".course_materials_manifest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "course_id": "71998",
+                "lessons": [
+                    {
+                        "order": 14,
+                        "sub_id": "524638",
+                        "title": "稳定 sub_id 课次",
+                        "video_name": "video",
+                        "files": [],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert [item["key"] for item in payload] == [
+        "courses_71998_2",
+        "courses_71998_10",
+        "courses_71998_524638",
+        "zeta_material",
+        "alpha_material",
+    ]
+    assert [
+        (
+            item["key"],
+            item["course_id"],
+            item["course_name"],
+            item["lesson_id"],
+            item["lesson_order"],
+        )
+        for item in payload
+    ] == [
+        ("courses_71998_2", "71998", "信号与系统", "2", 2),
+        ("courses_71998_10", "71998", "信号与系统", "10", 10),
+        ("courses_71998_524638", "71998", "信号与系统", "524638", 14),
+        ("zeta_material", "debug-sample", "调试样例", None, None),
+        ("alpha_material", "debug-sample", "调试样例", None, None),
+    ]
+
+
 def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
     """验证材料详情接口会返回按阅读视图组织好的 DTO。"""
 
@@ -591,6 +778,24 @@ def test_get_viewer_material_builds_viewer_friendly_dto(tmp_path: Path) -> None:
         "explanation"
     ] == "这里是在给“自由度”一个学生可理解的入口解释。"
     assert payload["periods"][0]["interactive_blocks"] == []
+
+
+def test_get_viewer_material_applies_line_patches_to_section_content(
+    tmp_path: Path,
+) -> None:
+    """viewer section 正文应返回 line patch 投影后的 Markdown。"""
+
+    _write_sample_material(tmp_path, include_line_patch=True)
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    section = response.json()["periods"][0]["sections"][0]
+    assert "![PPT 第 1 页](https://viewer.example.com/s1.png)" in section["content"]
+    assert "*正文内 PPT 图示。*" in section["content"]
+    assert "![PPT 第 1 页](https://viewer.example.com/s1.png)" in section["content_with_cite"]
+    assert "测试正文。[cite:F0001]" in section["content_with_cite"]
 
 
 def test_get_viewer_material_rejects_registered_material_without_course_scope(

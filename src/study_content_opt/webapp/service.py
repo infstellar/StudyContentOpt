@@ -19,9 +19,14 @@ from fastapi import HTTPException, status
 
 from study_content_opt.config import AppSettings
 from study_content_opt.course_registry import (
-    CourseRegistry,
+    CourseMaterialRegistration,
     CourseRegistryError,
     load_project_course_registry,
+)
+from study_content_opt.material_editing import MaterialLinePatchService
+from study_content_opt.material_editing.line_snapshot import (
+    render_lines,
+    split_lines_preserving_empty,
 )
 from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
     sanitize_markdown_text,
@@ -36,10 +41,10 @@ from study_content_opt.system_a.graphs.assembly.models import (
 from study_content_opt.system_b.service import compute_material_fingerprint
 from study_content_opt.webapp.models import (
     InteractionContext,
+    ViewerAdaptivePeriodBlock,
     ViewerAuxiliaryEntry,
     ViewerAuxiliarySidebar,
     ViewerAuxiliarySubtitleItem,
-    ViewerAdaptivePeriodBlock,
     ViewerCitationSlideSource,
     ViewerCitationSource,
     ViewerCitationSpan,
@@ -68,6 +73,22 @@ _CITATION_CATEGORY_LABELS = {
     "raw_material_restatement": "原文",
     "quiz": "练习",
 }
+_TRAILING_CITE_PATTERN = re.compile(r"\s*\[cite:[^\]]+\]\s*[。！？!?.,，；;：:、]*\s*$")
+_COURSE_MATERIAL_KEY_PATTERN = re.compile(r"^courses_(?P<course_id>[^_]+)_(?P<lesson_id>.+)$")
+
+
+def _strip_trailing_cite_marker(value: str) -> str:
+    """去掉行尾 cite 标记后返回可与无 cite 正文匹配的文本。
+
+    作用：
+        line patch 的 match 基于无 cite 正文，而 viewer 的 `content_with_cite`
+        行尾可能带 `[cite:...]`，这里用于把二者对齐。
+
+    调用场景：
+        viewer 构造 patched `content_with_cite` 时校验插入锚点。
+    """
+
+    return _TRAILING_CITE_PATTERN.sub("", value).strip()
 
 
 def _resolve_citation_category_label(fragment: StrategyFragment) -> str | None:
@@ -139,14 +160,15 @@ class ArtifactMaterialService:
             并返回适合前端列表页展示的轻量摘要。
 
         关键输入输出：
-            无显式输入；输出为按 key 排序的材料摘要列表。
+            无显式输入；输出为按课程分组和课次顺序排序的材料摘要列表。
 
         调用场景：
             材料列表接口调用。
         """
 
         self._reload_course_registry_if_changed()
-        summaries: list[ViewerMaterialSummary] = []
+        sortable_summaries: list[tuple[tuple[str, int, int, str], ViewerMaterialSummary]] = []
+        manifest_order_cache: dict[str, dict[str, int]] = {}
         for registration in self.course_registry.iter_materials():
             material_path = self._material_json_path_from_artifact_path(
                 registration.artifact_path
@@ -160,16 +182,109 @@ class ArtifactMaterialService:
                 path_label = material_path.parent.relative_to(self.project_root).as_posix()
             except ValueError:
                 path_label = registration.artifact_path
-            summaries.append(
-                ViewerMaterialSummary(
+            lesson_id, lesson_order = self._resolve_material_lesson_metadata(
+                registration=registration,
+                manifest_order_cache=manifest_order_cache,
+            )
+            course_id = registration.scope.course_category
+            course_name = registration.scope.course_category_name or course_id
+            summary = ViewerMaterialSummary(
                     key=registration.material_key,
                     title=learning_material.title,
                     path_label=path_label,
                     period_count=len(learning_material.content_core.periods),
                     section_count=len(learning_material.sections),
+                    course_id=course_id,
+                    course_name=course_name,
+                    lesson_id=lesson_id,
+                    lesson_order=lesson_order,
+            )
+            sortable_summaries.append(
+                (
+                    (
+                        course_id,
+                        lesson_order if lesson_order is not None else 1_000_000_000,
+                        registration.registry_order,
+                        registration.material_key,
+                    ),
+                    summary,
                 )
             )
-        return summaries
+        return [summary for _, summary in sorted(sortable_summaries, key=lambda item: item[0])]
+
+    def _resolve_material_lesson_metadata(
+        self,
+        *,
+        registration: CourseMaterialRegistration,
+        manifest_order_cache: dict[str, dict[str, int]],
+    ) -> tuple[str | None, int | None]:
+        """解析材料摘要中的课次身份和展示顺序。
+
+        作用：
+            把 registry 身份、本地课程 manifest 和旧序号 key 统一转换为 viewer
+            列表可消费的 `lesson_id` 与 `lesson_order`。
+
+        关键输入输出：
+            输入为单个注册材料和 course_id 到 manifest 映射的缓存；输出为可为空的
+            课次 id 与课次展示顺序。
+
+        调用场景：
+            `list_materials()` 构造轻量材料摘要时调用。
+        """
+
+        course_id = registration.scope.course_category
+        match = _COURSE_MATERIAL_KEY_PATTERN.fullmatch(registration.material_key)
+        if match is None or match.group("course_id") != course_id:
+            return None, None
+        lesson_id = match.group("lesson_id")
+        manifest_order_by_sub_id = manifest_order_cache.setdefault(
+            course_id,
+            self._load_course_manifest_order_lookup(course_id),
+        )
+        if lesson_id in manifest_order_by_sub_id:
+            return lesson_id, manifest_order_by_sub_id[lesson_id]
+        if lesson_id.isdigit():
+            return lesson_id, int(lesson_id)
+        return lesson_id, None
+
+    def _load_course_manifest_order_lookup(self, course_id: str) -> dict[str, int]:
+        """读取本地课程 manifest 中的 `sub_id -> order` 映射。
+
+        作用：
+            为稳定 `sub_id` 材料提供当前成功下载集合中的展示顺序。
+
+        关键输入输出：
+            输入为课程 id；输出为 `sub_id` 到整数 order 的映射。manifest 缺失、
+            JSON 异常或单条记录不完整时返回可用部分或空映射。
+
+        调用场景：
+            `list_materials()` 解析课程材料摘要顺序时按课程懒加载调用。
+        """
+
+        manifest_path = (
+            self.project_root / "courses" / course_id / ".course_materials_manifest.json"
+        )
+        if not manifest_path.is_file():
+            return {}
+        try:
+            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return {}
+        lessons = payload.get("lessons") if isinstance(payload, dict) else None
+        if not isinstance(lessons, list):
+            return {}
+        order_by_sub_id: dict[str, int] = {}
+        for lesson in lessons:
+            if not isinstance(lesson, dict):
+                continue
+            sub_id = str(lesson.get("sub_id") or "").strip()
+            try:
+                order = int(lesson.get("order"))
+            except (TypeError, ValueError):
+                continue
+            if sub_id:
+                order_by_sub_id[sub_id] = order
+        return order_by_sub_id
 
     def load_viewer_material(self, material_key: str) -> ViewerMaterial:
         """读取单个材料并转换为 viewer DTO。
@@ -199,6 +314,12 @@ class ArtifactMaterialService:
         }
         explanation_lookup = self._build_raw_material_explanation_lookup(learning_material)
         slide_image_lookup = self._build_citation_slide_image_lookup(learning_material)
+        projected_content_lookup = self._build_projected_section_content_lookup(
+            learning_material
+        )
+        projected_content_with_cite_lookup = (
+            self._build_projected_section_content_with_cite_lookup(learning_material)
+        )
         sections_by_period_id = self._group_sections_by_period(learning_material)
         section_plan_lookup = self._build_section_plan_lookup(learning_material)
         adaptive_blocks_by_period_id = self._group_adaptive_blocks_by_period(learning_material)
@@ -217,6 +338,8 @@ class ArtifactMaterialService:
                 fragment_lookup=fragment_lookup,
                 explanation_lookup=explanation_lookup,
                 slide_image_lookup=slide_image_lookup,
+                projected_content_lookup=projected_content_lookup,
+                projected_content_with_cite_lookup=projected_content_with_cite_lookup,
             )
             for section in learning_material.sections
             if section.placement == "before_all"
@@ -228,6 +351,8 @@ class ArtifactMaterialService:
                 fragment_lookup=fragment_lookup,
                 explanation_lookup=explanation_lookup,
                 slide_image_lookup=slide_image_lookup,
+                projected_content_lookup=projected_content_lookup,
+                projected_content_with_cite_lookup=projected_content_with_cite_lookup,
             )
             for section in learning_material.sections
             if section.placement == "after_all"
@@ -253,6 +378,8 @@ class ArtifactMaterialService:
                         fragment_lookup=fragment_lookup,
                         explanation_lookup=explanation_lookup,
                         slide_image_lookup=slide_image_lookup,
+                        projected_content_lookup=projected_content_lookup,
+                        projected_content_with_cite_lookup=projected_content_with_cite_lookup,
                     )
                     for section in sections_by_period_id.get(period.period_id, [])
                 ],
@@ -427,7 +554,10 @@ class ArtifactMaterialService:
         if "course_scope" not in raw_material:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"learning_material.json for {material_key} is missing course_scope; run migration.",
+                detail=(
+                    f"learning_material.json for {material_key} is missing "
+                    "course_scope; run migration."
+                ),
             )
         try:
             return self.course_registry.validate_course_scope(
@@ -449,6 +579,88 @@ class ArtifactMaterialService:
                 continue
             grouped.setdefault(section.period_id, []).append(section)
         return grouped
+
+    def _build_projected_section_content_lookup(
+        self,
+        learning_material: LearningMaterial,
+    ) -> dict[str, str]:
+        """构造应用 line patches 后的 section 正文查找表。
+
+        作用：
+            让 viewer 返回和 Markdown artifact 一致的 patched 正文流，
+            同时保持 `learning_material.json` 中原始 section content 不被就地修改。
+
+        关键输入输出：
+            输入为学习材料；输出为 `section_id -> patched content` 字典。
+
+        调用场景：
+            `load_viewer_material()` 构造 section DTO 前调用。
+        """
+
+        if not learning_material.line_patches:
+            return {}
+        projection = MaterialLinePatchService().rebuild_latest_projection(learning_material)
+        return {section.section_id: section.content for section in projection.sections}
+
+    def _build_projected_section_content_with_cite_lookup(
+        self,
+        learning_material: LearningMaterial,
+    ) -> dict[str, str]:
+        """构造应用插入型 line patches 后的带 cite 正文查找表。
+
+        作用：
+            让 viewer 在显示 PPT Markdown 插入内容的同时，尽量保留原有 inline cite token。
+            这里只处理 `insert_before` / `insert_after`，因为 PPT 插入第一版不改写正文行。
+
+        关键输入输出：
+            输入为学习材料；输出为 `section_id -> patched content_with_cite`。
+
+        调用场景：
+            `_build_viewer_section()` 构造 `content_with_cite` 前调用。
+        """
+
+        if not learning_material.line_patches:
+            return {}
+        content_with_cite_by_section_id = {
+            section.section_id: section.content_with_cite
+            for section in learning_material.sections
+            if section.content_with_cite
+        }
+        if not content_with_cite_by_section_id:
+            return {}
+
+        working_lines_by_section_id = {
+            section_id: split_lines_preserving_empty(content)
+            for section_id, content in content_with_cite_by_section_id.items()
+        }
+        patched_section_ids: set[str] = set()
+        for patch in sorted(
+            learning_material.line_patches,
+            key=lambda item: (item.batch_sequence, item.patch_sequence),
+        ):
+            if patch.op not in {"insert_before", "insert_after"}:
+                continue
+            lines = working_lines_by_section_id.get(patch.target.section_id)
+            if lines is None:
+                continue
+            start_idx = patch.target.start_line - 1
+            end_idx = patch.target.end_line - 1
+            if start_idx >= len(lines) or end_idx >= len(lines):
+                continue
+            current_text = render_lines(lines[start_idx : end_idx + 1])
+            if _strip_trailing_cite_marker(current_text) != (patch.match.text or ""):
+                continue
+            payload_lines = split_lines_preserving_empty(patch.payload.content or "")
+            if patch.op == "insert_before":
+                lines[start_idx:start_idx] = payload_lines
+            else:
+                lines[end_idx + 1 : end_idx + 1] = payload_lines
+            patched_section_ids.add(patch.target.section_id)
+        return {
+            section_id: render_lines(lines)
+            for section_id, lines in working_lines_by_section_id.items()
+            if section_id in patched_section_ids
+        }
 
     def _build_section_plan_lookup(
         self,
@@ -521,7 +733,8 @@ class ArtifactMaterialService:
             period.period_id: period.title for period in learning_material.content_core.periods
         }
         period_order_lookup = {
-            period.period_id: index for index, period in enumerate(learning_material.content_core.periods)
+            period.period_id: index
+            for index, period in enumerate(learning_material.content_core.periods)
         }
         administrative_items: list[ViewerAuxiliarySubtitleItem] = []
         seen_subtitle_ids: set[str] = set()
@@ -594,6 +807,8 @@ class ArtifactMaterialService:
         fragment_lookup: dict[str, StrategyFragment],
         explanation_lookup: dict[str, RawMaterialPeriodExplanation],
         slide_image_lookup: dict[tuple[str, str], str | None],
+        projected_content_lookup: dict[str, str],
+        projected_content_with_cite_lookup: dict[str, str],
     ) -> ViewerSection:
         """把原始 section 转换为 viewer section。
 
@@ -613,10 +828,15 @@ class ArtifactMaterialService:
             if section.source_tag == "raw_material_restatement"
             else "markdown_default"
         )
-        sanitized_content = sanitize_markdown_text(section.content)
+        source_content = projected_content_lookup.get(section.section_id, section.content)
+        sanitized_content = sanitize_markdown_text(source_content)
+        source_content_with_cite = projected_content_with_cite_lookup.get(
+            section.section_id,
+            None if section.section_id in projected_content_lookup else section.content_with_cite,
+        )
         sanitized_content_with_cite = (
-            sanitize_markdown_text(section.content_with_cite)
-            if section.content_with_cite is not None
+            sanitize_markdown_text(source_content_with_cite)
+            if source_content_with_cite is not None
             else None
         )
         citation_sources = []

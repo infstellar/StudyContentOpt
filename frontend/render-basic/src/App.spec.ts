@@ -643,6 +643,10 @@ describe("App slide rendering", () => {
         path_label: "artifacts/sample-course",
         period_count: 1,
         section_count: 0,
+        course_id: "sample",
+        course_name: "测试样例",
+        lesson_id: null,
+        lesson_order: null,
       },
     ]);
     fetchViewerMaterialMock.mockResolvedValue(buildViewerMaterial());
@@ -750,6 +754,100 @@ describe("App slide rendering", () => {
     expect(previewText.exists()).toBe(true);
     expect(previewText.html()).toContain("x^2 + y^2");
     expect(previewText.html()).toBe(sidebarText.html());
+  });
+
+  it("会按课程分组折叠材料，并在切换材料时展开所属课程", async () => {
+    fetchMaterialSummariesMock.mockResolvedValueOnce([
+      {
+        key: "courses_71998_2",
+        title: "信号第 2 讲",
+        path_label: "artifacts/71998/courses_71998_2",
+        period_count: 1,
+        section_count: 1,
+        course_id: "71998",
+        course_name: "信号与系统",
+        lesson_id: "2",
+        lesson_order: 2,
+      },
+      {
+        key: "courses_71998_10",
+        title: "信号第 10 讲",
+        path_label: "artifacts/71998/courses_71998_10",
+        period_count: 1,
+        section_count: 1,
+        course_id: "71998",
+        course_name: "信号与系统",
+        lesson_id: "10",
+        lesson_order: 10,
+      },
+      {
+        key: "zeta_material",
+        title: "调试材料",
+        path_label: "artifacts/debug/zeta",
+        period_count: 1,
+        section_count: 1,
+        course_id: "debug-sample",
+        course_name: "调试样例",
+        lesson_id: null,
+        lesson_order: null,
+      },
+    ]);
+    fetchViewerMaterialMock.mockImplementation(async (materialKey: string) => ({
+      ...buildViewerMaterial(),
+      material_key: materialKey,
+      title: materialKey,
+    }));
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    const groups = wrapper.findAll("[data-testid='material-course-group']");
+    expect(groups).toHaveLength(2);
+    expect(groups[0].text()).toContain("信号与系统");
+    expect(groups[0].text()).toContain("71998");
+    expect(groups[0].text()).toContain("2 个材料");
+    expect(groups[1].text()).toContain("调试样例");
+    expect(groups[1].text()).toContain("debug-sample");
+    expect(groups[0].text().indexOf("02")).toBeLessThan(groups[0].text().indexOf("10"));
+
+    await wrapper.get("[data-testid='material-course-toggle-debug-sample']").trigger("click");
+    await flushPromises();
+    expect(wrapper.find("[data-testid='material-button-zeta_material']").exists()).toBe(false);
+
+    await wrapper.get("[data-testid='material-button-courses_71998_10']").trigger("click");
+    await flushPromises();
+    expect(fetchViewerMaterialMock).toHaveBeenLastCalledWith("courses_71998_10");
+    expect(wrapper.get("[data-testid='material-button-courses_71998_10']").classes()).toContain(
+      "active"
+    );
+  });
+
+  it("lesson order 为空时只显示 path label，不显示未排序标签", async () => {
+    fetchMaterialSummariesMock.mockResolvedValueOnce([
+      {
+        key: "zeta_material",
+        title: "调试材料",
+        path_label: "artifacts/debug/zeta",
+        period_count: 1,
+        section_count: 1,
+        course_id: "debug-sample",
+        course_name: "调试样例",
+        lesson_id: null,
+        lesson_order: null,
+      },
+    ]);
+    fetchViewerMaterialMock.mockImplementation(async (materialKey: string) => ({
+      ...buildViewerMaterial(),
+      material_key: materialKey,
+    }));
+    const wrapper = mount(App);
+
+    await flushPromises();
+
+    const materialButton = wrapper.get("[data-testid='material-button-zeta_material']");
+    expect(materialButton.text()).toContain("artifacts/debug/zeta");
+    expect(materialButton.text()).toContain("1 periods");
+    expect(materialButton.text()).not.toContain("未排序");
   });
 
   it("会在 cite 里的 PPT 图片点击后打开与右侧栏相同的预览弹层", async () => {

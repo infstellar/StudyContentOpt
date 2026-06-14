@@ -13,6 +13,10 @@ export interface ViewerMaterialSummary {
   path_label: string;
   period_count: number;
   section_count: number;
+  course_id: string;
+  course_name: string;
+  lesson_id?: string | null;
+  lesson_order?: number | null;
 }
 
 export interface InteractionContext {

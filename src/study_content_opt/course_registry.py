@@ -11,11 +11,10 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, field_validator
 
 
 class CourseRegistryError(ValueError):
@@ -78,7 +77,8 @@ class CourseMaterialRegistration(BaseModel):
 
     核心字段含义：
         `material_key` 是业务身份；`artifact_path` 是 `artifacts` 下的相对目录；
-        `system_b_path` 是 `artifacts/system_b` 下的相对目录；`scope` 是课程分类作用域。
+        `system_b_path` 是 `artifacts/system_b` 下的相对目录；`scope` 是课程分类作用域；
+        `registry_order` 是材料在注册表中的人工登记顺序，用于缺少课次排序时稳定展示。
 
     调用场景：
         System A 解析默认输出目录、viewer 读取材料、System B 定位课程分片时使用。
@@ -88,6 +88,7 @@ class CourseMaterialRegistration(BaseModel):
     artifact_path: str
     system_b_path: str
     scope: CourseScope
+    registry_order: int
 
     @field_validator("material_key")
     @classmethod
@@ -144,6 +145,7 @@ class CourseRegistry:
 
         materials_by_key: dict[str, CourseMaterialRegistration] = {}
         artifact_paths: dict[str, str] = {}
+        next_registry_order = 0
         for category, raw_config in categories.items():
             category_id = str(category).strip()
             if not category_id:
@@ -194,7 +196,9 @@ class CourseRegistry:
                     artifact_path=artifact_path,
                     system_b_path=system_b_path,
                     scope=scope,
+                    registry_order=next_registry_order,
                 )
+                next_registry_order += 1
         return cls(materials_by_key)
 
     def resolve(self, material_key: str) -> CourseScope:
@@ -235,9 +239,12 @@ class CourseRegistry:
         return system_b_path
 
     def iter_materials(self) -> list[CourseMaterialRegistration]:
-        """按 material_key 排序列出全部材料注册信息。"""
+        """按注册表人工登记顺序列出全部材料注册信息。"""
 
-        return [self._materials_by_key[key] for key in sorted(self._materials_by_key)]
+        return sorted(
+            self._materials_by_key.values(),
+            key=lambda registration: (registration.registry_order, registration.material_key),
+        )
 
     def iter_system_b_paths(self) -> list[str]:
         """列出已登记的 System B 课程存储相对路径。"""

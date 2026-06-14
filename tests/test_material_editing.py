@@ -98,7 +98,7 @@ def test_line_snapshot_preserves_empty_lines_and_numbers() -> None:
 
 
 def test_patch_batch_applies_insert_replace_and_delete_without_mutating_source() -> None:
-    """批次应支持插入、替换和删除，并保持原始正文不变。"""
+    """批次应基于同一 base snapshot 支持插入、替换和删除。"""
 
     service = MaterialLinePatchService()
     material = _build_material("A\nB\nC\nD")
@@ -109,8 +109,8 @@ def test_patch_batch_applies_insert_replace_and_delete_without_mutating_source()
         batch_sequence=1,
         requests=[
             _request(op="insert_after", start_line=1, end_line=1, match_text="A", content="A.5"),
-            _request(op="replace_line", start_line=3, end_line=3, match_text="B", content="B2"),
-            _request(op="delete_range", start_line=4, end_line=4, match_text="C"),
+            _request(op="replace_line", start_line=2, end_line=2, match_text="B", content="B2"),
+            _request(op="delete_range", start_line=3, end_line=3, match_text="C"),
         ],
     )
 
@@ -120,6 +120,44 @@ def test_patch_batch_applies_insert_replace_and_delete_without_mutating_source()
     assert projection.sections[0].content == "A\nA.5\nB2\nD"
     assert updated_material.sections[0].content == "A\nB\nC\nD"
     assert len(updated_material.line_patches) == 3
+
+
+def test_patch_batch_uses_base_snapshot_coordinates_for_multiple_inserts() -> None:
+    """同一批次内的多个插入应全部以 base snapshot 行号定位。"""
+
+    service = MaterialLinePatchService()
+    material = _build_material("A\nB\nC\nD")
+    batch = service.build_patch_batch(
+        material=material,
+        requests=[
+            _request(op="insert_after", start_line=2, end_line=2, match_text="B", content="B.5"),
+            _request(op="insert_after", start_line=4, end_line=4, match_text="D", content="D.5"),
+        ],
+    )
+
+    _updated_material, projection = service.apply_patch_batch(material, batch)
+
+    assert projection.sections[0].content == "A\nB\nB.5\nC\nD\nD.5"
+
+
+def test_patch_batch_preserves_insert_order_around_same_base_line() -> None:
+    """同一 base 行前后的多个插入应按 patch_sequence 稳定排序。"""
+
+    service = MaterialLinePatchService()
+    material = _build_material("A\nB")
+    batch = service.build_patch_batch(
+        material=material,
+        requests=[
+            _request(op="insert_before", start_line=2, end_line=2, match_text="B", content="before-1"),
+            _request(op="insert_before", start_line=2, end_line=2, match_text="B", content="before-2"),
+            _request(op="insert_after", start_line=2, end_line=2, match_text="B", content="after-1"),
+            _request(op="insert_after", start_line=2, end_line=2, match_text="B", content="after-2"),
+        ],
+    )
+
+    _updated_material, projection = service.apply_patch_batch(material, batch)
+
+    assert projection.sections[0].content == "A\nbefore-1\nbefore-2\nB\nafter-1\nafter-2"
 
 
 def test_patch_conflict_rejects_entire_batch() -> None:
@@ -140,6 +178,44 @@ def test_patch_conflict_rejects_entire_batch() -> None:
 
     assert material.line_patches == []
     assert service.build_latest_projection(material).sections[0].content == "A\nB"
+
+
+def test_patch_batch_rejects_overlapping_destructive_ranges() -> None:
+    """同一批次内重叠的替换或删除区间应整批拒绝。"""
+
+    service = MaterialLinePatchService()
+    material = _build_material("A\nB\nC")
+    batch = service.build_patch_batch(
+        material=material,
+        requests=[
+            _request(op="replace_range", start_line=1, end_line=2, match_text="A\nB", content="AB"),
+            _request(op="delete_range", start_line=2, end_line=3, match_text="B\nC"),
+        ],
+    )
+
+    with pytest.raises(MaterialLinePatchConflictError):
+        service.apply_patch_batch(material, batch)
+
+    assert service.build_latest_projection(material).sections[0].content == "A\nB\nC"
+
+
+def test_patch_batch_rejects_insert_into_deleted_range() -> None:
+    """同一批次不得在被删除的 base 行前后插入内容。"""
+
+    service = MaterialLinePatchService()
+    material = _build_material("A\nB\nC")
+    batch = service.build_patch_batch(
+        material=material,
+        requests=[
+            _request(op="delete_range", start_line=2, end_line=2, match_text="B"),
+            _request(op="insert_after", start_line=2, end_line=2, match_text="B", content="B.5"),
+        ],
+    )
+
+    with pytest.raises(MaterialLinePatchConflictError):
+        service.apply_patch_batch(material, batch)
+
+    assert service.build_latest_projection(material).sections[0].content == "A\nB\nC"
 
 
 def test_outdated_base_version_is_rejected() -> None:
@@ -172,14 +248,15 @@ def test_outdated_base_version_is_rejected() -> None:
 
 
 def test_projection_rebuilds_from_persisted_patch_log() -> None:
-    """重新加载材料后应能从 line_patches 重建 latest projection。"""
+    """重新加载材料后应按 base snapshot batch 语义重建 latest projection。"""
 
     service = MaterialLinePatchService()
     material = _build_material("A\nB")
     batch = service.build_patch_batch(
         material=material,
         requests=[
-            _request(op="insert_after", start_line=1, end_line=1, match_text="A", content="A.5")
+            _request(op="insert_after", start_line=1, end_line=1, match_text="A", content="A.5"),
+            _request(op="insert_after", start_line=2, end_line=2, match_text="B", content="B.5"),
         ],
     )
     updated_material, projection = service.apply_patch_batch(material, batch)
@@ -190,7 +267,7 @@ def test_projection_rebuilds_from_persisted_patch_log() -> None:
     rebuilt_projection = MaterialLinePatchService().rebuild_latest_projection(reloaded_material)
 
     assert rebuilt_projection.version == projection.version
-    assert rebuilt_projection.sections[0].content == "A\nA.5\nB"
+    assert rebuilt_projection.sections[0].content == "A\nA.5\nB\nB.5"
 
 
 def test_historical_learning_material_without_line_patches_loads() -> None:

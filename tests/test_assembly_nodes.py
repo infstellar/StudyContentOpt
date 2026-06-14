@@ -29,9 +29,18 @@ from study_content_opt.domain.models import (
     SlideVisualContentType,
     SubtitleUnit,
 )
+from study_content_opt.material_editing import (
+    LinePatchMatch,
+    LinePatchPayload,
+    LinePatchRecord,
+    LinePatchRequest,
+    LinePatchTarget,
+    MaterialLinePatchService,
+)
 from study_content_opt.prompts.structured_output_examples import (
     STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER,
 )
+from study_content_opt.system_a.graphs.assembly import orchestration as assembly_orchestration
 from study_content_opt.system_a.graphs.assembly.composition import (
     CompositionFailureError,
     build_mechanical_sections,
@@ -70,13 +79,15 @@ from study_content_opt.system_a.graphs.assembly.nodes import (
     build_raw_material_explanation_layer,
     compose_fragments,
     execute_strategies,
+    insert_ppt_line_patches,
     render_artifacts,
 )
 from study_content_opt.system_a.graphs.assembly.orchestration import normalize_strategy_plan
 from study_content_opt.system_a.graphs.assembly.prompts import (
     build_faq_strategy_execution_prompt,
-    build_orchestration_prompt,
+    build_global_strategy_orchestration_prompt,
     build_period_section_planning_prompt,
+    build_period_strategy_orchestration_prompt,
     build_period_summary_prompt,
     build_quiz_strategy_execution_prompt,
     build_raw_material_explanation_prompt,
@@ -88,10 +99,13 @@ from study_content_opt.system_a.graphs.assembly.prompts import (
 from study_content_opt.system_a.graphs.assembly.schemas import (
     LLMComposedSectionResponse,
     LLMFAQStrategyFragmentResponse,
+    LLMGlobalStrategyPlanResponse,
     LLMPeriodSectionPlanResponse,
     LLMPeriodStrategyExclusion,
     LLMPeriodStrategyInclusion,
+    LLMPeriodStrategyPlanResponse,
     LLMPeriodSummaryResponse,
+    LLMPPTLineInsertionResponse,
     LLMRawMaterialSubtitleExplanationResponse,
     LLMStrategyFragmentResponse,
     LLMStrategyPlanResponse,
@@ -930,6 +944,149 @@ def test_normalize_strategy_plan_skips_manual_only_auto_assignment_disabled_stra
 
     assert "manual_only_strategy" not in plan.period_strategy_map["period_001"]
     assert "manual_only_strategy" not in plan.period_strategy_map["period_002"]
+
+
+def test_plan_strategies_with_llm_invokes_period_orchestration_in_parallel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """策略编排应逐 period 调用专用 operation，并沿用现有 LLM 并发配置。"""
+
+    period_calls: list[dict[str, object]] = []
+    parallel_call: dict[str, object] = {}
+
+    def _fake_run_parallel(*, tasks, max_workers):
+        """记录并发参数，并按输入顺序同步执行任务。"""
+
+        parallel_call["task_count"] = len(tasks)
+        parallel_call["max_workers"] = max_workers
+        return [task() for task in tasks]
+
+    def _fake_invoke(**kwargs):
+        """按 operation 返回 period 级编排响应。"""
+
+        period_id = kwargs["cache_input_payload"]["period_id"]
+        period_calls.append(
+            {
+                "operation_name": kwargs["operation_name"],
+                "schema": kwargs["schema"],
+                "cache_input_payload": kwargs["cache_input_payload"],
+            }
+        )
+        assert kwargs["operation_name"] == "period_strategy_orchestration"
+        assert kwargs["schema"] is LLMPeriodStrategyPlanResponse
+        exclusions = [
+            LLMPeriodStrategyExclusion(
+                period_id=period_id,
+                strategy_name="quiz",
+                reason="该段不适合出题。",
+            )
+        ]
+        if period_id == "period_001":
+            exclusions.append(
+                LLMPeriodStrategyExclusion(
+                    period_id="period_002",
+                    strategy_name="multi_perspective",
+                    reason="跨 period 输出不应生效。",
+                )
+            )
+        return LLMPeriodStrategyPlanResponse(
+            period_exclusions=exclusions,
+            period_inclusions=[],
+        )
+
+    monkeypatch.setattr(assembly_orchestration, "run_parallel", _fake_run_parallel)
+    monkeypatch.setattr(
+        assembly_orchestration,
+        "invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    plan = assembly_orchestration.plan_strategies_with_llm(
+        content_core=ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+        registry=build_default_strategy_registry(AppSettings(llm_model="test-model")),
+        settings=AppSettings(
+            llm_model="test-model",
+            llm_cache_enabled=False,
+            llm_max_parallel_calls=3,
+        ),
+    )
+
+    assert parallel_call == {"task_count": 2, "max_workers": 3}
+    assert [call["operation_name"] for call in period_calls] == [
+        "period_strategy_orchestration",
+        "period_strategy_orchestration",
+    ]
+    assert [call["cache_input_payload"]["period_id"] for call in period_calls] == [
+        "period_001",
+        "period_002",
+    ]
+    assert "quiz" not in plan.period_strategy_map["period_001"]
+    assert "quiz" not in plan.period_strategy_map["period_002"]
+    assert "multi_perspective" in plan.period_strategy_map["period_002"]
+
+
+def test_plan_strategies_with_llm_uses_global_orchestration_for_all_periods(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """all_periods 策略应由独立全局 operation 判断，并跳过旧 operation。"""
+
+    period_strategy = _StaticStrategy(name="statement", output_placement="within_period")
+    global_strategy = _StaticStrategy(name="overview", output_placement="before_all")
+    global_strategy.input_scope = "all_periods"
+    registry = StrategyRegistry([period_strategy, global_strategy])
+    operation_names: list[str] = []
+
+    def _fake_run_parallel(*, tasks, max_workers):
+        """按输入顺序同步执行 period 编排任务。"""
+
+        return [task() for task in tasks]
+
+    def _fake_invoke(**kwargs):
+        """根据 operation 返回对应 schema 响应。"""
+
+        operation_names.append(kwargs["operation_name"])
+        if kwargs["operation_name"] == "period_strategy_orchestration":
+            assert kwargs["schema"] is LLMPeriodStrategyPlanResponse
+            return LLMPeriodStrategyPlanResponse()
+        if kwargs["operation_name"] == "global_strategy_orchestration":
+            assert kwargs["schema"] is LLMGlobalStrategyPlanResponse
+            return LLMGlobalStrategyPlanResponse(global_strategy_names=["overview"])
+        raise AssertionError(f"unexpected operation: {kwargs['operation_name']}")
+
+    monkeypatch.setattr(assembly_orchestration, "run_parallel", _fake_run_parallel)
+    monkeypatch.setattr(
+        assembly_orchestration,
+        "invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    plan = assembly_orchestration.plan_strategies_with_llm(
+        content_core=ContentCore(periods=_build_periods(), chunks=_build_chunks()),
+        registry=registry,
+        settings=AppSettings(llm_model="test-model", llm_cache_enabled=False),
+    )
+
+    assert operation_names == [
+        "period_strategy_orchestration",
+        "period_strategy_orchestration",
+        "global_strategy_orchestration",
+    ]
+    assert "strategy_orchestration" not in operation_names
+    assert plan.global_strategy_names == ["overview"]
+
+
+def test_route_chain_configs_remove_legacy_strategy_orchestration() -> None:
+    """主配置和示例配置都不应继续保留旧策略编排路由。"""
+
+    for path in [
+        Path("config/llm_route_chains.yaml"),
+        Path("config/llm_route_chains.example.yaml"),
+    ]:
+        text = path.read_text(encoding="utf-8")
+        assert "\nstrategy_orchestration:" not in text
+        assert "\nperiod_strategy_orchestration:" in text
+        assert "\nglobal_strategy_orchestration:" in text
+        assert "model: gpt-5.5" in text
 
 
 def test_build_single_period_context_can_include_raw_transcript() -> None:
@@ -2007,6 +2164,384 @@ def test_render_artifacts_marks_generation_warnings_in_outputs(tmp_path: Path) -
     assert state["learning_material"].generation_warnings == [warning]
 
 
+def test_render_artifacts_applies_line_patches_to_markdown(tmp_path: Path) -> None:
+    """Markdown 产物应输出 line patch 投影后的正文。"""
+
+    content_core = ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1])
+    source_section = ComposedSection(
+        section_id="section_period_001_001",
+        placement="within_period",
+        period_id="period_001",
+        order=1,
+        content="第一行正文。\n第二行正文。",
+        fused=False,
+        source_strategy="statement",
+        source_tag="exposition",
+        content_type="基础陈述",
+    )
+    material_for_version = LearningMaterial(
+        material_id="learning_material_v1",
+        title="System A Learning Material Draft",
+        content_core=content_core,
+        strategy_plan=StrategyPlan(period_strategy_map={"period_001": ["statement"]}),
+        sections=[source_section],
+    )
+    base_version = MaterialLinePatchService().build_latest_projection(
+        material_for_version
+    ).version
+    patch = LinePatchRecord(
+        patch_id="patch_slide_0001",
+        batch_id="batch_slide_0001",
+        batch_sequence=1,
+        patch_sequence=1,
+        base_version=base_version,
+        result_version=f"{base_version}:slide",
+        op="insert_after",
+        target=LinePatchTarget(
+            period_id="period_001",
+            section_id="section_period_001_001",
+            start_line=1,
+            end_line=1,
+        ),
+        match=LinePatchMatch(text="第一行正文。"),
+        payload=LinePatchPayload(
+            kind="markdown",
+            content="![PPT 第 1 页](https://viewer.example.com/api/assets?path=slide.png)",
+        ),
+    )
+
+    render_artifacts(
+        {
+            "output_dir": str(tmp_path),
+            "content_core": content_core,
+            "course_overview": _build_course_overview(),
+            "strategy_plan": StrategyPlan(period_strategy_map={"period_001": ["statement"]}),
+            "strategy_fragments": [],
+            "composed_sections": [source_section],
+            "line_patches": [patch],
+            "subtitle_units": _build_subtitles()[:1],
+            "validation_issues": [],
+        },
+        AppSettings(llm_model="test-model"),
+    )
+
+    markdown = (tmp_path / "learning_material.md").read_text(encoding="utf-8")
+
+    assert "第一行正文。\n![PPT 第 1 页]" in markdown
+    assert "https://viewer.example.com/api/assets?path=slide.png" in markdown
+
+
+def test_render_artifacts_applies_line_patches_to_markdown_output(tmp_path: Path) -> None:
+    """Markdown 产物应渲染应用 line patch 后的正文视图。"""
+
+    content_core = ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1])
+    base_material = LearningMaterial(
+        material_id="learning_material_v1",
+        title="测试材料",
+        content_core=content_core,
+        strategy_plan=StrategyPlan(period_strategy_map={"period_001": ["statement"]}),
+        sections=[
+            ComposedSection(
+                section_id="section_period_001_001",
+                placement="within_period",
+                period_id="period_001",
+                order=1,
+                content="第一行正文。\n第二行正文。",
+                fused=False,
+                source_strategy="statement",
+                source_tag="exposition",
+                content_type="基础陈述",
+            )
+        ],
+    )
+    batch = MaterialLinePatchService().build_patch_batch(
+        material=base_material,
+        batch_id="ppt_batch_0001",
+        batch_sequence=1,
+        requests=[
+            LinePatchRequest(
+                op="insert_after",
+                target=LinePatchTarget(
+                    period_id="period_001",
+                    section_id="section_period_001_001",
+                    start_line=1,
+                    end_line=1,
+                ),
+                match=LinePatchMatch(text="第一行正文。"),
+                payload=LinePatchPayload(
+                    kind="markdown",
+                    content="![PPT 第 1 页](https://viewer.example.com/s1.png)\n\n*图示说明。*",
+                    slide_id="slide_0001",
+                ),
+            )
+        ],
+    )
+
+    render_artifacts(
+        {
+            "output_dir": str(tmp_path),
+            "content_core": content_core,
+            "course_overview": _build_course_overview(),
+            "strategy_plan": StrategyPlan(period_strategy_map={"period_001": ["statement"]}),
+            "strategy_fragments": [],
+            "composed_sections": base_material.sections,
+            "line_patches": list(batch.patches),
+            "subtitle_units": _build_subtitles()[:1],
+            "validation_issues": [],
+        },
+        AppSettings(llm_model="test-model"),
+    )
+
+    markdown = (tmp_path / "learning_material.md").read_text(encoding="utf-8")
+
+    assert "第一行正文。\n![PPT 第 1 页](https://viewer.example.com/s1.png)" in markdown
+    assert "*图示说明。*" in markdown
+
+
+def test_insert_ppt_line_patches_invokes_period_local_agent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PPT 插入节点应按 period 调用 LLM，并把输出持久化为 line patches。"""
+
+    image_path = Path("cache/slides/slide_0001.png")
+    period = _build_periods()[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(
+                    slide_id="slide_0001",
+                    page_index=1,
+                    image_path=image_path,
+                    vlm_summary="展示共轭相乘整理复数分式。",
+                    formula_notes=["z/(a+bi)"],
+                    slide_type="content",
+                    visual_content_type=SlideVisualContentType.GRAPHIC_RICH,
+                )
+            ]
+        }
+    )
+    composed_section = ComposedSection(
+        section_id="section_period_001_001",
+        placement="within_period",
+        period_id="period_001",
+        order=1,
+        content="第一行正文。\n同时乘以分母的共轭。",
+        fused=False,
+        source_strategy="statement",
+        source_tag="exposition",
+        content_type="基础陈述",
+    )
+    calls: list[dict] = []
+
+    def _fake_invoke(**kwargs):
+        """捕获 PPT 插入 LLM 调用并返回单条插入计划。"""
+
+        calls.append(kwargs)
+        assert kwargs["operation_name"] == "ppt_line_insertion"
+        assert kwargs["cache_input_payload"]["period_id"] == "period_001"
+        prompt = kwargs["cache_input_payload"]["prompt"]
+        assert "section_period_001_001" in prompt
+        assert "line 2" in prompt
+        assert "slide_0001" in prompt
+        assert "只在当前 period" in prompt
+        assert "PPT 已经按 period 分类" in prompt
+        return LLMPPTLineInsertionResponse.model_validate(
+            {
+                "insertions": [
+                    {
+                        "op": "insert_after",
+                        "target": {
+                            "period_id": "period_001",
+                            "section_id": "section_period_001_001",
+                            "start_line": 2,
+                            "end_line": 2,
+                        },
+                        "match_text": "同时乘以分母的共轭。",
+                        "markdown": (
+                            "![PPT 第 1 页：共轭整理]"
+                            "(https://viewer.example.com/api/assets?path=cache/slides/slide_0001.png)"
+                        ),
+                        "slide_id": "slide_0001",
+                        "slide_url": (
+                            "https://viewer.example.com/api/assets?path=cache/slides/slide_0001.png"
+                        ),
+                        "reason": "该页直接展示共轭相乘步骤。",
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    result = insert_ppt_line_patches(
+        {
+            "content_core": ContentCore(periods=[period], chunks=_build_chunks()[:1]),
+            "strategy_plan": StrategyPlan(period_strategy_map={"period_001": ["statement"]}),
+            "composed_sections": [composed_section],
+            "validation_issues": [],
+        },
+        AppSettings(
+            llm_model="test-model",
+            llm_cache_enabled=False,
+            public_asset_base_url="https://viewer.example.com",
+        ),
+    )
+
+    assert len(calls) == 1
+    assert len(result["line_patches"]) == 1
+    patch = result["line_patches"][0]
+    assert patch.payload.kind == "markdown"
+    assert patch.payload.slide_id == "slide_0001"
+    assert "https://viewer.example.com/api/assets?path=cache/slides/slide_0001.png" in (
+        patch.payload.content or ""
+    )
+    assert result["validation_issues"] == []
+
+
+def test_insert_ppt_line_patches_skips_when_no_insertable_slides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """没有可插入 PPT 时，节点不应调用模型且应保持空 patch。"""
+
+    period = _build_periods()[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(slide_id="slide_title", page_index=1, slide_type="title")
+            ]
+        }
+    )
+    composed_section = ComposedSection(
+        section_id="section_period_001_001",
+        placement="within_period",
+        period_id="period_001",
+        order=1,
+        content="第一行正文。",
+        fused=False,
+        source_strategy="statement",
+        source_tag="exposition",
+        content_type="基础陈述",
+    )
+
+    def _unexpected_invoke(**kwargs):
+        """低价值 PPT 被过滤后不应触发 LLM。"""
+
+        raise AssertionError("ppt_line_insertion should not be invoked")
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.invoke_structured_output_with_cache",
+        _unexpected_invoke,
+    )
+
+    result = insert_ppt_line_patches(
+        {
+            "content_core": ContentCore(periods=[period], chunks=_build_chunks()[:1]),
+            "strategy_plan": StrategyPlan(period_strategy_map={"period_001": ["statement"]}),
+            "composed_sections": [composed_section],
+            "validation_issues": [],
+        },
+        AppSettings(llm_model="test-model", llm_cache_enabled=False),
+    )
+
+    assert result["line_patches"] == []
+    assert result["validation_issues"] == []
+
+
+def test_insert_ppt_line_patches_rejects_unknown_slide_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LLM 若输出非候选图片 URL，当前 period batch 应被拒绝。"""
+
+    period = _build_periods()[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(
+                    slide_id="slide_0001",
+                    page_index=1,
+                    image_path=Path("cache/slides/slide_0001.png"),
+                    vlm_summary="展示关键图示。",
+                    slide_type="content",
+                    visual_content_type=SlideVisualContentType.GRAPHIC_RICH,
+                )
+            ]
+        }
+    )
+    composed_section = ComposedSection(
+        section_id="section_period_001_001",
+        placement="within_period",
+        period_id="period_001",
+        order=1,
+        content="第一行正文。",
+        fused=False,
+        source_strategy="statement",
+        source_tag="exposition",
+        content_type="基础陈述",
+    )
+
+    def _fake_invoke(**kwargs):
+        """返回一个图片 URL 不属于候选集的插入计划。"""
+
+        return LLMPPTLineInsertionResponse.model_validate(
+            {
+                "insertions": [
+                    {
+                        "op": "insert_after",
+                        "target": {
+                            "period_id": "period_001",
+                            "section_id": "section_period_001_001",
+                            "start_line": 1,
+                            "end_line": 1,
+                        },
+                        "match_text": "第一行正文。",
+                        "markdown": "![PPT 第 1 页](https://viewer.example.com/api/assets?path=other.png)",
+                        "slide_id": "slide_0001",
+                        "slide_url": "https://viewer.example.com/api/assets?path=other.png",
+                        "reason": "测试非法 URL。",
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    result = insert_ppt_line_patches(
+        {
+            "content_core": ContentCore(periods=[period], chunks=_build_chunks()[:1]),
+            "strategy_plan": StrategyPlan(period_strategy_map={"period_001": ["statement"]}),
+            "composed_sections": [composed_section],
+            "validation_issues": [],
+        },
+        AppSettings(
+            llm_model="test-model",
+            llm_cache_enabled=False,
+            public_asset_base_url="https://viewer.example.com",
+        ),
+    )
+
+    assert result["line_patches"] == []
+    assert any("slide URL is not a candidate" in item for item in result["validation_issues"])
+
+
+def test_assembly_subgraph_places_ppt_line_insertion_before_render() -> None:
+    """assembly 子图应在渲染前执行 PPT line patch 插入节点。"""
+
+    builder_source = Path(
+        "src/study_content_opt/system_a/graphs/assembly/builder.py"
+    ).read_text(encoding="utf-8")
+
+    assert builder_source.index('"compose_fragments"') < builder_source.index(
+        '"insert_ppt_line_patches"'
+    )
+    assert builder_source.index('"insert_ppt_line_patches"') < builder_source.index(
+        '"render_artifacts"'
+    )
+
+
 def test_compose_fragments_collects_period_local_issues_in_order(monkeypatch) -> None:
     """period 级结构润色并行后，仍应按 period 顺序归并段落和局部问题。"""
 
@@ -2890,24 +3425,32 @@ def test_compose_section_contributions_warns_when_input_cite_is_not_covered(
     )
 
 
-def test_build_orchestration_prompt_balances_richness_with_mainline() -> None:
-    """策略编排 prompt 应保持丰富性，但不能丢掉老师主线。"""
+def test_split_orchestration_prompts_separate_period_and_global_responsibilities() -> None:
+    """拆分后的策略编排 prompt 应区分 period 级和全局职责。"""
 
-    prompt = build_orchestration_prompt(
+    period_prompt = build_period_strategy_orchestration_prompt(
         period_brief_text="period_001: 导论",
         strategy_catalog_text="statement, multi_perspective",
         optional_strategy_catalog_text="faq",
     )
+    global_prompt = build_global_strategy_orchestration_prompt(
+        period_brief_text="period_001: 导论\nperiod_002: 总结",
+        global_strategy_catalog_text="overview",
+    )
 
-    assert "丰富和多角度" in prompt
-    assert "老师的主线" in prompt
-    assert "避免把补充内容自动升级为重点" in prompt
-    assert "默认情况下，所有默认启用的 single_period 策略都应该分配给每个 period" in prompt
-    assert "可选 single_period 策略默认不分配" in prompt
-    assert '"period_exclusions"' in prompt
-    assert '"period_inclusions"' in prompt
-    assert '"global_strategy_names"' in prompt
-    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in prompt
+    assert "只阅读当前这一个 period" in period_prompt
+    assert "不要返回 global_strategy_names" in period_prompt
+    assert '"period_exclusions"' in period_prompt
+    assert '"period_inclusions"' in period_prompt
+    assert '"global_strategy_names"' not in period_prompt
+    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in period_prompt
+
+    assert "只判断是否需要执行全局 all_periods 策略" in global_prompt
+    assert "不要返回 period_exclusions 或 period_inclusions" in global_prompt
+    assert '"global_strategy_names"' in global_prompt
+    assert '"period_exclusions"' not in global_prompt
+    assert '"period_inclusions"' not in global_prompt
+    assert STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER in global_prompt
 
 
 def test_sanitize_markdown_text_only_converts_pure_formula_fences() -> None:

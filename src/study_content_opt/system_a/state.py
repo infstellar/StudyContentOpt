@@ -19,6 +19,7 @@ from study_content_opt.domain.models import (
     SlideUnit,
     SubtitleUnit,
 )
+from study_content_opt.material_editing import LinePatchRecord
 from study_content_opt.system_a.graphs.assembly.models import (
     AdaptivePeriodBlock,
     ComposedSection,
@@ -63,6 +64,7 @@ class GraphState(TypedDict, total=False):
     section_contributions: list[SectionContribution]
     adaptive_period_blocks: list[AdaptivePeriodBlock]
     composed_sections: list[ComposedSection]
+    line_patches: list[LinePatchRecord]
     composition_failed: bool
     learning_material: LearningMaterial
     generation_warnings: list[str]

@@ -499,6 +499,10 @@ class ViewerMaterialSummary(BaseModel):
     path_label: str
     period_count: int
     section_count: int
+    course_id: str
+    course_name: str
+    lesson_id: str | None = None
+    lesson_order: int | None = None
 
 
 class ViewerMaterial(BaseModel):

@@ -263,6 +263,7 @@ class AppSettings(BaseSettings):
     viewer_text_polishing_style_prompt: str = ""
     viewer_text_polishing_api_key: str | None = None
     viewer_text_polishing_base_url: str | None = None
+    public_asset_base_url: str | None = None
     llm_openai_use_responses_api: bool = True
     llm_openai_output_version: str | None = "responses/v1"
     llm_openai_use_previous_response_id: bool = False

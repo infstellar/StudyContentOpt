@@ -21,6 +21,8 @@ export default defineConfig({
   ],
   server: {
     port: 5174,
+    // 允许通过公网转发域名访问本地开发服务，避免 Vite 拦截 Host 请求头。
+    allowedHosts: ["kn7.stellarformation.cc"],
     proxy: {
       "/api": {
         target: "http://127.0.0.1:8174",

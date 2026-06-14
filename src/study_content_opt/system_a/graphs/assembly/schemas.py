@@ -15,6 +15,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+_LOCAL_PATH_PATTERN = re.compile(
+    r"(?i)(?:^|[\s(])(?!(?:/api/assets\b|https?://))"
+    r"(?:/(?:home|Users|var|tmp|mnt|media|opt|srv|root|workspace|workspaces)/|[A-Z]:[\\/])"
+)
+
 
 class LLMPeriodStrategyAssignment(BaseModel):
     """单个 period 的策略分配项。"""
@@ -30,7 +35,7 @@ class LLMPeriodStrategyExclusion(BaseModel):
         表达 LLM-A 认为当前 period 不需要执行某个自动策略的例外理由。
 
     调用场景：
-        `strategy_orchestration` 结构化输出阶段使用该对象承载排除语义。
+        `period_strategy_orchestration` 结构化输出阶段使用该对象承载排除语义。
     """
 
     period_id: str
@@ -45,7 +50,7 @@ class LLMPeriodStrategyInclusion(BaseModel):
         表达 LLM-A 认为当前 period 需要额外执行某个非默认策略的理由。
 
     调用场景：
-        `strategy_orchestration` 结构化输出阶段使用该对象承载可选策略 opt-in 语义。
+        `period_strategy_orchestration` 结构化输出阶段使用该对象承载可选策略 opt-in 语义。
     """
 
     period_id: str
@@ -54,12 +59,86 @@ class LLMPeriodStrategyInclusion(BaseModel):
 
 
 class LLMStrategyPlanResponse(BaseModel):
-    """LLM-A 编排器的结构化输出。"""
+    """兼容旧整课编排器的结构化输出。"""
 
     period_exclusions: list[LLMPeriodStrategyExclusion] = Field(default_factory=list)
     period_inclusions: list[LLMPeriodStrategyInclusion] = Field(default_factory=list)
     period_assignments: list[LLMPeriodStrategyAssignment] = Field(default_factory=list)
     global_strategy_names: list[str] = Field(default_factory=list)
+
+
+class LLMPeriodStrategyPlanResponse(BaseModel):
+    """单 period 策略编排器的结构化输出。
+
+    作用：
+        只承载当前 period 的默认策略排除项和 optional 策略启用项。
+
+    调用场景：
+        `period_strategy_orchestration` 每个 period 调用一次时使用。
+    """
+
+    period_exclusions: list[LLMPeriodStrategyExclusion] = Field(default_factory=list)
+    period_inclusions: list[LLMPeriodStrategyInclusion] = Field(default_factory=list)
+
+
+class LLMGlobalStrategyPlanResponse(BaseModel):
+    """全局策略编排器的结构化输出。
+
+    作用：
+        只承载整课级 `all_periods` 策略启用列表，避免混入 period 级例外。
+
+    调用场景：
+        `global_strategy_orchestration` 在课程级判断全局策略时使用。
+    """
+
+    global_strategy_names: list[str] = Field(default_factory=list)
+
+
+class LLMPPTLinePatchTarget(BaseModel):
+    """PPT 插入 patch 的目标行坐标。"""
+
+    period_id: str
+    section_id: str
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def validate_single_section_line_range(self) -> LLMPPTLinePatchTarget:
+        """校验行号范围必须有效。"""
+
+        if self.start_line > self.end_line:
+            raise ValueError("start_line must be <= end_line.")
+        return self
+
+
+class LLMPPTLineInsertionItem(BaseModel):
+    """LLM 输出的单条 PPT 行级插入计划。"""
+
+    op: Literal["insert_before", "insert_after"]
+    target: LLMPPTLinePatchTarget
+    match_text: str
+    markdown: str
+    slide_id: str
+    slide_url: str
+    reason: str = ""
+
+    @model_validator(mode="after")
+    def validate_markdown_image_contract(self) -> LLMPPTLineInsertionItem:
+        """校验 PPT 插入内容必须是 URL Markdown 图片。"""
+
+        if "![" not in self.markdown or "](" not in self.markdown:
+            raise ValueError("markdown must contain Markdown image syntax.")
+        values_to_check = [self.markdown, self.slide_url]
+        for value in values_to_check:
+            if _LOCAL_PATH_PATTERN.search(value):
+                raise ValueError("PPT insertion image URL must not contain local file paths.")
+        return self
+
+
+class LLMPPTLineInsertionResponse(BaseModel):
+    """PPT 行级插入计划结构化响应。"""
+
+    insertions: list[LLMPPTLineInsertionItem] = Field(default_factory=list)
 
 
 class LLMPeriodSummaryResponse(BaseModel):

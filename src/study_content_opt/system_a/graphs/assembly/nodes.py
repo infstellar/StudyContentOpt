@@ -18,9 +18,14 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
+from study_content_opt.asset_urls import build_asset_url
 from study_content_opt.config import AppSettings
 from study_content_opt.course_registry import CourseRegistry, CourseRegistryError, CourseScope
 from study_content_opt.domain.models import Chunk, ChunkType, SlideVisualContentType
+from study_content_opt.material_editing import (
+    MaterialLinePatchConflictError,
+    MaterialLinePatchService,
+)
 from study_content_opt.providers.llm import build_text_model, resolve_model_route
 from study_content_opt.providers.llm_cache import invoke_structured_output_with_cache
 from study_content_opt.providers.llm_writing_styles import resolve_llm_writing_style
@@ -54,17 +59,27 @@ from study_content_opt.system_a.graphs.assembly.models import (
     SectionContribution,
     SinglePeriodStrategyContext,
     StrategyFragment,
+    StrategyPlan,
     StrategySlideProvenance,
     StrategySubtitleProvenance,
 )
 from study_content_opt.system_a.graphs.assembly.orchestration import plan_strategies_with_llm
+from study_content_opt.system_a.graphs.assembly.ppt_line_insertion import (
+    PPTInsertionSlideCandidate,
+    PPTLineSnapshot,
+    PPTPeriodInsertionContext,
+    convert_ppt_insertions_to_patch_requests,
+    is_low_value_slide,
+)
 from study_content_opt.system_a.graphs.assembly.prompts import (
     build_period_section_planning_prompt,
     build_period_summary_prompt,
+    build_ppt_line_insertion_prompt,
 )
 from study_content_opt.system_a.graphs.assembly.schemas import (
     LLMPeriodSectionPlanResponse,
     LLMPeriodSummaryResponse,
+    LLMPPTLineInsertionResponse,
 )
 from study_content_opt.system_a.graphs.assembly.strategies.overview import OverviewStrategy
 from study_content_opt.system_a.graphs.assembly.strategies.raw_material_restatement import (
@@ -1666,6 +1681,256 @@ def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
     }
 
 
+def _build_ppt_patch_base_material(state: GraphState) -> LearningMaterial:
+    """构造仅供 PPT line patch 节点使用的临时学习材料。
+
+    作用：
+        复用 `MaterialLinePatchService` 的版本、行快照和 batch 原子应用能力，
+        避免 PPT 节点自己维护另一套编辑状态。
+
+    关键输入输出：
+        输入为 graph state；输出为包含最终 composed sections 和已有 line patches 的材料对象。
+
+    调用场景：
+        `insert_ppt_line_patches()` 在 render 前规划并应用 PPT 插入补丁。
+    """
+
+    return LearningMaterial(
+        material_id="learning_material_v1",
+        title="System A Learning Material Draft",
+        content_core=state["content_core"],
+        strategy_plan=state.get("strategy_plan", StrategyPlan()),
+        fragments=state.get("strategy_fragments", []),
+        period_section_plans=state.get("period_section_plans", []),
+        section_contributions=state.get("section_contributions", []),
+        adaptive_period_blocks=state.get("adaptive_period_blocks", []),
+        sections=state.get("composed_sections", []),
+        line_patches=state.get("line_patches", []),
+        course_overview=state.get("course_overview"),
+        raw_material_explanation_layer=state.get("raw_material_explanation_layer"),
+        generation_warnings=list(state.get("generation_warnings", [])),
+    )
+
+
+def _build_ppt_period_contexts(
+    *,
+    state: GraphState,
+    material: LearningMaterial,
+    service: MaterialLinePatchService,
+    settings: AppSettings,
+) -> tuple[list[PPTPeriodInsertionContext], list[str]]:
+    """按 period 构造 PPT 插入 LLM 上下文。
+
+    作用：
+        从 latest projection 读取最终正文行快照，并把当前 period 已分类 PPT 转成带 URL 的候选。
+
+    关键输入输出：
+        输入为 graph state、临时材料、patch 服务和配置；输出为上下文列表和非阻断问题。
+
+    调用场景：
+        `insert_ppt_line_patches()` 调用 LLM 前使用。
+    """
+
+    projection = service.build_latest_projection(material)
+    sections_by_period: dict[str, list] = {}
+    for section in projection.sections:
+        if not section.period_id:
+            continue
+        sections_by_period.setdefault(section.period_id, []).append(section)
+
+    project_root = Path.cwd()
+    issues: list[str] = []
+    contexts: list[PPTPeriodInsertionContext] = []
+    for period in state["content_core"].periods:
+        line_snapshots: list[PPTLineSnapshot] = []
+        period_sections = sorted(
+            sections_by_period.get(period.period_id, []),
+            key=lambda item: item.order,
+        )
+        for section in period_sections:
+            for line in section.line_snapshots:
+                line_snapshots.append(
+                    PPTLineSnapshot(
+                        period_id=line.period_id,
+                        section_id=line.section_id,
+                        line_number=line.line_number,
+                        text=line.text,
+                    )
+                )
+        if not line_snapshots:
+            continue
+
+        slide_candidates: list[PPTInsertionSlideCandidate] = []
+        for slide in period.slide_units:
+            if is_low_value_slide(slide):
+                continue
+            try:
+                image_url = build_asset_url(
+                    slide.image_path,
+                    project_root=project_root,
+                    public_asset_base_url=settings.public_asset_base_url,
+                )
+            except ValueError as error:
+                issues.append(
+                    "PPT line insertion skipped slide outside project root: "
+                    f"period_id={period.period_id}, slide_id={slide.slide_id}, error={error}"
+                )
+                continue
+            if not image_url:
+                issues.append(
+                    "PPT line insertion skipped slide missing image URL: "
+                    f"period_id={period.period_id}, slide_id={slide.slide_id}"
+                )
+                continue
+            slide_candidates.append(
+                PPTInsertionSlideCandidate(
+                    slide_id=slide.slide_id,
+                    page_index=slide.page_index,
+                    slide_type=slide.slide_type,
+                    visual_content_type=slide.visual_content_type.value,
+                    image_url=image_url,
+                    summary=slide.vlm_summary.strip(),
+                    extracted_text=slide.extracted_text.strip(),
+                    visual_entities=list(slide.visual_entities),
+                    formula_notes=list(slide.formula_notes),
+                )
+            )
+        if not slide_candidates:
+            continue
+        contexts.append(
+            PPTPeriodInsertionContext(
+                period_id=period.period_id,
+                period_title=period.title,
+                period_teaching_goal=period.teaching_goal,
+                line_snapshots=line_snapshots,
+                slide_candidates=slide_candidates,
+            )
+        )
+    return contexts, issues
+
+
+def _validate_ppt_line_insertion_response(
+    *,
+    context: PPTPeriodInsertionContext,
+    response: LLMPPTLineInsertionResponse,
+) -> None:
+    """校验 LLM 输出只引用当前 period 的候选 PPT URL。
+
+    作用：
+        防止模型生成未授权图片 URL、跨 period slide id 或 Markdown 中的本地/错误地址。
+
+    关键输入输出：
+        输入为当前 period 上下文和结构化响应；校验失败时抛出 `ValueError`。
+
+    调用场景：
+        `insert_ppt_line_patches()` 将 LLM 输出转换为 line patch 前调用。
+    """
+
+    candidate_url_by_slide_id = {
+        slide.slide_id: slide.image_url for slide in context.slide_candidates
+    }
+    for insertion in response.insertions:
+        expected_url = candidate_url_by_slide_id.get(insertion.slide_id)
+        if expected_url is None:
+            raise ValueError(
+                f"slide id is not a candidate: slide_id={insertion.slide_id}"
+            )
+        if insertion.slide_url != expected_url:
+            raise ValueError(
+                "slide URL is not a candidate: "
+                f"slide_id={insertion.slide_id}, slide_url={insertion.slide_url}"
+            )
+        if expected_url not in insertion.markdown:
+            raise ValueError(
+                "markdown does not use candidate slide URL: "
+                f"slide_id={insertion.slide_id}"
+            )
+
+
+def insert_ppt_line_patches(state: GraphState, settings: AppSettings) -> GraphState:
+    """在最终正文中插入 PPT Markdown line patches。
+
+    作用：
+        按 period 调用 `ppt_line_insertion` LLM operation，把返回的 Markdown 图片插入计划
+        转换为共享 line patch，并通过 batch 原子应用后写回 state。
+
+    关键输入输出：
+        输入为已完成 `composed_sections` 的 graph state；输出为新增的 `line_patches`
+        和追加后的 `validation_issues`。
+
+    调用场景：
+        assembly graph 在 `compose_fragments` 之后、`render_artifacts` 之前调用。
+    """
+
+    material = _build_ppt_patch_base_material(state)
+    issues = list(state.get("validation_issues", []))
+    service = MaterialLinePatchService()
+    contexts, context_issues = _build_ppt_period_contexts(
+        state=state,
+        material=material,
+        service=service,
+        settings=settings,
+    )
+    issues.extend(context_issues)
+    if not contexts:
+        return {"line_patches": list(material.line_patches), "validation_issues": issues}
+
+    current_material = material
+    batch_sequence = len({patch.batch_id for patch in material.line_patches})
+    for context in contexts:
+        prompt = build_ppt_line_insertion_prompt(context)
+        logger.info(
+            "Invoking LLM for PPT line insertion",
+            period_id=context.period_id,
+            line_count=len(context.line_snapshots),
+            slide_candidate_count=len(context.slide_candidates),
+        )
+        try:
+            response = invoke_structured_output_with_cache(
+                settings=settings,
+                schema=LLMPPTLineInsertionResponse,
+                model_factory=build_text_model,
+                invoke_input=prompt,
+                operation_name="ppt_line_insertion",
+                model_role="text",
+                cache_input_payload={
+                    "period_id": context.period_id,
+                    "prompt": prompt,
+                },
+            )
+            _validate_ppt_line_insertion_response(context=context, response=response)
+            requests = convert_ppt_insertions_to_patch_requests(response)
+            if not requests:
+                issues.append(
+                    "PPT line insertion produced empty plan: "
+                    f"period_id={context.period_id}"
+                )
+                continue
+            batch_sequence += 1
+            batch = service.build_patch_batch(
+                material=current_material,
+                requests=requests,
+                batch_id=f"ppt_line_insertion_{context.period_id}_{batch_sequence:04d}",
+                batch_sequence=batch_sequence,
+            )
+            current_material, _projection = service.apply_patch_batch(current_material, batch)
+        except (MaterialLinePatchConflictError, ValueError) as error:
+            issues.append(
+                "PPT line insertion batch rejected: "
+                f"period_id={context.period_id}, error={error}"
+            )
+            logger.warning(
+                "Rejected PPT line insertion batch",
+                period_id=context.period_id,
+                error=str(error),
+            )
+
+    return {
+        "line_patches": list(current_material.line_patches),
+        "validation_issues": issues,
+    }
+
+
 def _build_source_coverage(state: GraphState) -> dict[str, int | float]:
     """计算最终学习材料的来源覆盖统计。"""
 
@@ -1781,6 +2046,9 @@ def _build_period_metadata(state: GraphState, settings: AppSettings) -> list[Per
 def _render_markdown(learning_material: LearningMaterial) -> str:
     """把最终学习材料渲染为最简 Markdown。"""
 
+    projected_content_by_section_id = _build_projected_section_content_lookup(
+        learning_material
+    )
     sections_by_placement: dict[str, list] = {
         "before_all": [],
         "within_period": [],
@@ -1797,18 +2065,40 @@ def _render_markdown(learning_material: LearningMaterial) -> str:
         lines.append("")
 
     for section in sections_by_placement["before_all"]:
-        lines.extend([section.content, ""])
+        lines.extend([projected_content_by_section_id.get(section.section_id, section.content), ""])
 
     for period in learning_material.content_core.periods:
         lines.extend([f"## {period.title}", ""])
         for section in sections_by_placement["within_period"]:
             if section.period_id != period.period_id:
                 continue
-            lines.extend([section.content, ""])
+            lines.extend([projected_content_by_section_id.get(section.section_id, section.content), ""])
 
     for section in sections_by_placement["after_all"]:
-        lines.extend([section.content, ""])
+        lines.extend([projected_content_by_section_id.get(section.section_id, section.content), ""])
     return "\n".join(lines).strip() + "\n"
+
+
+def _build_projected_section_content_lookup(
+    learning_material: LearningMaterial,
+) -> dict[str, str]:
+    """构造应用 line patches 后的 section 正文查找表。
+
+    作用：
+        保持 `LearningMaterial.sections[].content` 源正文不变，
+        只在 Markdown artifact 和 viewer 输出时使用最新投影视图。
+
+    关键输入输出：
+        输入为完整学习材料；输出为 `section_id -> patched content`。
+
+    调用场景：
+        `_render_markdown()` 和 viewer BFF 在渲染最终阅读流前调用。
+    """
+
+    if not learning_material.line_patches:
+        return {}
+    projection = MaterialLinePatchService().rebuild_latest_projection(learning_material)
+    return {section.section_id: section.content for section in projection.sections}
 
 
 def _require_course_overview(state: GraphState) -> CourseOverview:
@@ -1906,6 +2196,7 @@ def render_artifacts(state: GraphState, settings: AppSettings) -> GraphState:
         section_contributions=state.get("section_contributions", []),
         adaptive_period_blocks=state.get("adaptive_period_blocks", []),
         sections=state.get("composed_sections", []),
+        line_patches=state.get("line_patches", []),
         course_overview=course_overview,
         raw_material_explanation_layer=state.get("raw_material_explanation_layer"),
         period_metadata=_build_period_metadata(state, settings),

@@ -40,6 +40,7 @@ from study_content_opt.providers.llm import (
 )
 from study_content_opt.providers.llm_cache import (
     _is_recoverable_upstream_error,
+    _should_try_openai_streaming_structured_fallback,
     invoke_structured_output_with_cache,
 )
 from study_content_opt.system_a.graphs.assembly.composition import (
@@ -3098,6 +3099,37 @@ def test_openai_local_repair_recovers_fenced_json_with_latex_escapes(tmp_path: P
 
     assert model.invoke_calls == 1
     assert result.fragments[0].content == r"这里解释 \(Ax \ge b\) 和 \bar{A} 的含义。"
+
+
+def test_openai_streaming_fallback_handles_string_response_parser_error(
+    tmp_path: Path,
+) -> None:
+    """OpenAI Responses parser 把字符串当响应对象解析失败时，应启用流式回退。"""
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.5",
+        cache_dir=tmp_path / ".cache",
+        llm_openai_use_responses_api=True,
+        llm_openai_streaming_structured_fallback=True,
+        llm_openai_structured_output_strategy="fallback",
+        _env_file=None,
+    )
+    route = resolve_model_route(
+        settings,
+        model_role="text",
+        operation_name="section_contribution_composition",
+    )
+
+    should_fallback = _should_try_openai_streaming_structured_fallback(
+        settings=settings,
+        route=route,
+        invoke_input="请输出结构化 section。",
+        error=AttributeError("'str' object has no attribute 'output'"),
+        structured_output_strategy="fallback",
+    )
+
+    assert should_fallback is True
 
 
 def test_image_request_timeout_uses_fallback_route(tmp_path: Path) -> None:

@@ -118,6 +118,86 @@ button {
   background: #eaf2ff;
 }
 
+.material-course-list,
+.material-course-items {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.material-course-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.material-course-toggle {
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border: 1px solid rgba(41, 86, 171, 0.12);
+  border-radius: 8px;
+  background: #f4f7fb;
+  color: #24364f;
+  text-align: left;
+  cursor: pointer;
+}
+
+.material-course-title,
+.material-course-meta,
+.material-nav-title {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.material-course-title {
+  flex: 1;
+  flex-wrap: wrap;
+}
+
+.material-course-title small,
+.material-course-meta {
+  color: #5b6a82;
+  font-size: 0.78rem;
+}
+
+.material-course-meta {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.material-course-items {
+  padding-left: 8px;
+}
+
+.material-nav-button {
+  margin-bottom: 0;
+}
+
+.material-nav-title {
+  width: 100%;
+  align-items: flex-start;
+}
+
+.material-nav-title > span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.material-order {
+  min-width: 2.25em;
+  flex-shrink: 0;
+  color: #35578c;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
 .auxiliary-nav-button {
   border-color: rgba(47, 125, 109, 0.14);
   background: #f7fbfa;
@@ -594,6 +674,16 @@ button {
 .markdown-content p,
 .markdown-content li {
   color: #27374c;
+}
+
+.markdown-content img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 14px auto;
+  border-radius: 8px;
+  border: 1px solid rgba(41, 86, 171, 0.12);
+  background: #f8fbff;
 }
 
 .markdown-content .inline-cite {

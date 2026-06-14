@@ -21,7 +21,7 @@ PatchOperation = Literal[
     "replace_range",
     "delete_range",
 ]
-PatchPayloadKind = Literal["text", "slide", "note", "delete"]
+PatchPayloadKind = Literal["text", "markdown", "slide", "note", "delete"]
 
 
 class LineSnapshot(BaseModel):

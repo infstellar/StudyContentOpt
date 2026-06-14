@@ -22,6 +22,7 @@ interface MathJaxGlobal {
   };
   typesetClear?: (elements?: HTMLElement[]) => void;
   typesetPromise?: (elements?: HTMLElement[]) => Promise<void>;
+  chtmlStylesheet?: () => HTMLElement;
   tex?: Record<string, unknown>;
   options?: Record<string, unknown>;
 }
@@ -33,6 +34,47 @@ declare global {
 }
 
 let loadPromise: Promise<void> | null = null;
+
+/**
+ * 作用：
+ *   判断渲染目标是否位于 shadow DOM 中，并返回对应的 shadow root。
+ *
+ * 关键输入输出：
+ *   输入为即将执行 MathJax typeset 的元素；输出为 shadow root 或 null。
+ *
+ * 调用场景：
+ *   deep-chat 把消息内容放进 shadow DOM 时，MathJax 的全局样式不会自动穿透，需要定位注入目标。
+ */
+function getElementShadowRoot(element: HTMLElement): ShadowRoot | null {
+  const rootNode = element.getRootNode();
+  return rootNode instanceof ShadowRoot ? rootNode : null;
+}
+
+/**
+ * 作用：
+ *   为 shadow DOM 复制 MathJax CHTML 样式，避免已 typeset 的公式因缺少样式而结构错位。
+ *
+ * 关键输入输出：
+ *   输入为 shadow root；输出为向 shadow root 注入一次性 stylesheet 副本。
+ *
+ * 调用场景：
+ *   聊天气泡、Web Component 或未来其它 shadow DOM 容器内渲染公式前调用。
+ */
+function ensureMathJaxStylesheetInShadowRoot(shadowRoot: ShadowRoot | null): void {
+  if (!shadowRoot || shadowRoot.querySelector("[data-mathjax-shadow-stylesheet='true']")) {
+    return;
+  }
+  const stylesheet = window.MathJax?.chtmlStylesheet?.();
+  if (!stylesheet) {
+    return;
+  }
+  const stylesheetClone = stylesheet.cloneNode(true);
+  if (!(stylesheetClone instanceof HTMLElement)) {
+    return;
+  }
+  stylesheetClone.dataset.mathjaxShadowStylesheet = "true";
+  shadowRoot.prepend(stylesheetClone);
+}
 
 /**
  * 作用：
@@ -117,6 +159,7 @@ export async function typesetElement(element: HTMLElement | null): Promise<void>
     return;
   }
   await ensureMathJaxLoaded();
+  ensureMathJaxStylesheetInShadowRoot(getElementShadowRoot(element));
   window.MathJax?.typesetClear?.([element]);
   await window.MathJax?.typesetPromise?.([element]);
 }

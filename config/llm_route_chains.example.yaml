@@ -60,11 +60,17 @@ period_section_plan:
   - provider: google_genai
     model: gemini-3.1-pro
 
-# 策略编排阶段：根据 period 上下文决定需要执行哪些讲解策略。
+# Period 策略编排阶段：根据单个 period 上下文决定默认策略例外和可选策略启用。
+# 调用画像：中频（每个 period 约 1 次），中等 token。
+period_strategy_orchestration:
+  - provider: openai
+    model: gpt-5.5
+
+# 全局策略编排阶段：根据整课上下文决定 all_periods 策略是否执行一次。
 # 调用画像：低频（整课约 1 次），中到大 token。
-strategy_orchestration:
-  - provider: google_genai
-    model: gemini-3.1-pro
+global_strategy_orchestration:
+  - provider: openai
+    model: gpt-5.5
 
 # 原始字幕解释阶段：为 raw_material_restatement 策略准备字幕解释素材。
 # 调用画像：中频（每个 period 约 1 次），大 token。
@@ -173,6 +179,12 @@ strategy_execution_text_overview:
 section_contribution_composition:
   - provider: google_genai
     model: gemini-3.1-pro-max3
+
+# PPT 正文插入阶段：基于最终正文 line snapshot 决定 PPT Markdown 图片插入位置。
+# 调用画像：中频（每个含 PPT 的 period 约 1 次），中到大 token。
+ppt_line_insertion:
+  - provider: openai
+    model: gpt-5.5
 
 # System B 答疑阶段：根据 viewer 上下文直接回答学习者问题。
 # 调用画像：交互高频（每次用户提问触发），中到大 token。

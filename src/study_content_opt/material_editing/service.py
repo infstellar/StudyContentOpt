@@ -59,6 +59,22 @@ class _SectionWorkingState:
     applied_patch_ids: list[str]
 
 
+@dataclass(frozen=True)
+class _ValidatedSectionBatch:
+    """单个 section 中已通过 base snapshot 校验的 patch 集合。
+
+    作用：
+        保存同一 batch 内针对某个 section 的 patch，以及 replace/delete 这类破坏性
+        操作的 base 行区间索引。
+
+    调用场景：
+        `MaterialLinePatchService` 先校验整批 patch，再按 section 一次性生成新文本。
+    """
+
+    records: list[LinePatchRecord]
+    destructive_ranges: dict[str, tuple[int, int]]
+
+
 class MaterialLinePatchService:
     """共享材料 line patch 服务。
 
@@ -129,7 +145,8 @@ class MaterialLinePatchService:
         """从源内容和 patch log 重建最新投影。
 
         作用：
-            按批次顺序回放全部 patch，得到确定性的最新 section 视图。
+            按批次顺序回放全部 patch；每个 batch 内的行坐标都基于该 batch 的
+            base snapshot 统一解释，得到确定性的最新 section 视图。
 
         关键输入输出：
             输入为 `LearningMaterial`；输出为当前可供下一轮编辑使用的投影视图。
@@ -243,7 +260,8 @@ class MaterialLinePatchService:
         """应用一个 patch 批次并返回更新后的学习材料和投影。
 
         作用：
-            在 working projection 上原子性应用整批 patch，成功后再持久化。
+            在 batch base snapshot 上统一校验整批 patch，成功后一次性生成新投影
+            并持久化 patch record。
 
         关键输入输出：
             输入为学习材料和批次；输出为带有新增 patch log 的学习材料和新投影。
@@ -340,70 +358,221 @@ class MaterialLinePatchService:
         sections: list[_SectionWorkingState],
         batch: LinePatchBatch,
     ) -> list[_SectionWorkingState]:
-        """把一批 patch 顺序应用到工作区 section。"""
+        """把一批 patch 基于同一 base snapshot 原子应用到工作区 section。"""
 
         working = self._clone_section_states(sections)
         section_lookup = {section.section_id: section for section in working}
+        validated_by_section = self._validate_patch_batch_against_base_snapshot(
+            section_lookup,
+            batch,
+        )
+        return [
+            self._materialize_section_batch(section, validated_by_section.get(section.section_id))
+            for section in working
+        ]
+
+    def _validate_patch_batch_against_base_snapshot(
+        self,
+        section_lookup: dict[str, _SectionWorkingState],
+        batch: LinePatchBatch,
+    ) -> dict[str, _ValidatedSectionBatch]:
+        """在 base snapshot 上统一校验 batch 内所有 patch。
+
+        作用：
+            同一 batch 中的 target 行号都以 batch base version 的 section 行快照解释。
+            校验阶段不修改文本，确保任一冲突都会使整批失败。
+
+        关键输入输出：
+            输入为 base section 工作区和 patch batch；
+            输出为按 section 分组的已校验 patch 集合。
+
+        调用场景：
+            `apply_patch_batch()` 和 `rebuild_latest_projection()` 回放 batch 时使用。
+        """
+
+        records_by_section: dict[str, list[LinePatchRecord]] = {}
+        destructive_by_section: dict[str, dict[str, tuple[int, int]]] = {}
         for record in sorted(batch.patches, key=lambda item: item.patch_sequence):
             section = section_lookup.get(record.target.section_id)
             if section is None:
                 raise MaterialLinePatchConflictError(
-                    f"Unknown section '{record.target.section_id}' in patch '{record.patch_id}'."
+                    f"Batch '{batch.batch_id}' patch '{record.patch_id}' targets unknown "
+                    f"section '{record.target.section_id}'."
                 )
             if record.target.period_id != section.period_id:
                 raise MaterialLinePatchConflictError(
-                    f"Patch '{record.patch_id}' targets period '{record.target.period_id}', "
-                    f"but section '{record.target.section_id}' belongs to "
-                    f"period '{section.period_id}'."
+                    f"Batch '{batch.batch_id}' patch '{record.patch_id}' targets period "
+                    f"'{record.target.period_id}', but section '{record.target.section_id}' "
+                    f"belongs to period '{section.period_id}'."
                 )
-            self._apply_single_patch(section, record)
-        return working
+            start_idx, end_idx = self._base_target_indexes(section, record, batch)
+            current_range = section.lines[start_idx : end_idx + 1]
+            self._assert_match(record.match, current_range, record)
+            records_by_section.setdefault(section.section_id, []).append(record)
 
-    def _apply_single_patch(
+            if record.op in {"replace_line", "replace_range", "delete_range"}:
+                destructive_ranges = destructive_by_section.setdefault(section.section_id, {})
+                self._validate_destructive_range_does_not_overlap(
+                    batch=batch,
+                    record=record,
+                    start_idx=start_idx,
+                    end_idx=end_idx,
+                    existing_ranges=destructive_ranges,
+                )
+                destructive_ranges[record.patch_id] = (start_idx, end_idx)
+
+        for section_id, records in records_by_section.items():
+            destructive_ranges = destructive_by_section.get(section_id, {})
+            self._validate_insertions_do_not_target_destructive_ranges(
+                batch=batch,
+                records=records,
+                destructive_ranges=destructive_ranges,
+            )
+
+        return {
+            section_id: _ValidatedSectionBatch(
+                records=records,
+                destructive_ranges=destructive_by_section.get(section_id, {}),
+            )
+            for section_id, records in records_by_section.items()
+        }
+
+    def _base_target_indexes(
         self,
         section: _SectionWorkingState,
         record: LinePatchRecord,
-    ) -> None:
-        """在一个 section 的工作区上应用单个 patch。"""
+        batch: LinePatchBatch,
+    ) -> tuple[int, int]:
+        """把 patch 的 base 行号转换为 section 内索引并做范围校验。"""
 
         start_idx = record.target.start_line - 1
         end_idx = record.target.end_line - 1
         if start_idx >= len(section.lines) or end_idx >= len(section.lines):
             raise MaterialLinePatchConflictError(
-                f"Patch '{record.patch_id}' targets lines outside section "
-                f"'{record.target.section_id}'."
+                f"Batch '{batch.batch_id}' patch '{record.patch_id}' targets lines outside "
+                f"section '{record.target.section_id}'."
+            )
+        if record.op in {"insert_before", "insert_after"} and (
+            record.target.start_line != record.target.end_line
+        ):
+            raise MaterialLinePatchConflictError(
+                f"Batch '{batch.batch_id}' insert patch '{record.patch_id}' must target "
+                f"a single line in section '{record.target.section_id}'."
+            )
+        if record.op == "replace_line" and record.target.start_line != record.target.end_line:
+            raise MaterialLinePatchConflictError(
+                f"Batch '{batch.batch_id}' replace_line patch '{record.patch_id}' must target "
+                f"one line in section '{record.target.section_id}'."
+            )
+        if record.op not in {
+            "insert_before",
+            "insert_after",
+            "replace_line",
+            "replace_range",
+            "delete_range",
+        }:
+            raise MaterialLinePatchConflictError(
+                f"Batch '{batch.batch_id}' patch '{record.patch_id}' uses unsupported "
+                f"operation '{record.op}'."
+            )
+        return start_idx, end_idx
+
+    def _validate_destructive_range_does_not_overlap(
+        self,
+        *,
+        batch: LinePatchBatch,
+        record: LinePatchRecord,
+        start_idx: int,
+        end_idx: int,
+        existing_ranges: dict[str, tuple[int, int]],
+    ) -> None:
+        """校验 replace/delete 这类破坏性操作不和已有破坏性区间重叠。"""
+
+        for existing_patch_id, (existing_start, existing_end) in existing_ranges.items():
+            if start_idx <= existing_end and existing_start <= end_idx:
+                raise MaterialLinePatchConflictError(
+                    f"Batch '{batch.batch_id}' patch '{record.patch_id}' overlaps destructive "
+                    f"patch '{existing_patch_id}' in section '{record.target.section_id}'."
+                )
+
+    def _validate_insertions_do_not_target_destructive_ranges(
+        self,
+        *,
+        batch: LinePatchBatch,
+        records: list[LinePatchRecord],
+        destructive_ranges: dict[str, tuple[int, int]],
+    ) -> None:
+        """校验插入 patch 不落在同批被 replace/delete 覆盖的 base 行上。"""
+
+        if not destructive_ranges:
+            return
+        for record in records:
+            if record.op not in {"insert_before", "insert_after"}:
+                continue
+            target_idx = record.target.start_line - 1
+            for destructive_patch_id, (start_idx, end_idx) in destructive_ranges.items():
+                if start_idx <= target_idx <= end_idx:
+                    raise MaterialLinePatchConflictError(
+                        f"Batch '{batch.batch_id}' patch '{record.patch_id}' inserts into "
+                        f"destructive patch '{destructive_patch_id}' in section "
+                        f"'{record.target.section_id}'."
+                    )
+
+    def _materialize_section_batch(
+        self,
+        section: _SectionWorkingState,
+        validated: _ValidatedSectionBatch | None,
+    ) -> _SectionWorkingState:
+        """根据 base lines 和已校验 patch 一次性生成 section 新文本。"""
+
+        if validated is None:
+            return _SectionWorkingState(
+                period_id=section.period_id,
+                section_id=section.section_id,
+                order=section.order,
+                lines=list(section.lines),
+                applied_patch_ids=list(section.applied_patch_ids),
             )
 
-        current_range = section.lines[start_idx : end_idx + 1]
-        self._assert_match(record.match, current_range, record)
-        inserted_lines = self._payload_lines(record.payload)
+        before_by_idx: dict[int, list[LinePatchRecord]] = {}
+        after_by_idx: dict[int, list[LinePatchRecord]] = {}
+        destructive_by_start: dict[int, LinePatchRecord] = {}
+        for record in sorted(validated.records, key=lambda item: item.patch_sequence):
+            start_idx = record.target.start_line - 1
+            if record.op == "insert_before":
+                before_by_idx.setdefault(start_idx, []).append(record)
+            elif record.op == "insert_after":
+                after_by_idx.setdefault(start_idx, []).append(record)
+            elif record.op in {"replace_line", "replace_range", "delete_range"}:
+                destructive_by_start[start_idx] = record
 
-        if record.op == "insert_before":
-            if record.target.start_line != record.target.end_line:
-                raise MaterialLinePatchConflictError(
-                    f"Insert patch '{record.patch_id}' must target a single line."
-                )
-            section.lines[start_idx:start_idx] = inserted_lines
-        elif record.op == "insert_after":
-            if record.target.start_line != record.target.end_line:
-                raise MaterialLinePatchConflictError(
-                    f"Insert patch '{record.patch_id}' must target a single line."
-                )
-            section.lines[end_idx + 1 : end_idx + 1] = inserted_lines
-        elif record.op == "replace_line":
-            if record.target.start_line != record.target.end_line:
-                raise MaterialLinePatchConflictError(
-                    f"replace_line patch '{record.patch_id}' must target one line."
-                )
-            section.lines[start_idx : end_idx + 1] = inserted_lines
-        elif record.op == "replace_range":
-            section.lines[start_idx : end_idx + 1] = inserted_lines
-        elif record.op == "delete_range":
-            section.lines[start_idx : end_idx + 1] = []
-        else:
-            raise MaterialLinePatchConflictError(f"Unsupported patch operation '{record.op}'.")
+        new_lines: list[str] = []
+        idx = 0
+        while idx < len(section.lines):
+            for record in before_by_idx.get(idx, []):
+                new_lines.extend(self._payload_lines(record.payload))
 
-        section.applied_patch_ids.append(record.patch_id)
+            destructive_record = destructive_by_start.get(idx)
+            if destructive_record is not None:
+                start_idx, end_idx = validated.destructive_ranges[destructive_record.patch_id]
+                if destructive_record.op != "delete_range":
+                    new_lines.extend(self._payload_lines(destructive_record.payload))
+                idx = end_idx + 1
+                continue
+
+            new_lines.append(section.lines[idx])
+            for record in after_by_idx.get(idx, []):
+                new_lines.extend(self._payload_lines(record.payload))
+            idx += 1
+
+        return _SectionWorkingState(
+            period_id=section.period_id,
+            section_id=section.section_id,
+            order=section.order,
+            lines=new_lines,
+            applied_patch_ids=list(section.applied_patch_ids)
+            + [record.patch_id for record in sorted(validated.records, key=lambda item: item.patch_sequence)],
+        )
 
     def _assert_match(
         self,
@@ -416,11 +585,13 @@ class MaterialLinePatchService:
         current_text = render_lines(current_range)
         if match.text is not None and current_text != match.text:
             raise MaterialLinePatchConflictError(
-                f"Patch '{record.patch_id}' text mismatch in section '{record.target.section_id}'."
+                f"Batch '{record.batch_id}' patch '{record.patch_id}' text mismatch "
+                f"in section '{record.target.section_id}'."
             )
         if match.content_hash is not None and fingerprint_text(current_text) != match.content_hash:
             raise MaterialLinePatchConflictError(
-                f"Patch '{record.patch_id}' hash mismatch in section '{record.target.section_id}'."
+                f"Batch '{record.batch_id}' patch '{record.patch_id}' hash mismatch "
+                f"in section '{record.target.section_id}'."
             )
 
     def _payload_lines(self, payload: LinePatchPayload) -> list[str]:
