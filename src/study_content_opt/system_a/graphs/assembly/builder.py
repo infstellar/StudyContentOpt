@@ -23,6 +23,7 @@ from study_content_opt.system_a.graphs.assembly.nodes import (
     insert_ppt_line_patches,
     orchestrate_strategies,
     render_artifacts,
+    review_period_section_emphasis,
 )
 from study_content_opt.system_a.graphs.utils import bind_node
 from study_content_opt.system_a.state import GraphState
@@ -51,6 +52,10 @@ def build_assembly_subgraph(settings: AppSettings):
                 bind_node(build_raw_material_explanation_layer, settings),
             ),
             ("build_period_section_plan", bind_node(build_period_section_plan, settings)),
+            (
+                "review_period_section_emphasis",
+                bind_node(review_period_section_emphasis, settings),
+            ),
             ("orchestrate_strategies", bind_node(orchestrate_strategies, settings)),
             ("execute_strategies", bind_node(execute_strategies, settings)),
             ("compose_fragments", bind_node(compose_fragments, settings)),

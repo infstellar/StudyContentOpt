@@ -21,6 +21,7 @@ import {
 } from "./api";
 import { typesetElement } from "./composables/useMathJax";
 import MarkdownContent from "./components/MarkdownContent.vue";
+import type { InlinePptPreviewPayload } from "./components/MarkdownContent.vue";
 import QuizInteractiveBlock from "./components/QuizInteractiveBlock.vue";
 import SlideTextContent from "./components/SlideTextContent.vue";
 import { renderMarkdownWithProtectedMath } from "./utils/renderMarkdown";
@@ -151,6 +152,7 @@ const selectedSlideInstanceId = ref<string>("");
 const isMaterialsPanelCollapsed = ref(false);
 const collapsedMaterialCourseIds = ref<Record<string, boolean>>({});
 const previewingSlide = ref<ViewerSlide | null>(null);
+const lastInlinePptPreviewTrigger = ref<HTMLElement | null>(null);
 const loading = ref(false);
 const errorMessage = ref("");
 const readerFontSizePx = ref(16);
@@ -576,6 +578,85 @@ function openCitationSlidePreview(slide: ViewerCitationSlideSource): void {
       anchor_type: "slide",
     },
   });
+}
+
+/**
+ * 作用：
+ *   把图片 URL 规范化为可比较的资源键，兼容相对 URL 与同源绝对 URL。
+ *
+ * 关键输入输出：
+ *   输入为图片 URL；输出优先为 pathname + search，解析失败时回退为原始字符串。
+ *
+ * 调用场景：
+ *   正文 inline PPT 图片需要匹配现有 slide 元数据时调用。
+ */
+function normalizePreviewImageUrl(sourceUrl: string | null | undefined): string {
+  const trimmedUrl = sourceUrl?.trim();
+  if (!trimmedUrl) {
+    return "";
+  }
+  try {
+    const parsedUrl = new URL(trimmedUrl, window.location.origin);
+    return `${parsedUrl.pathname}${parsedUrl.search}`;
+  } catch {
+    return trimmedUrl;
+  }
+}
+
+function findSlideByImageUrl(imageUrl: string): ViewerSlide | null {
+  const targetKey = normalizePreviewImageUrl(imageUrl);
+  if (!targetKey || !currentMaterial.value) {
+    return null;
+  }
+  const currentPeriodSlides = activePeriod.value?.slides ?? [];
+  const allSlides = currentMaterial.value.periods.flatMap((period) => period.slides);
+  return (
+    currentPeriodSlides.find(
+      (slide) => normalizePreviewImageUrl(slide.image_url) === targetKey
+    ) ??
+    allSlides.find((slide) => normalizePreviewImageUrl(slide.image_url) === targetKey) ??
+    null
+  );
+}
+
+function buildInlineFallbackSlide(payload: InlinePptPreviewPayload): ViewerSlide {
+  const fallbackTitle = payload.altText.trim() || "PPT 图片预览";
+  const fallbackSummary = payload.captionText.trim() || fallbackTitle;
+  return {
+    slide_instance_id: `inline:${payload.imageUrl}`,
+    period_id: activePeriodId.value,
+    slide_id: fallbackTitle,
+    page_index: 0,
+    image_url: payload.imageUrl,
+    source_file_url: null,
+    slide_type: "PPT 图片预览",
+    visual_content_type: "inline_markdown",
+    extracted_text: fallbackSummary,
+    vlm_summary: fallbackSummary,
+    visual_entities: [],
+    formula_notes: [],
+    renderer_type: "slide_card",
+    interaction_context: {
+      material_id: currentMaterial.value?.material_id ?? "",
+      period_id: activePeriodId.value,
+      slide_instance_id: `inline:${payload.imageUrl}`,
+      slide_id: fallbackTitle,
+      anchor_type: "slide",
+    },
+  };
+}
+
+/**
+ * 作用：
+ *   打开正文 Markdown PPT 图片的大图预览，并优先复用当前材料中已有的 slide 元数据。
+ *
+ * 调用场景：
+ *   `MarkdownContent` 识别到正文中的 PPT 图片点击或键盘打开事件后调用。
+ */
+function openInlinePptPreview(payload: InlinePptPreviewPayload): void {
+  lastInlinePptPreviewTrigger.value = payload.triggerElement;
+  const matchedSlide = findSlideByImageUrl(payload.imageUrl);
+  openSlidePreview(matchedSlide ?? buildInlineFallbackSlide(payload));
 }
 
 /**
@@ -1915,6 +1996,10 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
   if (event.key !== "Escape") {
     return;
   }
+  if (previewingSlide.value) {
+    closeSlidePreview();
+    return;
+  }
   if (selectionQuestionToolbar.value) {
     closeSelectionQuestionToolbar();
     return;
@@ -2286,6 +2371,8 @@ function appendDeepChatQuestionMessages(
  */
 function closeSlidePreview(): void {
   previewingSlide.value = null;
+  lastInlinePptPreviewTrigger.value?.focus();
+  lastInlinePptPreviewTrigger.value = null;
 }
 
 /**
@@ -2875,6 +2962,7 @@ watch(questionDeepChatHistory, () => {
                 buildCitationTextPolishingStateLookup(section.citation_sources)
               "
               @open-citation-slide-preview="openCitationSlidePreview"
+              @open-inline-ppt-preview="openInlinePptPreview"
               @ask-citation-question="openCitationQuestion(section, $event)"
               @citation-opened="handleCitationOpened"
               @citation-polish-ensure="handleCitationTextPolishingEnsure"
@@ -3030,6 +3118,7 @@ watch(questionDeepChatHistory, () => {
                 :content-with-cite="activePeriod.companion_block.content"
                 :citation-sources="[]"
                 @open-citation-slide-preview="openCitationSlidePreview"
+                @open-inline-ppt-preview="openInlinePptPreview"
               />
             </details>
           </div>
@@ -3103,6 +3192,7 @@ watch(questionDeepChatHistory, () => {
                   buildCitationTextPolishingStateLookup(section.citation_sources)
                 "
                 @open-citation-slide-preview="openCitationSlidePreview"
+                @open-inline-ppt-preview="openInlinePptPreview"
                 @ask-citation-question="openCitationQuestion(section, $event)"
                 @citation-opened="handleCitationOpened"
                 @citation-polish-ensure="handleCitationTextPolishingEnsure"
@@ -3158,6 +3248,7 @@ watch(questionDeepChatHistory, () => {
                   :content-with-cite="block.content"
                   :citation-sources="[]"
                   @open-citation-slide-preview="openCitationSlidePreview"
+                  @open-inline-ppt-preview="openInlinePptPreview"
                 />
               </div>
               <p
@@ -3269,6 +3360,7 @@ watch(questionDeepChatHistory, () => {
               :content-with-cite="block.content"
               :citation-sources="[]"
               @open-citation-slide-preview="openCitationSlidePreview"
+              @open-inline-ppt-preview="openInlinePptPreview"
             />
           </div>
           </template>
@@ -3287,6 +3379,7 @@ watch(questionDeepChatHistory, () => {
               :content-with-cite="block.content"
               :citation-sources="[]"
               @open-citation-slide-preview="openCitationSlidePreview"
+              @open-inline-ppt-preview="openInlinePptPreview"
             />
           </div>
           <QuizInteractiveBlock
@@ -3366,6 +3459,7 @@ watch(questionDeepChatHistory, () => {
                 buildCitationTextPolishingStateLookup(section.citation_sources)
               "
               @open-citation-slide-preview="openCitationSlidePreview"
+              @open-inline-ppt-preview="openInlinePptPreview"
               @ask-citation-question="openCitationQuestion(section, $event)"
               @citation-opened="handleCitationOpened"
               @citation-polish-ensure="handleCitationTextPolishingEnsure"
@@ -3567,7 +3661,13 @@ watch(questionDeepChatHistory, () => {
       <div class="preview-shell">
         <div class="preview-header">
           <div>
-            <strong>第 {{ previewingSlide.page_index }} 页</strong>
+            <strong>
+              {{
+                previewingSlide.page_index > 0
+                  ? `第 ${previewingSlide.page_index} 页`
+                  : "PPT 图片预览"
+              }}
+            </strong>
             <p class="preview-meta">
               {{ previewingSlide.slide_type }} / {{ previewingSlide.visual_content_type }}
             </p>

@@ -22,6 +22,8 @@ from study_content_opt.material_editing import (
 from study_content_opt.system_a.graphs.assembly.schemas import (
     LLMPPTLineInsertionResponse,
 )
+from study_content_opt.system_a.graphs.assembly.models import LearningMaterial
+from study_content_opt.material_editing.service import MaterialLinePatchService
 
 
 @dataclass(frozen=True)
@@ -149,6 +151,70 @@ def convert_ppt_insertions_to_patch_requests(
                     end_line=insertion.target.end_line,
                 ),
                 match=LinePatchMatch(text=insertion.match_text),
+                payload=LinePatchPayload(
+                    kind="markdown",
+                    content=insertion.markdown,
+                    slide_id=insertion.slide_id,
+                    metadata={
+                        "slide_url": insertion.slide_url,
+                        "reason": insertion.reason,
+                    },
+                ),
+            )
+        )
+    return requests
+
+
+def apply_ppt_insertions_to_current_snapshot(
+    *,
+    material: LearningMaterial,
+    response: LLMPPTLineInsertionResponse,
+    service: MaterialLinePatchService | None = None,
+) -> list[LinePatchRequest]:
+    """把 PPT 插入响应对齐到当前快照文本。
+
+    作用：
+        LLM 只负责决定插入位置和图片选择，`match_text` 由当前最新投影中的真实行文本回填，
+        以避免模型摘抄漂移导致整批 patch 被拒绝。
+
+    关键输入输出：
+        输入为学习材料和结构化插入响应；输出为可直接构建 batch 的 patch 请求列表。
+
+    调用场景：
+        `insert_ppt_line_patches()` 在构造 batch 前调用。
+    """
+
+    patch_service = service or MaterialLinePatchService()
+    projection = patch_service.build_latest_projection(material)
+    section_lookup = {section.section_id: section for section in projection.sections}
+    requests: list[LinePatchRequest] = []
+    for insertion in response.insertions:
+        section = section_lookup.get(insertion.target.section_id)
+        if section is None:
+            raise ValueError(
+                f"section is not available in latest projection: section_id={insertion.target.section_id}"
+            )
+        start_idx = insertion.target.start_line - 1
+        end_idx = insertion.target.end_line - 1
+        if start_idx < 0 or end_idx >= len(section.line_snapshots):
+            raise ValueError(
+                "target lines are outside latest projection: "
+                f"section_id={insertion.target.section_id}, "
+                f"start_line={insertion.target.start_line}, end_line={insertion.target.end_line}"
+            )
+        current_text = "\n".join(
+            line.text for line in section.line_snapshots[start_idx : end_idx + 1]
+        )
+        requests.append(
+            LinePatchRequest(
+                op=insertion.op,
+                target=LinePatchTarget(
+                    period_id=insertion.target.period_id,
+                    section_id=insertion.target.section_id,
+                    start_line=insertion.target.start_line,
+                    end_line=insertion.target.end_line,
+                ),
+                match=LinePatchMatch(text=current_text),
                 payload=LinePatchPayload(
                     kind="markdown",
                     content=insertion.markdown,

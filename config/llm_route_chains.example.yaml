@@ -60,6 +60,12 @@ period_section_plan:
   - provider: google_genai
     model: gemini-3.1-pro
 
+# Period section emphasis review 阶段：审阅 planned sections 的强调等级、证据强度和展开预算。
+# 调用画像：中频（每个 period 约 1 次），中等 token。
+period_section_emphasis_review:
+  - provider: openai
+    model: gpt-5.5
+
 # Period 策略编排阶段：根据单个 period 上下文决定默认策略例外和可选策略启用。
 # 调用画像：中频（每个 period 约 1 次），中等 token。
 period_strategy_orchestration:
@@ -81,6 +87,12 @@ raw_material_subtitle_explanations:
 # 视觉 statement 策略：基于画面信息生成直接陈述型讲解。
 # 调用画像：中到高频（按 period 和策略选择触发），中等 token，包含视觉输入。
 strategy_execution_vision_statement:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 视觉 concept_motivation 策略：基于画面信息生成概念提出动机说明。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token，包含视觉输入。
+strategy_execution_vision_concept_motivation:
   - provider: google_genai
     model: gemini-3.1-pro
 
@@ -123,6 +135,12 @@ strategy_execution_vision_quiz:
 # 文本 statement 策略：基于字幕和上下文生成直接陈述型讲解。
 # 调用画像：中到高频（按 period 和策略选择触发），中等 token。
 strategy_execution_text_statement:
+  - provider: google_genai
+    model: gemini-3.1-pro
+
+# 文本 concept_motivation 策略：基于字幕和上下文生成概念提出动机说明。
+# 调用画像：中到高频（按 period 和策略选择触发），中等 token。
+strategy_execution_text_concept_motivation:
   - provider: google_genai
     model: gemini-3.1-pro
 

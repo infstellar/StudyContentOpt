@@ -171,7 +171,7 @@ class LLMStrategyFragmentItem(BaseModel):
 class LLMStrategyFragmentResponse(BaseModel):
     """单个策略执行结果。"""
 
-    fragments: list[LLMStrategyFragmentItem] = Field(default_factory=list, max_length=3)
+    fragments: list[LLMStrategyFragmentItem] = Field(default_factory=list, max_length=4)
 
 
 class LLMFAQStrategyFragmentItem(BaseModel):
@@ -316,6 +316,32 @@ class LLMPeriodSectionPlanResponse(BaseModel):
     """section planner 的结构化输出。"""
 
     sections: list[LLMPeriodSectionPlanItem] = Field(default_factory=list)
+
+
+class LLMSectionEmphasisReviewItem(BaseModel):
+    """section emphasis reviewer 输出的单个 section 审校项。
+
+    作用：
+        承载 LLM 对 planned section 的强调等级、证据强度、展开预算和策略边界判断。
+
+    调用场景：
+        `period_section_emphasis_review` 结构化输出阶段使用。
+    """
+
+    period_id: str
+    section_id: str
+    emphasis_level: Literal["high", "normal", "low", "administrative"]
+    evidence_strength: Literal["strong", "medium", "weak"]
+    expansion_budget: Literal["full", "normal", "concise", "one_paragraph", "skip"]
+    allowed_strategy_names: list[str] = Field(default_factory=list)
+    disallowed_strategy_names: list[str] = Field(default_factory=list)
+    rationale: str = ""
+
+
+class LLMPeriodSectionEmphasisReviewResponse(BaseModel):
+    """section emphasis reviewer 的结构化输出。"""
+
+    sections: list[LLMSectionEmphasisReviewItem] = Field(default_factory=list)
 
 
 class LLMSectionContributionItem(BaseModel):

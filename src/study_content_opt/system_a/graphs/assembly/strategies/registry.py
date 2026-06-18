@@ -12,6 +12,9 @@ from __future__ import annotations
 from study_content_opt.config import AppSettings
 from study_content_opt.system_a.graphs.assembly.models import InputScope
 from study_content_opt.system_a.graphs.assembly.strategies.base import TeachingStrategy
+from study_content_opt.system_a.graphs.assembly.strategies.concept_motivation import (
+    ConceptMotivationStrategy,
+)
 from study_content_opt.system_a.graphs.assembly.strategies.faq import FAQStrategy
 from study_content_opt.system_a.graphs.assembly.strategies.intuitive_explanation import (
     IntuitiveExplanationStrategy,
@@ -110,6 +113,7 @@ def build_default_strategy_registry(settings: AppSettings) -> StrategyRegistry:
     return StrategyRegistry(
         [
             StatementStrategy(settings),
+            ConceptMotivationStrategy(settings),
             IntuitiveExplanationStrategy(settings),
             WorkedExampleStrategy(settings),
             RhetoricalQuestionStrategy(settings),

@@ -59,6 +59,7 @@ from study_content_opt.system_a.graphs.assembly.models import (
     ContentCore,
     CourseOverview,
     LearningMaterial,
+    PeriodSectionEmphasisPlan,
     PeriodSectionPlan,
     PlannedSection,
     QuizOptionPayload,
@@ -68,12 +69,16 @@ from study_content_opt.system_a.graphs.assembly.models import (
     RawMaterialPeriodExplanation,
     RawMaterialSubtitleExplanation,
     SectionContribution,
+    SectionEmphasisReview,
     StrategyFragment,
     StrategyPlan,
 )
 from study_content_opt.system_a.graphs.assembly.nodes import (
+    _filter_section_contributions_by_emphasis_review,
+    _normalize_period_section_emphasis_plan,
     build_content_core,
     build_course_overview_layer,
+    build_period_section_emphasis_review,
     build_period_section_plan,
     build_period_summary_layer,
     build_raw_material_explanation_layer,
@@ -86,6 +91,7 @@ from study_content_opt.system_a.graphs.assembly.orchestration import normalize_s
 from study_content_opt.system_a.graphs.assembly.prompts import (
     build_faq_strategy_execution_prompt,
     build_global_strategy_orchestration_prompt,
+    build_period_section_emphasis_review_prompt,
     build_period_section_planning_prompt,
     build_period_strategy_orchestration_prompt,
     build_period_summary_prompt,
@@ -100,6 +106,7 @@ from study_content_opt.system_a.graphs.assembly.schemas import (
     LLMComposedSectionResponse,
     LLMFAQStrategyFragmentResponse,
     LLMGlobalStrategyPlanResponse,
+    LLMPeriodSectionEmphasisReviewResponse,
     LLMPeriodSectionPlanResponse,
     LLMPeriodStrategyExclusion,
     LLMPeriodStrategyInclusion,
@@ -288,6 +295,7 @@ class _RecordingSinglePeriodStrategy:
         self.seen_raw_transcripts: list[str | None] = []
         self.seen_include_slide_images: list[bool] = []
         self.seen_section_plan_ids: list[str | None] = []
+        self.seen_section_emphasis_plan_ids: list[str | None] = []
         self.seen_baseline_fragment_contents: list[list[str]] = []
 
     def run(self, context) -> list[StrategyFragment]:
@@ -297,6 +305,11 @@ class _RecordingSinglePeriodStrategy:
         self.seen_include_slide_images.append(context.include_slide_images)
         self.seen_section_plan_ids.append(
             context.section_plan.period_id if context.section_plan is not None else None
+        )
+        self.seen_section_emphasis_plan_ids.append(
+            context.section_emphasis_plan.period_id
+            if context.section_emphasis_plan is not None
+            else None
         )
         self.seen_baseline_fragment_contents.append(
             [fragment.content for fragment in context.baseline_fragments]
@@ -710,7 +723,335 @@ def test_build_period_section_plan_records_single_section_emphasis_issue(
         AppSettings(llm_model="test-model", llm_cache_enabled=False),
     )
 
-    assert any("may miss teacher emphasis allocation" in item for item in state["validation_issues"])
+    assert any(
+        "may miss teacher emphasis allocation" in item for item in state["validation_issues"]
+    )
+
+
+def test_normalize_period_section_emphasis_plan_clamps_unknown_strategy_and_missing_section() -> (
+    None
+):
+    """section emphasis review 归一化应忽略未知 section 并补齐缺失项。"""
+
+    plan = PeriodSectionPlan(
+        period_id="period_001",
+        sections=[
+            PlannedSection(
+                section_id="section_period_001_001",
+                period_id="period_001",
+                order=1,
+                title="重点讲解",
+                learning_goal="理解重点。",
+                section_role="exposition",
+                boundary_rationale="重点内容。",
+            ),
+            PlannedSection(
+                section_id="section_period_001_002",
+                period_id="period_001",
+                order=2,
+                title="补充说明",
+                learning_goal="理解补充说明。",
+                section_role="clarification",
+                boundary_rationale="补充内容。",
+            ),
+        ],
+    )
+    response = LLMPeriodSectionEmphasisReviewResponse(
+        sections=[
+            {
+                "period_id": "period_001",
+                "section_id": "section_period_001_001",
+                "emphasis_level": "high",
+                "evidence_strength": "strong",
+                "expansion_budget": "full",
+                "allowed_strategy_names": ["statement", "unknown"],
+                "disallowed_strategy_names": ["quiz"],
+                "rationale": "老师反复强调。",
+            },
+            {
+                "period_id": "period_001",
+                "section_id": "section_unknown",
+                "emphasis_level": "low",
+                "evidence_strength": "weak",
+                "expansion_budget": "skip",
+                "allowed_strategy_names": [],
+                "disallowed_strategy_names": [],
+                "rationale": "未知 section。",
+            },
+        ]
+    )
+
+    plan_result, warnings = _normalize_period_section_emphasis_plan(
+        period=plan.period_id,
+        plan=plan,
+        response=response,
+        registered_strategy_names=["statement", "quiz"],
+    )
+
+    assert [item.section_id for item in plan_result.sections] == [
+        "section_period_001_001",
+        "section_period_001_002",
+    ]
+    assert plan_result.sections[0].emphasis_level == "high"
+    assert plan_result.sections[0].allowed_strategy_names == ["statement"]
+    assert plan_result.sections[1].expansion_budget == "one_paragraph"
+    assert any("unknown" in item for item in warnings)
+    assert any("missing review" in item for item in warnings)
+
+
+def test_period_level_emphasis_issue_does_not_clamp_specific_section_review() -> None:
+    """period 级重点分配提醒不应误伤具体 section 的 review 预算。"""
+
+    plan = PeriodSectionPlan(
+        period_id="period_001",
+        sections=[
+            PlannedSection(
+                section_id="section_period_001_001",
+                period_id="period_001",
+                order=1,
+                title="核心推导",
+                learning_goal="理解核心推导。",
+                section_role="exposition",
+                source_subtitle_ids=["sub_0001"],
+                boundary_rationale="老师反复推进推导。",
+            )
+        ],
+    )
+    response = LLMPeriodSectionEmphasisReviewResponse(
+        sections=[
+            {
+                "period_id": "period_001",
+                "section_id": "section_period_001_001",
+                "emphasis_level": "high",
+                "evidence_strength": "strong",
+                "expansion_budget": "full",
+                "allowed_strategy_names": ["statement", "worked_example"],
+                "disallowed_strategy_names": [],
+                "rationale": "老师反复强调并推导。",
+            }
+        ]
+    )
+
+    plan_result, warnings = _normalize_period_section_emphasis_plan(
+        period=plan.period_id,
+        plan=plan,
+        response=response,
+        registered_strategy_names=["statement", "worked_example"],
+    )
+
+    assert plan_result.sections[0].emphasis_level == "high"
+    assert plan_result.sections[0].expansion_budget == "full"
+    assert warnings == []
+
+
+def test_period_section_emphasis_review_prompt_ignores_validation_issues() -> None:
+    """emphasis review prompt 不应再读取 validation issue 作为输入。"""
+
+    period = _build_periods()[0]
+    context = build_section_planning_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup={item.subtitle_id: item for item in _build_subtitles()},
+    )
+    section_plan = PeriodSectionPlan(
+        period_id="period_001",
+        sections=[
+            PlannedSection(
+                section_id="section_period_001_001",
+                period_id="period_001",
+                order=1,
+                title="重点讲解",
+                learning_goal="理解重点。",
+                section_role="exposition",
+                boundary_rationale="重点内容。",
+            )
+        ],
+    )
+
+    prompt = build_period_section_emphasis_review_prompt(
+        context=context,
+        section_plan=section_plan,
+        strategy_catalog_text="statement, worked_example, quiz",
+        global_teacher_emphasis="老师多次强调了这一段是重点。",
+    )
+
+    assert "validation issue" not in prompt
+    assert "low-information chunk" not in prompt
+
+
+def test_filter_section_contributions_by_emphasis_review_blocks_disallowed_and_skip_sections() -> (
+    None
+):
+    """composer 前过滤应阻止 skip 和禁止策略被保留。"""
+
+    emphasis_plan = PeriodSectionEmphasisPlan(
+        period_id="period_001",
+        sections=[
+            SectionEmphasisReview(
+                period_id="period_001",
+                section_id="section_period_001_001",
+                emphasis_level="low",
+                evidence_strength="weak",
+                expansion_budget="skip",
+                allowed_strategy_names=["statement"],
+                disallowed_strategy_names=["worked_example"],
+                rationale="练习等待。",
+            ),
+            SectionEmphasisReview(
+                period_id="period_001",
+                section_id="section_period_001_002",
+                emphasis_level="normal",
+                evidence_strength="medium",
+                expansion_budget="one_paragraph",
+                allowed_strategy_names=["statement", "intuitive_explanation"],
+                disallowed_strategy_names=["worked_example", "quiz"],
+                rationale="补充说明。",
+            ),
+        ],
+    )
+    contributions = [
+        SectionContribution(
+            contribution_id="C0001",
+            period_id="period_001",
+            section_id="section_period_001_001",
+            strategy_name="worked_example",
+            content="should drop",
+        ),
+        SectionContribution(
+            contribution_id="C0002",
+            period_id="period_001",
+            section_id="section_period_001_002",
+            strategy_name="statement",
+            content="keep",
+        ),
+        SectionContribution(
+            contribution_id="C0003",
+            period_id="period_001",
+            section_id="section_period_001_002",
+            strategy_name="quiz",
+            content="drop",
+        ),
+    ]
+
+    filtered, warnings = _filter_section_contributions_by_emphasis_review(
+        contributions=contributions,
+        emphasis_plan=emphasis_plan,
+    )
+
+    assert [item.contribution_id for item in filtered] == ["C0002"]
+    assert any("skip" in item for item in warnings)
+    assert any("worked_example" in item for item in warnings)
+    assert any("quiz" in item for item in warnings)
+
+
+def test_courses_64598_style_weak_evidence_section_is_not_amplified() -> None:
+    """类似 64598 课堂练习等待的弱证据 section 不应被多策略放大。"""
+
+    emphasis_plan = PeriodSectionEmphasisPlan(
+        period_id="period_003",
+        sections=[
+            SectionEmphasisReview(
+                period_id="period_003",
+                section_id="section_period_003_002",
+                emphasis_level="low",
+                evidence_strength="weak",
+                expansion_budget="one_paragraph",
+                allowed_strategy_names=["statement"],
+                disallowed_strategy_names=[
+                    "worked_example",
+                    "rhetorical_question",
+                    "multi_perspective",
+                    "quiz",
+                ],
+                rationale="老师只是让学生练习和等待，没有推进新的主线概念。",
+            )
+        ],
+    )
+    contributions = [
+        SectionContribution(
+            contribution_id="C0001",
+            period_id="period_003",
+            section_id="section_period_003_002",
+            strategy_name="statement",
+            content="保留一句必要说明。",
+            source_subtitle_ids=["sub_0062", "sub_0063"],
+            source_slide_ids=["slide_0050"],
+        ),
+        SectionContribution(
+            contribution_id="C0002",
+            period_id="period_003",
+            section_id="section_period_003_002",
+            strategy_name="worked_example",
+            content="不应展开成例题。",
+        ),
+        SectionContribution(
+            contribution_id="C0003",
+            period_id="period_003",
+            section_id="section_period_003_002",
+            strategy_name="multi_perspective",
+            content="不应多角度扩写。",
+        ),
+    ]
+
+    filtered, warnings = _filter_section_contributions_by_emphasis_review(
+        contributions=contributions,
+        emphasis_plan=emphasis_plan,
+    )
+
+    assert [item.contribution_id for item in filtered] == ["C0001"]
+    assert any("worked_example" in item for item in warnings)
+    assert any("multi_perspective" in item for item in warnings)
+
+
+def test_high_value_mainline_section_keeps_allowed_contributions() -> None:
+    """高价值推导或例题 section 不应被预算过滤误删必要 contribution。"""
+
+    emphasis_plan = PeriodSectionEmphasisPlan(
+        period_id="period_010",
+        sections=[
+            SectionEmphasisReview(
+                period_id="period_010",
+                section_id="section_period_010_001",
+                emphasis_level="high",
+                evidence_strength="strong",
+                expansion_budget="full",
+                allowed_strategy_names=["statement", "worked_example", "multi_perspective"],
+                disallowed_strategy_names=[],
+                rationale="老师反复推导并结合例题讲解。",
+            )
+        ],
+    )
+    contributions = [
+        SectionContribution(
+            contribution_id="C0001",
+            period_id="period_010",
+            section_id="section_period_010_001",
+            strategy_name="statement",
+            content="主线定义。",
+        ),
+        SectionContribution(
+            contribution_id="C0002",
+            period_id="period_010",
+            section_id="section_period_010_001",
+            strategy_name="worked_example",
+            content="关键例题。",
+        ),
+        SectionContribution(
+            contribution_id="C0003",
+            period_id="period_010",
+            section_id="section_period_010_001",
+            strategy_name="multi_perspective",
+            content="多角度解释。",
+        ),
+    ]
+
+    filtered, warnings = _filter_section_contributions_by_emphasis_review(
+        contributions=contributions,
+        emphasis_plan=emphasis_plan,
+    )
+
+    assert [item.contribution_id for item in filtered] == ["C0001", "C0002", "C0003"]
+    assert warnings == []
 
 
 def test_normalize_strategy_plan_defaults_to_all_default_enabled_single_period_strategies() -> None:
@@ -734,6 +1075,7 @@ def test_normalize_strategy_plan_defaults_to_all_default_enabled_single_period_s
 
     assert plan.period_strategy_map["period_001"] == [
         "statement",
+        "concept_motivation",
         "intuitive_explanation",
         "worked_example",
         "rhetorical_question",
@@ -742,6 +1084,7 @@ def test_normalize_strategy_plan_defaults_to_all_default_enabled_single_period_s
     ]
     assert plan.period_strategy_map["period_002"] == [
         "statement",
+        "concept_motivation",
         "intuitive_explanation",
         "worked_example",
         "rhetorical_question",
@@ -774,6 +1117,7 @@ def test_normalize_strategy_plan_applies_reasoned_exclusions() -> None:
 
     assert plan.period_strategy_map["period_001"] == [
         "statement",
+        "concept_motivation",
         "intuitive_explanation",
         "worked_example",
         "rhetorical_question",
@@ -781,6 +1125,7 @@ def test_normalize_strategy_plan_applies_reasoned_exclusions() -> None:
     ]
     assert plan.period_strategy_map["period_002"] == [
         "statement",
+        "concept_motivation",
         "intuitive_explanation",
         "worked_example",
         "rhetorical_question",
@@ -814,6 +1159,7 @@ def test_normalize_strategy_plan_applies_reasoned_optional_inclusions() -> None:
 
     assert plan.period_strategy_map["period_001"] == [
         "statement",
+        "concept_motivation",
         "intuitive_explanation",
         "worked_example",
         "rhetorical_question",
@@ -823,6 +1169,7 @@ def test_normalize_strategy_plan_applies_reasoned_optional_inclusions() -> None:
     ]
     assert plan.period_strategy_map["period_002"] == [
         "statement",
+        "concept_motivation",
         "intuitive_explanation",
         "worked_example",
         "rhetorical_question",
@@ -871,6 +1218,7 @@ def test_normalize_strategy_plan_ignores_invalid_exclusions() -> None:
 
     assert plan.period_strategy_map["period_001"] == [
         "statement",
+        "concept_motivation",
         "intuitive_explanation",
         "worked_example",
         "rhetorical_question",
@@ -879,6 +1227,7 @@ def test_normalize_strategy_plan_ignores_invalid_exclusions() -> None:
     ]
     assert plan.period_strategy_map["period_002"] == [
         "statement",
+        "concept_motivation",
         "intuitive_explanation",
         "worked_example",
         "rhetorical_question",
@@ -1086,6 +1435,7 @@ def test_route_chain_configs_remove_legacy_strategy_orchestration() -> None:
         assert "\nstrategy_orchestration:" not in text
         assert "\nperiod_strategy_orchestration:" in text
         assert "\nglobal_strategy_orchestration:" in text
+        assert "\nperiod_section_emphasis_review:" in text
         assert "model: gpt-5.5" in text
 
 
@@ -1146,6 +1496,66 @@ def test_build_strategy_execution_prompt_includes_statement_baseline_for_non_sta
     assert "互补内容" in prompt
     assert "避免重复 statement" in prompt
     assert "可以简短承接" in prompt
+
+
+def test_strategy_execution_prompt_includes_section_emphasis_budget_review() -> None:
+    """普通策略 prompt 应把 section emphasis review 变成明确输出约束。"""
+
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    section_plan = PeriodSectionPlan(
+        period_id="period_001",
+        sections=[
+            PlannedSection(
+                section_id="section_period_001_001",
+                period_id="period_001",
+                order=1,
+                title="低证据补充",
+                learning_goal="理解它只是补充。",
+                section_role="clarification",
+                boundary_rationale="老师只是提了一嘴。",
+            )
+        ],
+    )
+    emphasis_plan = PeriodSectionEmphasisPlan(
+        period_id="period_001",
+        sections=[
+            SectionEmphasisReview(
+                period_id="period_001",
+                section_id="section_period_001_001",
+                emphasis_level="low",
+                evidence_strength="weak",
+                expansion_budget="one_paragraph",
+                allowed_strategy_names=["statement"],
+                disallowed_strategy_names=["worked_example"],
+                rationale="老师只是提了一嘴。",
+            )
+        ],
+    )
+    context = build_single_period_context(
+        period=_build_periods()[0],
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+        section_plan=section_plan,
+        section_emphasis_plan=emphasis_plan,
+    )
+
+    prompt = build_strategy_execution_prompt(
+        strategy_name="worked_example",
+        description="test",
+        applicability_hint="test",
+        source_tag="test",
+        task_instruction="生成例题。",
+        context=context,
+        style_instruction="",
+    )
+
+    assert "section emphasis budget review" in prompt
+    assert "expansion_budget: one_paragraph" in prompt
+    assert "disallowed_strategy_names: worked_example" in prompt
+    assert "必须遵守每个 section" in prompt
+    assert "不要使用展开型讲解" in prompt
 
 
 def test_statement_prompt_does_not_inject_statement_baseline() -> None:
@@ -1318,6 +1728,117 @@ def test_period_section_planning_prompt_guides_emphasis_allocation() -> None:
     assert "boundary_rationale" in prompt
 
 
+def test_period_section_emphasis_review_prompt_guides_budget_allocation() -> None:
+    """section emphasis review prompt 应明确区分提一嘴与反复强调，并拒绝硬性字数规则。"""
+
+    period = _build_periods()[0].model_copy(
+        update={
+            "title": "强调预算测试",
+            "teaching_goal": "判断重点分配是否合理。",
+        }
+    )
+    context = build_section_planning_context(
+        period=period,
+        chunks=_build_chunks()[:1],
+        subtitle_lookup={item.subtitle_id: item for item in _build_subtitles()},
+    )
+    section_plan = PeriodSectionPlan(
+        period_id="period_001",
+        sections=[
+            PlannedSection(
+                section_id="section_period_001_001",
+                period_id="period_001",
+                order=1,
+                title="重点讲解",
+                learning_goal="理解重点。",
+                section_role="exposition",
+                boundary_rationale="重点内容。",
+            )
+        ],
+    )
+
+    prompt = build_period_section_emphasis_review_prompt(
+        context=context,
+        section_plan=section_plan,
+        strategy_catalog_text="statement, worked_example, quiz",
+        global_teacher_emphasis="老师多次强调了这一段是重点。",
+    )
+
+    assert "section emphasis budget reviewer" in prompt
+    assert "老师只是提了一嘴" in prompt
+    assert "老师反复推进的教学重点" in prompt
+    assert "不设置硬性字符数上限" in prompt
+    assert "full" in prompt
+    assert "skip" in prompt
+    assert "planned sections" in prompt
+    assert "validation issue" not in prompt
+    assert "老师多次强调了这一段是重点" in prompt
+
+
+def test_review_period_section_emphasis_invokes_dedicated_operation(monkeypatch) -> None:
+    """review 节点应使用专门的 LLM operation 并落盘 section emphasis plans。"""
+
+    captured: dict[str, object] = {}
+
+    def _fake_invoke(**kwargs):
+        captured["operation_name"] = kwargs["operation_name"]
+        captured["schema"] = kwargs["schema"]
+        captured["prompt"] = kwargs["invoke_input"]
+        return LLMPeriodSectionEmphasisReviewResponse(
+            sections=[
+                {
+                    "period_id": "period_001",
+                    "section_id": "section_period_001_001",
+                    "emphasis_level": "normal",
+                    "evidence_strength": "medium",
+                    "expansion_budget": "normal",
+                    "allowed_strategy_names": ["statement"],
+                    "disallowed_strategy_names": ["quiz"],
+                    "rationale": "常规重点。",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+    state = build_period_section_emphasis_review(
+        {
+            "content_core": ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1]),
+            "period_section_plans": [
+                PeriodSectionPlan(
+                    period_id="period_001",
+                    sections=[
+                        PlannedSection(
+                            section_id="section_period_001_001",
+                            period_id="period_001",
+                            order=1,
+                            title="重点讲解",
+                            learning_goal="理解重点。",
+                            section_role="exposition",
+                            boundary_rationale="重点内容。",
+                        )
+                    ],
+                )
+            ],
+            "subtitle_units": _build_subtitles()[:2],
+            "validation_issues": [],
+            "course_overview": _build_course_overview(),
+        },
+        AppSettings(llm_model="test-model", llm_cache_enabled=False),
+    )
+
+    assert captured["operation_name"] == "period_section_emphasis_review"
+    assert captured["schema"] is LLMPeriodSectionEmphasisReviewResponse
+    assert state["period_section_emphasis_plans"][0].sections[0].section_id == (
+        "section_period_001_001"
+    )
+    assert state["period_section_emphasis_plans"][0].sections[0].allowed_strategy_names == [
+        "statement"
+    ]
+
+
 def test_build_period_section_plan_does_not_inject_raw_material_explanation(
     monkeypatch,
 ) -> None:
@@ -1450,8 +1971,7 @@ def test_build_raw_material_explanation_layer_builds_subtitle_units_and_companio
     assert explanation.companion_content is not None
     assert "### 原始资料解释" in explanation.companion_content
     assert (
-        "> [字幕 sub_0001 | 00:00-00:10] First part introduction."
-        in explanation.companion_content
+        "> [字幕 sub_0001 | 00:00-00:10] First part introduction." in explanation.companion_content
     )
     assert "> [PPT 第 1 页 | slide_001]" in explanation.companion_content
     assert "第一页在介绍核心概念。" in explanation.companion_content
@@ -1477,7 +1997,9 @@ def test_execute_strategies_injects_raw_transcript_per_strategy(monkeypatch) -> 
     )
     monkeypatch.setattr(
         "study_content_opt.system_a.graphs.assembly.nodes.build_default_strategy_registry",
-        lambda settings: StrategyRegistry([statement_strategy, raw_strategy, summary_only_strategy]),
+        lambda settings: StrategyRegistry(
+            [statement_strategy, raw_strategy, summary_only_strategy]
+        ),
     )
 
     periods = _build_periods()[:1]
@@ -1550,9 +2072,7 @@ def test_execute_strategies_runs_statement_before_parallel_non_statement_strateg
     )
     monkeypatch.setattr(
         "study_content_opt.system_a.graphs.assembly.nodes.build_default_strategy_registry",
-        lambda settings: StrategyRegistry(
-            [statement_strategy, first_strategy, second_strategy]
-        ),
+        lambda settings: StrategyRegistry([statement_strategy, first_strategy, second_strategy]),
     )
 
     state = execute_strategies(
@@ -1569,12 +2089,8 @@ def test_execute_strategies_runs_statement_before_parallel_non_statement_strateg
 
     assert call_log[0] == "statement:period_001"
     assert set(call_log[1:]) == {"first:period_001", "second:period_001"}
-    assert first_strategy.seen_baseline_fragment_contents == [
-        ["statement content for period_001"]
-    ]
-    assert second_strategy.seen_baseline_fragment_contents == [
-        ["statement content for period_001"]
-    ]
+    assert first_strategy.seen_baseline_fragment_contents == [["statement content for period_001"]]
+    assert second_strategy.seen_baseline_fragment_contents == [["statement content for period_001"]]
     assert [fragment.strategy_name for fragment in state["strategy_fragments"]] == [
         "statement",
         "first",
@@ -1668,6 +2184,68 @@ def test_execute_strategies_passes_section_plan_and_builds_contributions(monkeyp
         "section_period_001_001"
     ]
     assert state["section_contributions"][0].strategy_name == "statement"
+    assert strategy.seen_section_emphasis_plan_ids == [None]
+
+
+def test_execute_strategies_passes_section_emphasis_plan_into_context(monkeypatch) -> None:
+    """策略执行层应把 section emphasis review 透传到单 period 上下文。"""
+
+    strategy = _RecordingSinglePeriodStrategy(
+        name="statement",
+        requires_raw_transcript=True,
+        requires_slide_images=False,
+    )
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.build_default_strategy_registry",
+        lambda settings: StrategyRegistry([strategy]),
+    )
+    section_plan = PeriodSectionPlan(
+        period_id="period_001",
+        sections=[
+            PlannedSection(
+                section_id="section_period_001_001",
+                period_id="period_001",
+                order=1,
+                title="概念入口",
+                learning_goal="理解核心概念。",
+                section_role="orientation",
+                source_subtitle_ids=["sub_0001"],
+                boundary_rationale="先建立概念入口。",
+            )
+        ],
+    )
+    emphasis_plan = PeriodSectionEmphasisPlan(
+        period_id="period_001",
+        sections=[
+            SectionEmphasisReview(
+                period_id="period_001",
+                section_id="section_period_001_001",
+                emphasis_level="normal",
+                evidence_strength="medium",
+                expansion_budget="normal",
+                allowed_strategy_names=["statement"],
+                disallowed_strategy_names=["quiz"],
+                rationale="核心概念。",
+            )
+        ],
+    )
+
+    execute_strategies(
+        {
+            "content_core": ContentCore(periods=_build_periods()[:1], chunks=_build_chunks()[:1]),
+            "strategy_plan": StrategyPlan(
+                period_strategy_map={"period_001": ["statement"]},
+                global_strategy_names=[],
+            ),
+            "period_section_plans": [section_plan],
+            "period_section_emphasis_plans": [emphasis_plan],
+            "subtitle_units": _build_subtitles()[:2],
+        },
+        AppSettings(llm_model="test-model"),
+    )
+
+    assert strategy.seen_section_plan_ids == ["period_001"]
+    assert strategy.seen_section_emphasis_plan_ids == ["period_001"]
 
 
 def test_execute_strategies_preserves_fragment_order_when_parallel(monkeypatch) -> None:
@@ -2016,6 +2594,23 @@ def test_render_artifacts_persists_learning_material(tmp_path: Path) -> None:
                     content="课程导读。",
                 )
             ],
+            "period_section_emphasis_plans": [
+                PeriodSectionEmphasisPlan(
+                    period_id="period_001",
+                    sections=[
+                        SectionEmphasisReview(
+                            period_id="period_001",
+                            section_id="section_period_001_001",
+                            emphasis_level="normal",
+                            evidence_strength="medium",
+                            expansion_budget="normal",
+                            allowed_strategy_names=["statement"],
+                            disallowed_strategy_names=["quiz"],
+                            rationale="常规重点。",
+                        )
+                    ],
+                )
+            ],
             "composed_sections": [
                 ComposedSection(
                     section_id="section_before_all_001",
@@ -2051,6 +2646,10 @@ def test_render_artifacts_persists_learning_material(tmp_path: Path) -> None:
     assert "学习目标" in state["learning_material"].course_overview.content
     assert (tmp_path / "learning_material.json").exists()
     assert (tmp_path / "learning_material.md").exists()
+    persisted = json.loads((tmp_path / "learning_material.json").read_text(encoding="utf-8"))
+    assert persisted["period_section_emphasis_plans"][0]["sections"][0]["section_id"] == (
+        "section_period_001_001"
+    )
     assert "课程导读。" in (tmp_path / "learning_material.md").read_text(encoding="utf-8")
 
 
@@ -2113,7 +2712,9 @@ def test_render_artifacts_writes_registered_course_scope(tmp_path: Path) -> None
 
     assert state["learning_material"].course_scope is not None
     assert state["learning_material"].course_scope.profile_scope_id == "course_category:sample"
-    material_payload = json.loads((output_dir / "learning_material.json").read_text(encoding="utf-8"))
+    material_payload = json.loads(
+        (output_dir / "learning_material.json").read_text(encoding="utf-8")
+    )
     assert material_payload["course_scope"]["course_category"] == "sample"
 
 
@@ -2186,9 +2787,7 @@ def test_render_artifacts_applies_line_patches_to_markdown(tmp_path: Path) -> No
         strategy_plan=StrategyPlan(period_strategy_map={"period_001": ["statement"]}),
         sections=[source_section],
     )
-    base_version = MaterialLinePatchService().build_latest_projection(
-        material_for_version
-    ).version
+    base_version = MaterialLinePatchService().build_latest_projection(material_for_version).version
     patch = LinePatchRecord(
         patch_id="patch_slide_0001",
         batch_id="batch_slide_0001",
@@ -2408,9 +3007,7 @@ def test_insert_ppt_line_patches_skips_when_no_insertable_slides(
 
     period = _build_periods()[0].model_copy(
         update={
-            "slide_units": [
-                SlideUnit(slide_id="slide_title", page_index=1, slide_type="title")
-            ]
+            "slide_units": [SlideUnit(slide_id="slide_title", page_index=1, slide_type="title")]
         }
     )
     composed_section = ComposedSection(
@@ -2527,13 +3124,103 @@ def test_insert_ppt_line_patches_rejects_unknown_slide_url(
     assert any("slide URL is not a candidate" in item for item in result["validation_issues"])
 
 
+def test_insert_ppt_line_patches_uses_snapshot_text_when_llm_match_text_drifts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PPT 插入应以已校验行坐标的快照文本兜底，避免摘抄漂移拒绝整批。"""
+
+    period = _build_periods()[0].model_copy(
+        update={
+            "slide_units": [
+                SlideUnit(
+                    slide_id="slide_0001",
+                    page_index=1,
+                    image_path=Path("cache/slides/slide_0001.png"),
+                    vlm_summary="展示单位圆对应傅里叶变换。",
+                    slide_type="content",
+                    visual_content_type=SlideVisualContentType.GRAPHIC_RICH,
+                )
+            ]
+        }
+    )
+    target_line = (
+        "要回答这个问题，我们需要回到 Z 变换与傅里叶变换的定义。当我们在 Z 变换"
+        "中令复变量位于单位圆上时，它就化简为了离散时间傅里叶变换。"
+    )
+    composed_section = ComposedSection(
+        section_id="section_period_001_001",
+        placement="within_period",
+        period_id="period_001",
+        order=1,
+        content=f"### 为什么是单位圆？\n\n{target_line}",
+        fused=False,
+        source_strategy="statement",
+        source_tag="exposition",
+        content_type="基础陈述",
+    )
+
+    def _fake_invoke(**kwargs):
+        """返回行号正确但 match_text 少抄行首的插入计划。"""
+
+        slide_url = "https://viewer.example.com/api/assets?path=cache/slides/slide_0001.png"
+        return LLMPPTLineInsertionResponse.model_validate(
+            {
+                "insertions": [
+                    {
+                        "op": "insert_after",
+                        "target": {
+                            "period_id": "period_001",
+                            "section_id": "section_period_001_001",
+                            "start_line": 3,
+                            "end_line": 3,
+                        },
+                        "match_text": "当我们在 Z 变换中令复变量位于单位圆上时，它就化简为了离散时间傅里叶变换。",
+                        "markdown": f"![PPT 第 1 页]({slide_url})",
+                        "slide_id": "slide_0001",
+                        "slide_url": slide_url,
+                        "reason": "测试摘抄漂移。",
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+
+    result = insert_ppt_line_patches(
+        {
+            "content_core": ContentCore(periods=[period], chunks=_build_chunks()[:1]),
+            "strategy_plan": StrategyPlan(period_strategy_map={"period_001": ["statement"]}),
+            "composed_sections": [composed_section],
+            "validation_issues": [],
+        },
+        AppSettings(
+            llm_model="test-model",
+            llm_cache_enabled=False,
+            public_asset_base_url="https://viewer.example.com",
+        ),
+    )
+
+    assert len(result["line_patches"]) == 1
+    assert result["line_patches"][0].match.text == target_line
+    assert result["validation_issues"] == []
+
+
 def test_assembly_subgraph_places_ppt_line_insertion_before_render() -> None:
-    """assembly 子图应在渲染前执行 PPT line patch 插入节点。"""
+    """assembly 子图应按 section review、composition 和渲染顺序执行关键节点。"""
 
-    builder_source = Path(
-        "src/study_content_opt/system_a/graphs/assembly/builder.py"
-    ).read_text(encoding="utf-8")
+    builder_source = Path("src/study_content_opt/system_a/graphs/assembly/builder.py").read_text(
+        encoding="utf-8"
+    )
 
+    assert builder_source.index('"build_period_section_plan"') < builder_source.index(
+        '"review_period_section_emphasis"'
+    )
+    assert builder_source.index('"review_period_section_emphasis"') < builder_source.index(
+        '"orchestrate_strategies"'
+    )
     assert builder_source.index('"compose_fragments"') < builder_source.index(
         '"insert_ppt_line_patches"'
     )
@@ -2644,7 +3331,9 @@ def test_compose_fragments_uses_planned_sections_without_recutting(monkeypatch) 
         )
     ]
 
-    def _fake_compose_section(*, period, planned_section, contributions, registry, settings, issues):
+    def _fake_compose_section(
+        *, period, planned_section, contributions, registry, settings, issues
+    ):
         return ComposedSection(
             section_id=planned_section.section_id,
             placement="within_period",
@@ -2742,7 +3431,9 @@ def test_compose_fragments_records_unassigned_section_contribution(monkeypatch) 
         )
     ]
 
-    def _fake_compose_section(*, period, planned_section, contributions, registry, settings, issues):
+    def _fake_compose_section(
+        *, period, planned_section, contributions, registry, settings, issues
+    ):
         return ComposedSection(
             section_id=planned_section.section_id,
             placement="within_period",
@@ -2770,6 +3461,89 @@ def test_compose_fragments_records_unassigned_section_contribution(monkeypatch) 
     )
 
     assert any("C9999" in item and "section_missing" in item for item in state["validation_issues"])
+
+
+def test_compose_fragments_filters_low_budget_contributions_before_composer(
+    monkeypatch,
+) -> None:
+    """compose 前应按 emphasis review 过滤低预算 section 的越界 contribution。"""
+
+    period = _build_periods()[0]
+    plan = PeriodSectionPlan(
+        period_id=period.period_id,
+        sections=[
+            PlannedSection(
+                section_id="section_period_001_001",
+                period_id=period.period_id,
+                order=1,
+                title="等待练习",
+                learning_goal="知道这里无需展开。",
+                section_role="application",
+                source_subtitle_ids=["sub_0001"],
+                boundary_rationale="课堂等待练习。",
+            )
+        ],
+    )
+    emphasis_plan = PeriodSectionEmphasisPlan(
+        period_id=period.period_id,
+        sections=[
+            SectionEmphasisReview(
+                period_id=period.period_id,
+                section_id="section_period_001_001",
+                emphasis_level="low",
+                evidence_strength="weak",
+                expansion_budget="skip",
+                allowed_strategy_names=["statement"],
+                disallowed_strategy_names=["worked_example"],
+                rationale="老师只是让学生练习等待。",
+            )
+        ],
+    )
+    contributions = [
+        SectionContribution(
+            contribution_id="C0001",
+            period_id=period.period_id,
+            section_id="section_period_001_001",
+            strategy_name="worked_example",
+            contribution_role="example",
+            content="不应进入 composer。",
+        )
+    ]
+    seen_contribution_ids: list[str] = []
+
+    def _fake_compose_section(
+        *, period, planned_section, contributions, registry, settings, issues
+    ):
+        seen_contribution_ids.extend(item.contribution_id for item in contributions)
+        return ComposedSection(
+            section_id=planned_section.section_id,
+            placement="within_period",
+            period_id=period.period_id,
+            order=planned_section.order,
+            content="### 等待练习\n\n占位正文。",
+            fused=False,
+            planned_section_id=planned_section.section_id,
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.nodes.compose_section_contributions_with_llm",
+        _fake_compose_section,
+    )
+
+    state = compose_fragments(
+        {
+            "content_core": ContentCore(periods=[period], chunks=_build_chunks()[:1]),
+            "strategy_fragments": [],
+            "period_section_plans": [plan],
+            "period_section_emphasis_plans": [emphasis_plan],
+            "section_contributions": contributions,
+            "validation_issues": [],
+        },
+        AppSettings(llm_model="test-model"),
+    )
+
+    assert seen_contribution_ids == []
+    assert any("skip budget" in item for item in state["validation_issues"])
 
 
 def test_compose_fragments_turns_interactive_fragments_into_adaptive_blocks() -> None:
@@ -3236,7 +4010,7 @@ def test_faq_strategy_limits_fragment_count_in_prompt_and_schema() -> None:
 
 
 def test_default_strategy_limits_fragment_count_in_prompt_and_schema() -> None:
-    """普通教学策略应把 GPT 单次结构化输出限制在最多三个片段。"""
+    """普通教学策略应把 GPT 单次结构化输出限制在最多四个片段。"""
 
     subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
     period = _build_periods()[0]
@@ -3257,9 +4031,19 @@ def test_default_strategy_limits_fragment_count_in_prompt_and_schema() -> None:
         context=context,
     )
 
-    assert "返回 1 到 3 个 fragments" in prompt
+    assert "返回 1 到 4 个 fragments" in prompt
     assert "返回 1 到 8 个 fragments" not in prompt
+    assert "`section_id` 只是内容归属锚点，不表示必须覆盖所有 section" in prompt
 
+    LLMStrategyFragmentResponse(
+        fragments=[
+            {
+                "content_type": "基础陈述",
+                "content": f"测试正文 {index}。",
+            }
+            for index in range(4)
+        ]
+    )
     with pytest.raises(ValidationError):
         LLMStrategyFragmentResponse(
             fragments=[
@@ -3267,7 +4051,7 @@ def test_default_strategy_limits_fragment_count_in_prompt_and_schema() -> None:
                     "content_type": "基础陈述",
                     "content": f"测试正文 {index}。",
                 }
-                for index in range(4)
+                for index in range(5)
             ]
         )
 
@@ -5085,6 +5869,169 @@ def test_worked_example_strategy_emits_article_fragment_with_example_role(
     assert fragment.contribution_role == "example"
     assert fragment.source_subtitle_ids == ["sub_0001"]
     assert fragment.structured_payload is None
+
+
+def test_concept_motivation_strategy_is_registered_as_article_strategy(
+    tmp_path: Path,
+) -> None:
+    """默认策略注册表应包含正文融合型概念动机策略。"""
+
+    registry = build_default_strategy_registry(
+        AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    )
+    strategy = registry.get("concept_motivation")
+    catalog = registry.build_catalog_for_prompt()
+
+    assert "concept_motivation" in registry.names()
+    assert strategy.input_scope == "single_period"
+    assert strategy.output_placement == "within_period"
+    assert strategy.composition_mode == "compose_into_article"
+    assert strategy.requires_raw_transcript is True
+    assert strategy.requires_slide_images is True
+    assert "为什么需要引入" in catalog
+    assert "旧视角" in catalog
+
+
+def test_concept_motivation_prompt_requires_problem_role_and_baseline_complement(
+    tmp_path: Path,
+) -> None:
+    """concept motivation prompt 应强调提出问题、旧视角局限、概念作用和 baseline 互补。"""
+
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    section_plan = PeriodSectionPlan(
+        period_id="period_001",
+        sections=[
+            PlannedSection(
+                section_id="section_period_001_001",
+                period_id="period_001",
+                order=1,
+                title="概念入口",
+                learning_goal="理解为什么需要自由度这个概念。",
+                section_role="exposition",
+                source_subtitle_ids=["sub_0001"],
+                boundary_rationale="测试 concept motivation 的 section 锚点。",
+            )
+        ],
+    )
+    context = build_single_period_context(
+        period=_build_periods()[0],
+        chunks=_build_chunks()[:1],
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+        section_plan=section_plan,
+        baseline_fragments=[
+            StrategyFragment(
+                strategy_name="statement",
+                period_id="period_001",
+                content_type="基础陈述",
+                source_tag="exposition",
+                content="statement 已经给出正式定义和主体解释。",
+            )
+        ],
+    )
+    registry = build_default_strategy_registry(
+        AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    )
+
+    prompt = registry.get("concept_motivation").build_prompt(context)
+
+    assert "- name: concept_motivation" in prompt
+    assert "解决什么问题" in prompt
+    assert "旧视角" in prompt
+    assert "新概念" in prompt
+    assert "材料之外" in prompt
+    assert "回到当前 period" in prompt
+    assert "contribution_role" in prompt
+    assert "`supplement`" in prompt
+    assert "section_period_001_001" in prompt
+    assert "statement 已经给出正式定义和主体解释。" in prompt
+    assert "避免重复 statement" in prompt
+    assert "source_subtitle_ids" in prompt
+    assert "source_slide_ids" in prompt
+
+
+def test_concept_motivation_strategy_emits_article_fragment_with_supplement_role(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """concept motivation 策略应输出正文融合 fragment，并保留 supplement 角色和来源。"""
+
+    settings = AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    period = _build_periods()[0]
+    chunks = [item for item in _build_chunks() if item.period_id == period.period_id]
+    subtitle_lookup = {item.subtitle_id: item for item in _build_subtitles()}
+    context = build_single_period_context(
+        period=period,
+        chunks=chunks,
+        subtitle_lookup=subtitle_lookup,
+        include_raw_transcript=True,
+        include_slide_images=False,
+    )
+
+    def _fake_invoke(**kwargs):
+        return LLMStrategyFragmentResponse(
+            fragments=[
+                {
+                    "content_type": "概念动机",
+                    "content": "### 为什么需要自由度\n\n只描述坐标还不够，需要知道系统有多少独立变化方向。",
+                    "section_id": "section_period_001_001",
+                    "contribution_role": "supplement",
+                    "source_subtitle_ids": ["sub_0001"],
+                    "source_slide_ids": [],
+                }
+            ]
+        )
+
+    monkeypatch.setattr(
+        "study_content_opt.system_a.graphs.assembly.strategies.base.invoke_structured_output_with_cache",
+        _fake_invoke,
+    )
+    registry = build_default_strategy_registry(settings)
+
+    fragments = registry.get("concept_motivation").run(context)
+
+    assert len(fragments) == 1
+    fragment = fragments[0]
+    assert fragment.strategy_name == "concept_motivation"
+    assert fragment.composition_mode == "compose_into_article"
+    assert fragment.target_section_id == "section_period_001_001"
+    assert fragment.contribution_role == "supplement"
+    assert fragment.source_subtitle_ids == ["sub_0001"]
+    assert fragment.structured_payload is None
+
+
+def test_section_composition_prompt_guides_concept_motivation_before_mainline(
+    tmp_path: Path,
+) -> None:
+    """composer prompt 应把 concept motivation supplement 视为正式解释前的动机导入。"""
+
+    registry = build_default_strategy_registry(
+        AppSettings(llm_model="test-model", cache_dir=tmp_path / ".cache")
+    )
+    prompt = build_section_composition_prompt(
+        period_id="period_001",
+        period_title="自由度",
+        planned_section_text="- section_id: section_period_001_001\n- title: 概念入口",
+        contribution_text=(
+            "- cite_id: F0001\n"
+            "  strategy_name: concept_motivation\n"
+            "  content_type: supplement\n"
+            "  content: 为什么需要自由度。\n\n"
+            "- cite_id: F0002\n"
+            "  strategy_name: statement\n"
+            "  content_type: mainline\n"
+            "  content: 自由度的定义。"
+        ),
+        integration_hint_text="\n".join(
+            f"- {item.integration_hint}" for item in registry.list_all()
+        ),
+    )
+
+    assert "strategy_name: concept_motivation" in prompt
+    assert "正式定义" in prompt
+    assert "主体解释" in prompt
+    assert "之前" in prompt
 
 
 def test_default_strategy_registry_includes_quiz_strategy(tmp_path: Path) -> None:

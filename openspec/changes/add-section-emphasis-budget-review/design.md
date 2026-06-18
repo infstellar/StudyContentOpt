@@ -74,7 +74,9 @@ review prompt 必须明确要求模型区分“老师只是提了一嘴”和“
 - `one_paragraph`: 最终正文应被压缩到一个短段落，禁止 worked example、multi_perspective、quiz、长 FAQ 等展开型策略。
 - `skip`: 不应生成主正文 contribution；只保留诊断或必要过渡。
 
-实现时策略执行上下文应能读取 review，并在 prompt 中要求策略只为允许 section 产出 contribution。代码层还必须在 contribution 进入 composer 前过滤越界结果：策略不在 `allowed_strategy_names`、策略在 `disallowed_strategy_names`、预算为 `skip`，或 `one_paragraph` 下出现多条/长篇 contribution，都必须被丢弃、截断为低预算兼容形态或记录 warning。
+实现时策略执行上下文应能读取 review，并在 prompt 中要求策略只为允许 section 产出 contribution。代码层还必须在 contribution 进入 composer 前过滤越界结果：策略不在 `allowed_strategy_names`、策略在 `disallowed_strategy_names`、预算为 `skip`，或 `one_paragraph` 下出现多条展开型 contribution，都必须被丢弃、降级为低预算兼容形态或记录 warning。
+
+第一版不设置硬性字符数上限。预算约束只通过策略类型、contribution 数量、contribution 角色、composer 指令和 warning 体现，避免不同课程语速、公式密度和中文表达风格下的固定字数阈值误伤。
 
 ### Decision 5: review 结果落盘为诊断字段，不改变主阅读流
 
@@ -115,4 +117,4 @@ viewer 第一版不展示新字段。这样可以先把生成质量和可观测�
 
 ## Open Questions
 
-- 第一版是否需要为 `concise` 和 `one_paragraph` 设置硬性字符数上限，还是只用 contribution 数量与策略类型约束。建议实现阶段先使用策略类型、contribution 数量和 warning，避免不同课程文字密度下硬阈值误伤。
+- 无。

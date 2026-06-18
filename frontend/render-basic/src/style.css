@@ -686,6 +686,15 @@ button {
   background: #f8fbff;
 }
 
+.markdown-content img.inline-ppt-image {
+  cursor: zoom-in;
+}
+
+.markdown-content img.inline-ppt-image:focus-visible {
+  outline: 3px solid rgba(37, 99, 235, 0.45);
+  outline-offset: 4px;
+}
+
 .markdown-content .inline-cite {
   position: relative;
   display: inline-flex;
@@ -1394,6 +1403,7 @@ button {
 .preview-summary {
   margin: 14px 0 0;
   color: #304156;
+  overflow-wrap: anywhere;
 }
 
 .preview-summary .slide-text-content {

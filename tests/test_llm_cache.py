@@ -3132,6 +3132,98 @@ def test_openai_streaming_fallback_handles_string_response_parser_error(
     assert should_fallback is True
 
 
+def test_openai_streaming_fallback_recovers_trailing_json_validation_error(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """OpenAI 结构化输出返回 JSON 尾随字符时，应启用流式回退恢复。"""
+
+    class _TrailingJsonStructuredModel:
+        """模拟 LangChain structured wrapper 在本地解析阶段抛出 JSON 尾随字符错误。"""
+
+        def with_structured_output(self, schema, **kwargs):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, prompt: str):
+            """抛出真实 Pydantic JSON 解析错误。"""
+
+            return LLMComposedSectionResponse.model_validate_json(
+                '{"sections":[{"content":"原始 JSON。","source_tag":"statement"}]} trailing'
+            )
+
+    class _FakeEvent:
+        """模拟 OpenAI Responses API 流事件。"""
+
+        def __init__(self, event_type: str, *, delta: str | None = None) -> None:
+            """保存事件字段。"""
+
+            self.type = event_type
+            self.delta = delta
+
+    class _FakeResponses:
+        """模拟 OpenAI SDK 的 responses.create 接口。"""
+
+        def __init__(self) -> None:
+            """记录流式 fallback 调用次数。"""
+
+            self.create_calls = 0
+
+        def create(self, **kwargs):
+            """返回可通过 schema 校验的流式 JSON。"""
+
+            self.create_calls += 1
+            return [
+                _FakeEvent(
+                    "response.output_text.delta",
+                    delta=(
+                        '{"sections":[{"content":"fallback 恢复的 section。",'
+                        '"source_tag":"statement","content_type":"主线说明"}]}'
+                    ),
+                ),
+            ]
+
+    class _FakeOpenAIClient:
+        """模拟最小 OpenAI client。"""
+
+        def __init__(self) -> None:
+            """挂载可统计调用次数的 responses 对象。"""
+
+            self.responses = _FakeResponses()
+
+    fake_client = _FakeOpenAIClient()
+    monkeypatch.setattr(
+        "study_content_opt.providers.llm_cache.build_openai_client",
+        lambda settings, operation_name=None, route_override=None: fake_client,
+    )
+
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.5",
+        cache_dir=tmp_path / ".cache",
+        llm_openai_use_responses_api=True,
+        llm_openai_streaming_structured_fallback=True,
+        llm_openai_structured_output_strategy="fallback",
+        _env_file=None,
+    )
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMComposedSectionResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: (
+            _TrailingJsonStructuredModel()
+        ),
+        invoke_input="请输出当前 section 的结构化结果。",
+        operation_name="section_contribution_composition",
+        model_role="text",
+        cache_input_payload={"prompt": "请输出当前 section 的结构化结果。"},
+    )
+
+    assert result.sections[0].content == "fallback 恢复的 section。"
+    assert fake_client.responses.create_calls == 1
+
+
 def test_image_request_timeout_uses_fallback_route(tmp_path: Path) -> None:
     """带图请求遇到超时也应视为可恢复上游错误并切到 fallback。"""
 

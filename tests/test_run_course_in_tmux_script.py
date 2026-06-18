@@ -101,21 +101,15 @@ def _prepare_tmux_launcher_project(tmp_path: Path) -> tuple[Path, dict[str, str]
     return project_copy, env, tmux_log
 
 
-def test_course_tmux_launcher_can_register_missing_material_before_run(
-    tmp_path: Path,
-) -> None:
-    """验证启动脚本可在分析前补齐缺失的稳定 sub_id registry 条目。"""
+def _run_launcher(
+    project_copy: Path,
+    env: dict[str, str],
+    *args: str,
+) -> subprocess.CompletedProcess[str]:
+    """运行课程 tmux 启动脚本，统一测试中的参数和输出捕获方式。"""
 
-    project_copy, env, tmux_log = _prepare_tmux_launcher_project(tmp_path)
-
-    result = subprocess.run(
-        [
-            "bash",
-            str(project_copy / "run_course_in_tmux.sh"),
-            "--register-missing",
-            "71998",
-            "524638",
-        ],
+    return subprocess.run(
+        ["bash", str(project_copy / "run_course_in_tmux.sh"), *args],
         cwd=project_copy,
         env=env,
         capture_output=True,
@@ -123,18 +117,40 @@ def test_course_tmux_launcher_can_register_missing_material_before_run(
         check=False,
     )
 
+
+def _read_generated_wrapper(project_copy: Path) -> str:
+    """读取课程 tmux 启动器生成的 wrapper 脚本正文。"""
+
+    wrapper_paths = sorted((project_copy / "artifacts" / "course_tmux_wrappers").glob("*.sh"))
+    assert len(wrapper_paths) == 1
+    return wrapper_paths[0].read_text(encoding="utf-8")
+
+
+def test_course_tmux_launcher_can_register_missing_material_before_run(
+    tmp_path: Path,
+) -> None:
+    """验证启动脚本可在分析前补齐缺失的稳定 sub_id registry 条目。"""
+
+    project_copy, env, tmux_log = _prepare_tmux_launcher_project(tmp_path)
+
+    result = _run_launcher(project_copy, env, "--register-missing", "71998", "524638")
+
     registry = json.loads(
         (project_copy / "courses" / "course_registry.json").read_text(encoding="utf-8")
     )
     materials = registry["categories"]["71998"]["materials"]
     tmux_calls = tmux_log.read_text(encoding="utf-8")
+    wrapper = _read_generated_wrapper(project_copy)
 
     assert result.returncode == 0, result.stderr
     assert {
         "material_key": "courses_71998_524638",
         "artifact_path": "71998/courses_71998_524638",
     } in materials
-    assert "--course-id 71998 --lesson-id 524638" in tmux_calls
+    assert "course_tmux_wrappers" in tmux_calls
+    assert "--course-id \"${SCO_COURSE_TMUX_COURSE_ID}\"" in wrapper
+    assert "SCO_COURSE_TMUX_COURSE_ID=71998" in wrapper
+    assert "SCO_COURSE_TMUX_LESSON_ID=524638" in wrapper
 
 
 def test_course_tmux_launcher_registers_stable_sub_id_for_legacy_order(
@@ -163,26 +179,14 @@ def test_course_tmux_launcher_registers_stable_sub_id_for_legacy_order(
         encoding="utf-8",
     )
 
-    result = subprocess.run(
-        [
-            "bash",
-            str(project_copy / "run_course_in_tmux.sh"),
-            "--register-missing",
-            "71998",
-            "14",
-        ],
-        cwd=project_copy,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = _run_launcher(project_copy, env, "--register-missing", "71998", "14")
 
     registry = json.loads(
         (project_copy / "courses" / "course_registry.json").read_text(encoding="utf-8")
     )
     materials = registry["categories"]["71998"]["materials"]
     tmux_calls = tmux_log.read_text(encoding="utf-8")
+    wrapper = _read_generated_wrapper(project_copy)
 
     assert result.returncode == 0, result.stderr
     assert {
@@ -193,4 +197,128 @@ def test_course_tmux_launcher_registers_stable_sub_id_for_legacy_order(
         "material_key": "courses_71998_14",
         "artifact_path": "71998/courses_71998_14",
     } not in materials
-    assert "--course-id 71998 --lesson-id 524638" in tmux_calls
+    assert "course_tmux_wrappers" in tmux_calls
+    assert "SCO_COURSE_TMUX_COURSE_ID=71998" in wrapper
+    assert "SCO_COURSE_TMUX_LESSON_ID=524638" in wrapper
+
+
+def test_course_tmux_launcher_injects_default_retry_wrapper(tmp_path: Path) -> None:
+    """验证默认注入命令会在 tmux 内执行 60 秒、最多 6 次的重试策略。"""
+
+    project_copy, env, tmux_log = _prepare_tmux_launcher_project(tmp_path)
+
+    result = _run_launcher(project_copy, env, "--register-missing", "71998", "524638")
+
+    tmux_calls = tmux_log.read_text(encoding="utf-8")
+    wrapper = _read_generated_wrapper(project_copy)
+
+    assert result.returncode == 0, result.stderr
+    assert "bash" in tmux_calls
+    assert "course_tmux_wrappers" in tmux_calls
+    assert "python3 -c" not in tmux_calls
+    assert len(tmux_calls) < 2000
+    assert "SCO_COURSE_TMUX_RETRY_DELAY_SECONDS=60" in wrapper
+    assert "SCO_COURSE_TMUX_MAX_RETRIES=6" in wrapper
+    assert "while true; do" in wrapper
+    assert "sleep \"${SCO_COURSE_TMUX_RETRY_DELAY_SECONDS}\"" in wrapper
+    assert "send_retry_email" in wrapper
+    assert "重试次数已耗尽" in wrapper
+
+
+def test_course_tmux_launcher_reads_retry_and_smtp_from_dotenv(
+    tmp_path: Path,
+) -> None:
+    """验证 `.env` 可覆盖重试参数和 SMTP 配置，并进入 tmux wrapper 环境。"""
+
+    project_copy, env, tmux_log = _prepare_tmux_launcher_project(tmp_path)
+    (project_copy / ".env").write_text(
+        "\n".join(
+            [
+                "SCO_COURSE_TMUX_RETRY_DELAY_SECONDS=3",
+                "SCO_COURSE_TMUX_MAX_RETRIES=2",
+                "SCO_COURSE_TMUX_RETRY_ENABLED=false",
+                "SCO_COURSE_TMUX_SMTP_HOST=smtp.example.com",
+                "SCO_COURSE_TMUX_SMTP_PORT=2525",
+                "SCO_COURSE_TMUX_SMTP_USERNAME=robot@example.com",
+                "SCO_COURSE_TMUX_SMTP_PASSWORD='pass with spaces'",
+                "SCO_COURSE_TMUX_SMTP_USE_TLS=false",
+                "SCO_COURSE_TMUX_SMTP_FROM=robot@example.com",
+                "SCO_COURSE_TMUX_SMTP_TO=owner@example.com",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = _run_launcher(project_copy, env, "--register-missing", "71998", "524638")
+
+    tmux_calls = tmux_log.read_text(encoding="utf-8")
+    wrapper = _read_generated_wrapper(project_copy)
+
+    assert result.returncode == 0, result.stderr
+    assert "course_tmux_wrappers" in tmux_calls
+    assert "SCO_COURSE_TMUX_RETRY_DELAY_SECONDS=3" in wrapper
+    assert "SCO_COURSE_TMUX_MAX_RETRIES=2" in wrapper
+    assert "SCO_COURSE_TMUX_RETRY_ENABLED=false" in wrapper
+    assert "SCO_COURSE_TMUX_SMTP_HOST=smtp.example.com" in wrapper
+    assert "SCO_COURSE_TMUX_SMTP_PORT=2525" in wrapper
+    assert "SCO_COURSE_TMUX_SMTP_PASSWORD=pass\\ with\\ spaces" in wrapper
+    assert "SCO_COURSE_TMUX_SMTP_TO=owner@example.com" in wrapper
+
+
+def test_course_tmux_launcher_rejects_invalid_retry_numbers(tmp_path: Path) -> None:
+    """验证重试次数和等待秒数必须是非负整数，避免 tmux 中才暴露配置错误。"""
+
+    project_copy, env, tmux_log = _prepare_tmux_launcher_project(tmp_path)
+    (project_copy / ".env").write_text(
+        "SCO_COURSE_TMUX_RETRY_DELAY_SECONDS=soon\n",
+        encoding="utf-8",
+    )
+
+    result = _run_launcher(project_copy, env, "--register-missing", "71998", "524638")
+
+    assert result.returncode == 1
+    assert "SCO_COURSE_TMUX_RETRY_DELAY_SECONDS 必须是非负整数" in result.stderr
+    assert not tmux_log.exists()
+
+
+def test_course_tmux_launcher_wrapper_skips_missing_or_failed_smtp(
+    tmp_path: Path,
+) -> None:
+    """验证 SMTP 缺失或发送失败只输出提示，不会中断后续等待和重试。"""
+
+    project_copy, env, tmux_log = _prepare_tmux_launcher_project(tmp_path)
+
+    result = _run_launcher(project_copy, env, "--register-missing", "71998", "524638")
+
+    tmux_calls = tmux_log.read_text(encoding="utf-8")
+    wrapper = _read_generated_wrapper(project_copy)
+
+    assert result.returncode == 0, result.stderr
+    assert "course_tmux_wrappers" in tmux_calls
+    assert "SMTP 通知已跳过：缺少必要配置" in wrapper
+    assert "SMTP 通知发送失败" in wrapper
+    assert "send_retry_email \"${status}\" \"$((attempt + 1))\" || true" in wrapper
+    assert "sleep \"${SCO_COURSE_TMUX_RETRY_DELAY_SECONDS}\"" in wrapper
+
+
+def test_course_tmux_launcher_generated_wrapper_has_valid_bash_syntax(
+    tmp_path: Path,
+) -> None:
+    """生成的 wrapper 脚本必须能被 bash 解析，避免 tmux 中进入续行提示。"""
+
+    project_copy, env, _tmux_log = _prepare_tmux_launcher_project(tmp_path)
+
+    result = _run_launcher(project_copy, env, "--register-missing", "71998", "524638")
+
+    wrapper_paths = sorted((project_copy / "artifacts" / "course_tmux_wrappers").glob("*.sh"))
+    assert result.returncode == 0, result.stderr
+    assert len(wrapper_paths) == 1
+    syntax_result = subprocess.run(
+        ["bash", "-n", str(wrapper_paths[0])],
+        cwd=project_copy,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax_result.returncode == 0, syntax_result.stderr

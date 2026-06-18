@@ -53,10 +53,13 @@ from study_content_opt.system_a.graphs.assembly.models import (
     CourseOverview,
     LearningMaterial,
     PeriodMetadata,
+    PeriodSectionEmphasisPlan,
     PeriodSectionPlan,
     PlannedSection,
     RawMaterialExplanationLayer,
     SectionContribution,
+    SectionEmphasisReview,
+    SectionExpansionBudget,
     SinglePeriodStrategyContext,
     StrategyFragment,
     StrategyPlan,
@@ -68,15 +71,17 @@ from study_content_opt.system_a.graphs.assembly.ppt_line_insertion import (
     PPTInsertionSlideCandidate,
     PPTLineSnapshot,
     PPTPeriodInsertionContext,
-    convert_ppt_insertions_to_patch_requests,
+    apply_ppt_insertions_to_current_snapshot,
     is_low_value_slide,
 )
 from study_content_opt.system_a.graphs.assembly.prompts import (
+    build_period_section_emphasis_review_prompt,
     build_period_section_planning_prompt,
     build_period_summary_prompt,
     build_ppt_line_insertion_prompt,
 )
 from study_content_opt.system_a.graphs.assembly.schemas import (
+    LLMPeriodSectionEmphasisReviewResponse,
     LLMPeriodSectionPlanResponse,
     LLMPeriodSummaryResponse,
     LLMPPTLineInsertionResponse,
@@ -120,6 +125,24 @@ _LOW_INFORMATION_CHUNK_TYPES = frozenset(
         ChunkType.TRANSITION,
     }
 )
+_SECTION_EXPANSION_BUDGET_ORDER: dict[SectionExpansionBudget, int] = {
+    "skip": 0,
+    "one_paragraph": 1,
+    "concise": 2,
+    "normal": 3,
+    "full": 4,
+}
+_SECTION_EXPANSIVE_STRATEGY_NAMES = frozenset(
+    {
+        "concept_motivation",
+        "worked_example",
+        "multi_perspective",
+        "quiz",
+        "faq",
+        "rhetorical_question",
+    }
+)
+_SECTION_LOW_BUDGETS = frozenset({"skip", "one_paragraph", "concise"})
 
 
 @dataclass(frozen=True)
@@ -370,9 +393,7 @@ def build_raw_material_explanation_layer(
             include_slide_images=False,
         )
         explanations.append(builder.build_period_explanation(context))
-    return {
-        "raw_material_explanation_layer": RawMaterialExplanationLayer(periods=explanations)
-    }
+    return {"raw_material_explanation_layer": RawMaterialExplanationLayer(periods=explanations)}
 
 
 def _normalize_period_section_plan(
@@ -414,7 +435,9 @@ def _normalize_period_section_plan(
             continue
         seen_orders.add(item.order)
         invalid_subtitle_ids = [
-            source_id for source_id in item.source_subtitle_ids if source_id not in valid_subtitle_ids
+            source_id
+            for source_id in item.source_subtitle_ids
+            if source_id not in valid_subtitle_ids
         ]
         invalid_slide_ids = [
             source_id for source_id in item.source_slide_ids if source_id not in valid_slide_ids
@@ -466,7 +489,9 @@ def _normalize_period_section_plan(
                 learning_goal=period.teaching_goal,
                 section_role="exposition",
                 source_subtitle_ids=[
-                    source_id for source_id in period.subtitle_ids if source_id in valid_subtitle_ids
+                    source_id
+                    for source_id in period.subtitle_ids
+                    if source_id in valid_subtitle_ids
                 ],
                 source_slide_ids=[source_id for source_id in valid_slide_ids],
                 boundary_rationale="planner 未返回可用划分，系统保留单一主线锚点兜底。",
@@ -661,6 +686,120 @@ def build_period_section_plan(state: GraphState, settings: AppSettings) -> Graph
     }
 
 
+def review_period_section_emphasis(state: GraphState, settings: AppSettings) -> GraphState:
+    """为每个 period 的 planned sections 生成强调度与展开预算审校。
+
+    作用：
+        在策略执行前把老师侧重点、证据强度和 section 级策略预算固化为结构化契约。
+
+    关键输入输出：
+        输入为 content core、period section plans、字幕和全局老师侧重点；
+        输出为 `period_section_emphasis_plans` 以及新增 warning/issue。
+
+    调用场景：
+        assembly 子图在 `build_period_section_plan` 之后、策略编排和执行之前调用。
+    """
+
+    content_core = state["content_core"]
+    section_plan_lookup = _build_period_section_plan_lookup(state.get("period_section_plans", []))
+    subtitle_lookup = {item.subtitle_id: item for item in state.get("subtitle_units", [])}
+    chunk_lookup = build_chunk_lookup(content_core.chunks)
+    registry = build_default_strategy_registry(settings)
+    strategy_catalog_text = registry.build_catalog_for_prompt(input_scope="single_period")
+    registered_strategy_names = registry.names()
+    issues = list(state.get("validation_issues", []))
+    generation_warnings = list(state.get("generation_warnings", []))
+    global_teacher_emphasis = (
+        state.get("course_overview").content if state.get("course_overview") else ""
+    )
+    plans: list[PeriodSectionEmphasisPlan] = []
+    for period in content_core.periods:
+        section_plan = section_plan_lookup.get(period.period_id)
+        if section_plan is None:
+            warning = (
+                "Section emphasis review skipped because section plan is missing: "
+                f"period_id={period.period_id}"
+            )
+            issues.append(warning)
+            generation_warnings.append(warning)
+            continue
+        context = build_section_planning_context(
+            period=period,
+            chunks=chunk_lookup.get(period.period_id, []),
+            subtitle_lookup=subtitle_lookup,
+        )
+        route = resolve_model_route(
+            settings,
+            model_role="text",
+            operation_name="period_section_emphasis_review",
+        )
+        writing_style = resolve_llm_writing_style(
+            settings,
+            operation_name="period_section_emphasis_review",
+            model_role="text",
+            route_override=route,
+        )
+        prompt = build_period_section_emphasis_review_prompt(
+            context=context,
+            section_plan=section_plan,
+            strategy_catalog_text=strategy_catalog_text,
+            global_teacher_emphasis=global_teacher_emphasis,
+            style_instruction=writing_style.style_instruction,
+        )
+        response = invoke_structured_output_with_cache(
+            settings=settings,
+            schema=LLMPeriodSectionEmphasisReviewResponse,
+            model_factory=build_text_model,
+            invoke_input=prompt,
+            operation_name="period_section_emphasis_review",
+            model_role="text",
+            cache_input_payload={
+                "period_id": period.period_id,
+                "prompt": prompt,
+                "writing_style": writing_style.to_cache_payload(),
+            },
+        )
+        if not isinstance(response, LLMPeriodSectionEmphasisReviewResponse):
+            warning = (
+                "Section emphasis review received unexpected response schema; "
+                f"using conservative defaults: period_id={period.period_id}, "
+                f"response_type={type(response).__name__}"
+            )
+            issues.append(warning)
+            generation_warnings.append(warning)
+            response = LLMPeriodSectionEmphasisReviewResponse()
+        normalized_plan, warnings = _normalize_period_section_emphasis_plan(
+            period=period.period_id,
+            plan=section_plan,
+            response=response,
+            registered_strategy_names=registered_strategy_names,
+        )
+        plans.append(normalized_plan)
+        issues.extend(warnings)
+        generation_warnings.extend(warnings)
+        logger.info(
+            "Built period section emphasis review",
+            period_id=period.period_id,
+            section_count=len(normalized_plan.sections),
+            warning_count=len(warnings),
+        )
+
+    return {
+        "period_section_emphasis_plans": plans,
+        "validation_issues": issues,
+        "generation_warnings": generation_warnings,
+    }
+
+
+def build_period_section_emphasis_review(
+    state: GraphState,
+    settings: AppSettings,
+) -> GraphState:
+    """兼容旧命名的 section emphasis review 节点包装函数。"""
+
+    return review_period_section_emphasis(state, settings)
+
+
 def orchestrate_strategies(state: GraphState, settings: AppSettings) -> GraphState:
     """使用 LLM-A 为当前内容内核生成策略计划。"""
 
@@ -705,6 +844,200 @@ def _build_period_section_plan_lookup(
     """
 
     return {plan.period_id: plan for plan in plans}
+
+
+def _build_period_section_emphasis_plan_lookup(
+    plans: list[PeriodSectionEmphasisPlan],
+) -> dict[str, PeriodSectionEmphasisPlan]:
+    """按 period_id 建立 section emphasis review 查找表。
+
+    作用：
+        让策略执行和 composer 前过滤器能快速读取当前 period 的预算契约。
+
+    关键输入输出：
+        输入为 review plan 列表；输出为 period_id 到 review plan 的映射。
+
+    调用场景：
+        `execute_strategies()` 与 `compose_fragments()` 入口处调用。
+    """
+
+    return {plan.period_id: plan for plan in plans}
+
+
+def _clamp_section_budget(
+    *,
+    budget: SectionExpansionBudget,
+    maximum: SectionExpansionBudget,
+) -> SectionExpansionBudget:
+    """把展开预算限制到不超过指定档位。"""
+
+    if _SECTION_EXPANSION_BUDGET_ORDER[budget] <= _SECTION_EXPANSION_BUDGET_ORDER[maximum]:
+        return budget
+    return maximum
+
+
+def _normalize_strategy_name_list(
+    *,
+    names: list[str],
+    registered_strategy_names: set[str],
+    warning_prefix: str,
+    warnings: list[str],
+) -> list[str]:
+    """清洗 LLM 返回的策略名列表，只保留已注册策略。"""
+
+    normalized: list[str] = []
+    for raw_name in names:
+        strategy_name = raw_name.strip()
+        if not strategy_name:
+            continue
+        if strategy_name not in registered_strategy_names:
+            warnings.append(f"{warning_prefix}: unknown strategy={strategy_name}")
+            continue
+        if strategy_name not in normalized:
+            normalized.append(strategy_name)
+    return normalized
+
+
+def _default_section_emphasis_review(
+    *,
+    section: PlannedSection,
+    registered_strategy_names: set[str],
+    reason: str,
+) -> SectionEmphasisReview:
+    """为缺失 review 的 section 构造保守默认预算。"""
+
+    allowed = ["statement"] if "statement" in registered_strategy_names else []
+    disallowed = sorted(_SECTION_EXPANSIVE_STRATEGY_NAMES & registered_strategy_names)
+    return SectionEmphasisReview(
+        period_id=section.period_id,
+        section_id=section.section_id,
+        emphasis_level="low",
+        evidence_strength="weak",
+        expansion_budget="one_paragraph",
+        allowed_strategy_names=allowed,
+        disallowed_strategy_names=disallowed,
+        rationale=reason,
+        warnings=[reason],
+        clamp_reasons=[reason],
+    )
+
+
+def _normalize_period_section_emphasis_plan(
+    *,
+    period: str,
+    plan: PeriodSectionPlan,
+    response: LLMPeriodSectionEmphasisReviewResponse,
+    registered_strategy_names: list[str],
+) -> tuple[PeriodSectionEmphasisPlan, list[str]]:
+    """清洗并兜底单个 period 的 section emphasis review。
+
+    作用：
+        让 LLM review 输出只覆盖已有 planned sections，只使用已注册策略名，
+        并对缺失项和无来源项做保守预算夹断。
+
+    关键输入输出：
+        输入为 section plan、LLM 响应和策略注册表；
+        输出为可落盘的 `PeriodSectionEmphasisPlan` 与新增 warning 列表。
+
+    调用场景：
+        `review_period_section_emphasis()` 调用 LLM 后使用；单元测试也直接覆盖该函数。
+    """
+
+    warnings: list[str] = []
+    registered_names = {name.strip() for name in registered_strategy_names if name.strip()}
+    section_by_id = {section.section_id: section for section in plan.sections}
+    raw_review_by_section_id = {}
+    for item in response.sections:
+        section_id = item.section_id.strip()
+        if section_id not in section_by_id:
+            warnings.append(
+                "Section emphasis review ignored unknown section: "
+                f"period_id={period}, section_id={section_id}"
+            )
+            continue
+        if section_id in raw_review_by_section_id:
+            warnings.append(
+                "Section emphasis review ignored duplicate section: "
+                f"period_id={period}, section_id={section_id}"
+            )
+            continue
+        raw_review_by_section_id[section_id] = item
+
+    reviews: list[SectionEmphasisReview] = []
+    for section in sorted(plan.sections, key=lambda item: item.order):
+        raw_review = raw_review_by_section_id.get(section.section_id)
+        if raw_review is None:
+            reason = (
+                "Section emphasis review missing review; using conservative default: "
+                f"period_id={period}, section_id={section.section_id}"
+            )
+            warnings.append(reason)
+            reviews.append(
+                _default_section_emphasis_review(
+                    section=section,
+                    registered_strategy_names=registered_names,
+                    reason=reason,
+                )
+            )
+            continue
+
+        review_warnings: list[str] = []
+        allowed = _normalize_strategy_name_list(
+            names=list(raw_review.allowed_strategy_names),
+            registered_strategy_names=registered_names,
+            warning_prefix=(
+                "Section emphasis review ignored unknown allowed strategy "
+                f"period_id={period}, section_id={section.section_id}"
+            ),
+            warnings=warnings,
+        )
+        disallowed = _normalize_strategy_name_list(
+            names=list(raw_review.disallowed_strategy_names),
+            registered_strategy_names=registered_names,
+            warning_prefix=(
+                "Section emphasis review ignored unknown disallowed strategy "
+                f"period_id={period}, section_id={section.section_id}"
+            ),
+            warnings=warnings,
+        )
+        budget = raw_review.expansion_budget
+        evidence_strength = raw_review.evidence_strength
+        emphasis_level = raw_review.emphasis_level
+        clamp_reasons: list[str] = []
+        if not section.source_subtitle_ids and not section.source_slide_ids:
+            evidence_strength = "weak"
+            budget = _clamp_section_budget(budget=budget, maximum="one_paragraph")
+            reason = (
+                "Section emphasis review clamped because section has no valid sources: "
+                f"period_id={period}, section_id={section.section_id}"
+            )
+            clamp_reasons.append(reason)
+            review_warnings.append(reason)
+        if budget in _SECTION_LOW_BUDGETS:
+            disallowed = sorted(
+                set(disallowed) | (_SECTION_EXPANSIVE_STRATEGY_NAMES & registered_names)
+            )
+            if not allowed and "statement" in registered_names and budget != "skip":
+                allowed = ["statement"]
+        reviews.append(
+            SectionEmphasisReview(
+                period_id=period,
+                section_id=section.section_id,
+                emphasis_level=emphasis_level,
+                evidence_strength=evidence_strength,
+                expansion_budget=budget,
+                allowed_strategy_names=allowed,
+                disallowed_strategy_names=disallowed,
+                rationale=raw_review.rationale.strip(),
+                warnings=review_warnings,
+                clamp_reasons=clamp_reasons,
+            )
+        )
+        warnings.extend(review_warnings)
+
+    return PeriodSectionEmphasisPlan(
+        period_id=period, sections=reviews, warnings=warnings
+    ), warnings
 
 
 def _default_contribution_role(fragment: StrategyFragment) -> ContributionRole:
@@ -777,6 +1110,7 @@ def _build_section_contributions_from_fragments(
     *,
     fragments: list[StrategyFragment],
     plan_lookup: dict[str, PeriodSectionPlan],
+    emphasis_plan_lookup: dict[str, PeriodSectionEmphasisPlan],
     issues: list[str],
     generation_warnings: list[str],
 ) -> list[SectionContribution]:
@@ -794,7 +1128,10 @@ def _build_section_contributions_from_fragments(
 
     contributions: list[SectionContribution] = []
     for fragment in fragments:
-        if fragment.period_id is None or fragment.composition_mode == "preserve_as_interactive_block":
+        if (
+            fragment.period_id is None
+            or fragment.composition_mode == "preserve_as_interactive_block"
+        ):
             continue
         plan = plan_lookup.get(fragment.period_id)
         if plan is None:
@@ -806,6 +1143,54 @@ def _build_section_contributions_from_fragments(
                 f"period_id={fragment.period_id}, strategy={fragment.strategy_name}"
             )
             continue
+        emphasis_plan = emphasis_plan_lookup.get(fragment.period_id)
+        if emphasis_plan is not None:
+            section_review = next(
+                (item for item in emphasis_plan.sections if item.section_id == section.section_id),
+                None,
+            )
+            if section_review is not None:
+                if section_review.expansion_budget == "skip":
+                    warning = (
+                        "Skipping contribution for skip-budget section: "
+                        f"period_id={fragment.period_id}, strategy={fragment.strategy_name}, "
+                        f"section_id={section.section_id}"
+                    )
+                    generation_warnings.append(warning)
+                    issues.append(warning)
+                    continue
+                if section_review.allowed_strategy_names and (
+                    fragment.strategy_name not in section_review.allowed_strategy_names
+                ):
+                    warning = (
+                        "Skipping contribution not allowed by section emphasis review: "
+                        f"period_id={fragment.period_id}, strategy={fragment.strategy_name}, "
+                        f"section_id={section.section_id}"
+                    )
+                    generation_warnings.append(warning)
+                    issues.append(warning)
+                    continue
+                if fragment.strategy_name in section_review.disallowed_strategy_names:
+                    warning = (
+                        "Skipping contribution explicitly disallowed by section emphasis review: "
+                        f"period_id={fragment.period_id}, strategy={fragment.strategy_name}, "
+                        f"section_id={section.section_id}"
+                    )
+                    generation_warnings.append(warning)
+                    issues.append(warning)
+                    continue
+                if (
+                    section_review.expansion_budget == "one_paragraph"
+                    and fragment.strategy_name in _SECTION_EXPANSIVE_STRATEGY_NAMES
+                ):
+                    warning = (
+                        "Skipping expansive contribution for one_paragraph section: "
+                        f"period_id={fragment.period_id}, strategy={fragment.strategy_name}, "
+                        f"section_id={section.section_id}"
+                    )
+                    generation_warnings.append(warning)
+                    issues.append(warning)
+                    continue
         if fragment.target_section_id is None and fragment.strategy_name != "statement":
             warning = (
                 "Section contribution compatibility adapter used: "
@@ -852,8 +1237,9 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
     registry = build_default_strategy_registry(settings)
     chunk_lookup = build_chunk_lookup(content_core.chunks)
     subtitle_lookup = {item.subtitle_id: item for item in state.get("subtitle_units", [])}
-    section_plan_lookup = _build_period_section_plan_lookup(
-        state.get("period_section_plans", [])
+    section_plan_lookup = _build_period_section_plan_lookup(state.get("period_section_plans", []))
+    emphasis_plan_lookup = _build_period_section_emphasis_plan_lookup(
+        state.get("period_section_emphasis_plans", [])
     )
     all_periods_context = build_all_periods_context(content_core)
     logger.info(
@@ -919,13 +1305,11 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
             if strategy_name != "statement":
                 continue
             strategy = registry.get(strategy_name)
-            include_raw_transcript = (
-                settings.allow_strategy_raw_transcript
-                and getattr(strategy, "requires_raw_transcript", False)
+            include_raw_transcript = settings.allow_strategy_raw_transcript and getattr(
+                strategy, "requires_raw_transcript", False
             )
-            include_slide_images = (
-                settings.allow_strategy_slide_images
-                and getattr(strategy, "requires_slide_images", False)
+            include_slide_images = settings.allow_strategy_slide_images and getattr(
+                strategy, "requires_slide_images", False
             )
             cache_key = (include_raw_transcript, include_slide_images)
             if cache_key not in context_cache:
@@ -936,14 +1320,18 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
                     include_raw_transcript=include_raw_transcript,
                     include_slide_images=include_slide_images,
                 )
-                context_cache[cache_key] = build_single_period_context(
-                    period=period,
-                    chunks=chunk_lookup.get(period.period_id, []),
-                    subtitle_lookup=subtitle_lookup,
-                    include_raw_transcript=include_raw_transcript,
-                    include_slide_images=include_slide_images,
-                    section_plan=section_plan_lookup.get(period.period_id),
-                )
+                context_kwargs = {
+                    "period": period,
+                    "chunks": chunk_lookup.get(period.period_id, []),
+                    "subtitle_lookup": subtitle_lookup,
+                    "include_raw_transcript": include_raw_transcript,
+                    "include_slide_images": include_slide_images,
+                    "section_plan": section_plan_lookup.get(period.period_id),
+                }
+                section_emphasis_plan = emphasis_plan_lookup.get(period.period_id)
+                if section_emphasis_plan is not None:
+                    context_kwargs["section_emphasis_plan"] = section_emphasis_plan
+                context_cache[cache_key] = build_single_period_context(**context_kwargs)
                 built_context = context_cache[cache_key]
                 logger.info(
                     "Built strategy context variant",
@@ -1028,13 +1416,11 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
             if strategy_name == "statement":
                 continue
             strategy = registry.get(strategy_name)
-            include_raw_transcript = (
-                settings.allow_strategy_raw_transcript
-                and getattr(strategy, "requires_raw_transcript", False)
+            include_raw_transcript = settings.allow_strategy_raw_transcript and getattr(
+                strategy, "requires_raw_transcript", False
             )
-            include_slide_images = (
-                settings.allow_strategy_slide_images
-                and getattr(strategy, "requires_slide_images", False)
+            include_slide_images = settings.allow_strategy_slide_images and getattr(
+                strategy, "requires_slide_images", False
             )
             cache_key = (include_raw_transcript, include_slide_images)
             if cache_key not in context_cache:
@@ -1046,15 +1432,19 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
                     include_slide_images=include_slide_images,
                     baseline_fragment_count=len(baseline_fragments),
                 )
-                context_cache[cache_key] = build_single_period_context(
-                    period=period,
-                    chunks=chunk_lookup.get(period.period_id, []),
-                    subtitle_lookup=subtitle_lookup,
-                    include_raw_transcript=include_raw_transcript,
-                    include_slide_images=include_slide_images,
-                    section_plan=section_plan_lookup.get(period.period_id),
-                    baseline_fragments=baseline_fragments,
-                )
+                context_kwargs = {
+                    "period": period,
+                    "chunks": chunk_lookup.get(period.period_id, []),
+                    "subtitle_lookup": subtitle_lookup,
+                    "include_raw_transcript": include_raw_transcript,
+                    "include_slide_images": include_slide_images,
+                    "section_plan": section_plan_lookup.get(period.period_id),
+                    "baseline_fragments": baseline_fragments,
+                }
+                section_emphasis_plan = emphasis_plan_lookup.get(period.period_id)
+                if section_emphasis_plan is not None:
+                    context_kwargs["section_emphasis_plan"] = section_emphasis_plan
+                context_cache[cache_key] = build_single_period_context(**context_kwargs)
                 built_context = context_cache[cache_key]
                 logger.info(
                     "Built baseline-aware strategy context variant",
@@ -1145,6 +1535,7 @@ def execute_strategies(state: GraphState, settings: AppSettings) -> GraphState:
     section_contributions = _build_section_contributions_from_fragments(
         fragments=assigned_fragments,
         plan_lookup=section_plan_lookup,
+        emphasis_plan_lookup=emphasis_plan_lookup,
         issues=issues,
         generation_warnings=generation_warnings,
     )
@@ -1476,10 +1867,93 @@ def _group_contributions_by_section(
     return grouped
 
 
+def _section_review_lookup(
+    emphasis_plan: PeriodSectionEmphasisPlan | None,
+) -> dict[str, SectionEmphasisReview]:
+    """把单个 period 的 section review 转为 section_id 查找表。"""
+
+    if emphasis_plan is None:
+        return {}
+    return {item.section_id: item for item in emphasis_plan.sections}
+
+
+def _filter_section_contributions_by_emphasis_review(
+    *,
+    contributions: list[SectionContribution],
+    emphasis_plan: PeriodSectionEmphasisPlan | None,
+) -> tuple[list[SectionContribution], list[str]]:
+    """按 section emphasis review 过滤 composer 前的 contribution。
+
+    作用：
+        作为 prompt 约束之后的代码防线，阻止禁止策略、skip section 和低预算多策略堆叠
+        被最终 composer 融合成高价值正文。
+
+    关键输入输出：
+        输入为同一 period 的 contributions 和可选 review plan；
+        输出为过滤后的 contributions 以及诊断 warning。
+
+    调用场景：
+        `compose_fragments()` 在调用 section composer 前使用；单元测试直接覆盖该函数。
+    """
+
+    review_by_section_id = _section_review_lookup(emphasis_plan)
+    if not review_by_section_id:
+        return list(contributions), []
+
+    kept: list[SectionContribution] = []
+    warnings: list[str] = []
+    low_budget_kept_by_section: dict[str, int] = {}
+    for contribution in contributions:
+        review = review_by_section_id.get(contribution.section_id)
+        if review is None:
+            kept.append(contribution)
+            continue
+        warning_context = (
+            f"period_id={contribution.period_id}, section_id={contribution.section_id}, "
+            f"strategy={contribution.strategy_name}, contribution_id={contribution.contribution_id}"
+        )
+        if review.expansion_budget == "skip":
+            warnings.append(f"Section contribution filtered by skip budget: {warning_context}")
+            continue
+        if review.allowed_strategy_names and (
+            contribution.strategy_name not in review.allowed_strategy_names
+        ):
+            warnings.append(
+                f"Section contribution filtered because strategy is not allowed: {warning_context}"
+            )
+            continue
+        if contribution.strategy_name in review.disallowed_strategy_names:
+            warnings.append(
+                f"Section contribution filtered because strategy is disallowed: {warning_context}"
+            )
+            continue
+        if (
+            review.expansion_budget == "one_paragraph"
+            and contribution.strategy_name in _SECTION_EXPANSIVE_STRATEGY_NAMES
+        ):
+            warnings.append(
+                "Section contribution filtered because one_paragraph budget forbids "
+                f"expansive strategy: {warning_context}"
+            )
+            continue
+        if review.expansion_budget in {"one_paragraph", "concise"}:
+            kept_count = low_budget_kept_by_section.get(contribution.section_id, 0)
+            if kept_count >= 1 and contribution.strategy_name in _SECTION_EXPANSIVE_STRATEGY_NAMES:
+                warnings.append(
+                    "Section contribution filtered to avoid low-budget multi-strategy "
+                    f"amplification: {warning_context}"
+                )
+                continue
+            low_budget_kept_by_section[contribution.section_id] = kept_count + 1
+        kept.append(contribution)
+    return kept, warnings
+
+
 def _compose_single_period_planned_sections(
     *,
     period,
     plan: PeriodSectionPlan,
+    emphasis_plan: PeriodSectionEmphasisPlan | None,
     contributions: list[SectionContribution],
     registry: StrategyRegistry,
     settings: AppSettings,
@@ -1497,9 +1971,14 @@ def _compose_single_period_planned_sections(
     """
 
     local_issues: list[str] = []
-    grouped = _group_contributions_by_section(contributions)
+    filtered_contributions, filter_warnings = _filter_section_contributions_by_emphasis_review(
+        contributions=contributions,
+        emphasis_plan=emphasis_plan,
+    )
+    local_issues.extend(filter_warnings)
+    grouped = _group_contributions_by_section(filtered_contributions)
     planned_section_ids = {section.section_id for section in plan.sections}
-    for contribution in contributions:
+    for contribution in filtered_contributions:
         if contribution.section_id not in planned_section_ids:
             local_issues.append(
                 "Section contribution cannot be assigned to planned section: "
@@ -1557,7 +2036,10 @@ def _build_adaptive_blocks_from_fragments(
 
     blocks: list[AdaptivePeriodBlock] = []
     for fragment in fragments:
-        if fragment.period_id is None or fragment.composition_mode != "preserve_as_interactive_block":
+        if (
+            fragment.period_id is None
+            or fragment.composition_mode != "preserve_as_interactive_block"
+        ):
             continue
         if fragment.structured_payload is not None and fragment.structured_payload.kind == "quiz":
             continue
@@ -1585,8 +2067,9 @@ def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
 
     content_core = state["content_core"]
     fragments = state.get("strategy_fragments", [])
-    section_plan_lookup = _build_period_section_plan_lookup(
-        state.get("period_section_plans", [])
+    section_plan_lookup = _build_period_section_plan_lookup(state.get("period_section_plans", []))
+    emphasis_plan_lookup = _build_period_section_emphasis_plan_lookup(
+        state.get("period_section_emphasis_plans", [])
     )
     contributions_by_period: dict[str, list[SectionContribution]] = {}
     for contribution in state.get("section_contributions", []):
@@ -1618,6 +2101,7 @@ def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
         plan = section_plan_lookup.get(period.period_id)
         if plan is not None:
             period_contributions = contributions_by_period.get(period.period_id, [])
+            emphasis_plan = emphasis_plan_lookup.get(period.period_id)
             logger.info(
                 "Composing planned sections for period",
                 period_id=period.period_id,
@@ -1625,12 +2109,15 @@ def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
                 contribution_count=len(period_contributions),
             )
             period_tasks.append(
-                lambda period=period, plan=plan, period_contributions=period_contributions: _compose_single_period_planned_sections(
-                    period=period,
-                    plan=plan,
-                    contributions=period_contributions,
-                    registry=registry,
-                    settings=settings,
+                lambda period=period, plan=plan, emphasis_plan=emphasis_plan, period_contributions=period_contributions: (
+                    _compose_single_period_planned_sections(
+                        period=period,
+                        plan=plan,
+                        emphasis_plan=emphasis_plan,
+                        contributions=period_contributions,
+                        registry=registry,
+                        settings=settings,
+                    )
                 )
             )
             continue
@@ -1641,11 +2128,13 @@ def compose_fragments(state: GraphState, settings: AppSettings) -> GraphState:
             fragment_count=len(period_fragments),
         )
         period_tasks.append(
-            lambda period=period, period_fragments=period_fragments: _compose_single_period_sections(
-                period=period,
-                fragments=period_fragments,
-                registry=registry,
-                settings=settings,
+            lambda period=period, period_fragments=period_fragments: (
+                _compose_single_period_sections(
+                    period=period,
+                    fragments=period_fragments,
+                    registry=registry,
+                    settings=settings,
+                )
             )
         )
     period_results = run_parallel(
@@ -1702,6 +2191,7 @@ def _build_ppt_patch_base_material(state: GraphState) -> LearningMaterial:
         strategy_plan=state.get("strategy_plan", StrategyPlan()),
         fragments=state.get("strategy_fragments", []),
         period_section_plans=state.get("period_section_plans", []),
+        period_section_emphasis_plans=state.get("period_section_emphasis_plans", []),
         section_contributions=state.get("section_contributions", []),
         adaptive_period_blocks=state.get("adaptive_period_blocks", []),
         sections=state.get("composed_sections", []),
@@ -1832,9 +2322,7 @@ def _validate_ppt_line_insertion_response(
     for insertion in response.insertions:
         expected_url = candidate_url_by_slide_id.get(insertion.slide_id)
         if expected_url is None:
-            raise ValueError(
-                f"slide id is not a candidate: slide_id={insertion.slide_id}"
-            )
+            raise ValueError(f"slide id is not a candidate: slide_id={insertion.slide_id}")
         if insertion.slide_url != expected_url:
             raise ValueError(
                 "slide URL is not a candidate: "
@@ -1842,8 +2330,7 @@ def _validate_ppt_line_insertion_response(
             )
         if expected_url not in insertion.markdown:
             raise ValueError(
-                "markdown does not use candidate slide URL: "
-                f"slide_id={insertion.slide_id}"
+                f"markdown does not use candidate slide URL: slide_id={insertion.slide_id}"
             )
 
 
@@ -1899,11 +2386,14 @@ def insert_ppt_line_patches(state: GraphState, settings: AppSettings) -> GraphSt
                 },
             )
             _validate_ppt_line_insertion_response(context=context, response=response)
-            requests = convert_ppt_insertions_to_patch_requests(response)
+            requests = apply_ppt_insertions_to_current_snapshot(
+                material=current_material,
+                response=response,
+                service=service,
+            )
             if not requests:
                 issues.append(
-                    "PPT line insertion produced empty plan: "
-                    f"period_id={context.period_id}"
+                    f"PPT line insertion produced empty plan: period_id={context.period_id}"
                 )
                 continue
             batch_sequence += 1
@@ -1916,8 +2406,7 @@ def insert_ppt_line_patches(state: GraphState, settings: AppSettings) -> GraphSt
             current_material, _projection = service.apply_patch_batch(current_material, batch)
         except (MaterialLinePatchConflictError, ValueError) as error:
             issues.append(
-                "PPT line insertion batch rejected: "
-                f"period_id={context.period_id}, error={error}"
+                f"PPT line insertion batch rejected: period_id={context.period_id}, error={error}"
             )
             logger.warning(
                 "Rejected PPT line insertion batch",
@@ -2046,9 +2535,7 @@ def _build_period_metadata(state: GraphState, settings: AppSettings) -> list[Per
 def _render_markdown(learning_material: LearningMaterial) -> str:
     """把最终学习材料渲染为最简 Markdown。"""
 
-    projected_content_by_section_id = _build_projected_section_content_lookup(
-        learning_material
-    )
+    projected_content_by_section_id = _build_projected_section_content_lookup(learning_material)
     sections_by_placement: dict[str, list] = {
         "before_all": [],
         "within_period": [],
@@ -2072,7 +2559,9 @@ def _render_markdown(learning_material: LearningMaterial) -> str:
         for section in sections_by_placement["within_period"]:
             if section.period_id != period.period_id:
                 continue
-            lines.extend([projected_content_by_section_id.get(section.section_id, section.content), ""])
+            lines.extend(
+                [projected_content_by_section_id.get(section.section_id, section.content), ""]
+            )
 
     for section in sections_by_placement["after_all"]:
         lines.extend([projected_content_by_section_id.get(section.section_id, section.content), ""])
@@ -2193,6 +2682,7 @@ def render_artifacts(state: GraphState, settings: AppSettings) -> GraphState:
         strategy_plan=state["strategy_plan"],
         fragments=state.get("strategy_fragments", []),
         period_section_plans=state.get("period_section_plans", []),
+        period_section_emphasis_plans=state.get("period_section_emphasis_plans", []),
         section_contributions=state.get("section_contributions", []),
         adaptive_period_blocks=state.get("adaptive_period_blocks", []),
         sections=state.get("composed_sections", []),

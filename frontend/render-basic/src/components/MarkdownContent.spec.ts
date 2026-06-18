@@ -46,6 +46,60 @@ describe("MarkdownContent cite companion", () => {
     expect(wrapper.text()).toContain("图示说明。");
   });
 
+  it("点击正文 PPT 图片时会上抛 inline 预览事件", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content:
+          "第一行正文。\n\n![PPT 第 2 页：频谱图](/api/assets?path=.cache/slide_0002.png)\n\n*频谱图说明。*",
+        citationSources: [],
+      },
+    });
+
+    await flushPromises();
+    await wrapper.get(".markdown-content img").trigger("click");
+
+    const events = wrapper.emitted("open-inline-ppt-preview");
+    expect(events).toHaveLength(1);
+    expect(events?.[0]?.[0]).toMatchObject({
+      imageUrl: "/api/assets?path=.cache/slide_0002.png",
+      altText: "PPT 第 2 页：频谱图",
+      captionText: "频谱图说明。",
+    });
+  });
+
+  it("支持用键盘打开正文 PPT 图片且不会误触 cite token", async () => {
+    const wrapper = mount(MarkdownContent, {
+      attachTo: document.body,
+      props: {
+        content: "正文",
+        contentWithCite:
+          "正文[cite:F0001]\n\n![PPT 第 3 页：系统框图](/api/assets?path=.cache/slide_0003.png)",
+        citationSources: [
+          {
+            cite_id: "F0001",
+            category_label: "陈述",
+            strategy_name: "statement",
+            source_tag: "statement",
+            content_type: "基础陈述",
+            preview_text: "引用预览",
+            full_text: "引用全文。",
+          },
+        ],
+      },
+    });
+
+    await flushPromises();
+
+    const image = wrapper.get(".markdown-content img");
+    expect(image.attributes("tabindex")).toBe("0");
+    await image.trigger("keydown", { key: "Enter" });
+    await wrapper.get("[data-cite-token='true']").trigger("keydown", { key: "Enter" });
+
+    expect(wrapper.emitted("open-inline-ppt-preview")).toHaveLength(1);
+    expect(document.body.textContent).not.toContain("引用全文。");
+  });
+
   it("会在单个 cite token 中同时展示短类别和 cite id", async () => {
     const wrapper = mount(MarkdownContent, {
       attachTo: document.body,

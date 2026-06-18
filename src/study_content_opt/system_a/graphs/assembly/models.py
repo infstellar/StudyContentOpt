@@ -38,6 +38,9 @@ ContributionRole = Literal[
     "rhetorical_check",
     "transition",
 ]
+SectionEmphasisLevel = Literal["high", "normal", "low", "administrative"]
+SectionEvidenceStrength = Literal["strong", "medium", "weak"]
+SectionExpansionBudget = Literal["full", "normal", "concise", "one_paragraph", "skip"]
 AdaptiveBlockPlacement = Literal[
     "inside_section",
     "between_sections",
@@ -203,6 +206,54 @@ class PeriodSectionPlan(BaseModel):
     sections: list[PlannedSection] = Field(default_factory=list)
 
 
+class SectionEmphasisReview(BaseModel):
+    """单个 planned section 的强调度与展开预算审校结果。
+
+    作用：
+        在策略执行前表达老师对该 section 的强调程度、证据强度和允许展开边界，
+        防止弱证据内容被多个策略共同放大。
+
+    核心字段含义：
+        `emphasis_level` 表示教学主线价值；`evidence_strength` 表示来源支撑强度；
+        `expansion_budget` 表示允许的展开档位；策略列表用于限制具体 contribution 落点。
+
+    调用场景：
+        `review_period_section_emphasis()` 生成后，策略 prompt、contribution 过滤器
+        和最终学习材料诊断字段都会读取。
+    """
+
+    period_id: str
+    section_id: str
+    emphasis_level: SectionEmphasisLevel = "normal"
+    evidence_strength: SectionEvidenceStrength = "medium"
+    expansion_budget: SectionExpansionBudget = "normal"
+    allowed_strategy_names: list[str] = Field(default_factory=list)
+    disallowed_strategy_names: list[str] = Field(default_factory=list)
+    rationale: str = ""
+    warnings: list[str] = Field(default_factory=list)
+    clamp_reasons: list[str] = Field(default_factory=list)
+
+
+class PeriodSectionEmphasisPlan(BaseModel):
+    """单个 period 的 section emphasis budget review。
+
+    作用：
+        聚合同一 period 内每个 planned section 的审校结果，
+        作为 period 策略分配之后、section contribution 生成与过滤之前的预算契约。
+
+    关键输入输出：
+        输入来自 `period_section_emphasis_review` LLM 调用和保守兜底规则；
+        输出写入图状态与最终 `learning_material.json` 诊断字段。
+
+    调用场景：
+        策略执行上下文、composer 前过滤器和渲染落盘阶段都会使用。
+    """
+
+    period_id: str
+    sections: list[SectionEmphasisReview] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
 class PeriodBrief(BaseModel):
     """跨 period 浏览对象。
 
@@ -234,6 +285,7 @@ class SinglePeriodStrategyContext(BaseModel):
     subtitle_units: list[SubtitleUnit] = Field(default_factory=list)
     include_slide_images: bool = False
     section_plan: PeriodSectionPlan | None = None
+    section_emphasis_plan: PeriodSectionEmphasisPlan | None = None
     baseline_fragments: list[StrategyFragment] = Field(default_factory=list)
 
 
@@ -667,6 +719,9 @@ class LearningMaterial(BaseModel):
     strategy_plan: StrategyPlan
     fragments: list[StrategyFragment] = Field(default_factory=list)
     period_section_plans: list[PeriodSectionPlan] = Field(default_factory=list)
+    period_section_emphasis_plans: list[PeriodSectionEmphasisPlan] = Field(
+        default_factory=list
+    )
     section_contributions: list[SectionContribution] = Field(default_factory=list)
     adaptive_period_blocks: list[AdaptivePeriodBlock] = Field(default_factory=list)
     sections: list[ComposedSection] = Field(default_factory=list)

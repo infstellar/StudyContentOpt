@@ -23,6 +23,20 @@ interface CitationTextPolishingState {
   errorMessage?: string | null;
 }
 
+/**
+ * 作用：
+ *   表达正文 Markdown 图片触发预览时所需的最小信息。
+ *
+ * 调用场景：
+ *   `MarkdownContent` 把 inline PPT 图片点击或键盘打开事件上抛给根组件时使用。
+ */
+export interface InlinePptPreviewPayload {
+  imageUrl: string;
+  altText: string;
+  captionText: string;
+  triggerElement: HTMLElement | null;
+}
+
 const props = defineProps<{
   content: string;
   contentWithCite?: string | null;
@@ -34,6 +48,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   openCitationSlidePreview: [slide: ViewerCitationSlideSource];
+  "open-inline-ppt-preview": [payload: InlinePptPreviewPayload];
   "ask-citation-question": [source: ViewerCitationSource];
   "citation-opened": [source: ViewerCitationSource];
   "citation-polish-ensure": [source: ViewerCitationSource];
@@ -308,6 +323,91 @@ function openCitationSlidePreview(slide: ViewerCitationSlideSource): void {
 
 /**
  * 作用：
+ *   判断正文图片是否属于 PPT/slide 预览候选，避免把普通装饰图片强制变成可交互元素。
+ *
+ * 关键输入输出：
+ *   输入为 Markdown 渲染出的图片元素；输出为是否启用 inline PPT 预览。
+ *
+ * 调用场景：
+ *   正文 HTML 更新后增强图片可访问性，以及 click/keydown 事件委托命中图片时调用。
+ */
+function isInlinePptImage(imageElement: HTMLImageElement): boolean {
+  const source = imageElement.getAttribute("src") ?? "";
+  const altText = imageElement.getAttribute("alt") ?? "";
+  const marker = `${source} ${altText}`.toLowerCase();
+  return (
+    marker.includes("ppt") ||
+    marker.includes("slide") ||
+    marker.includes("/api/assets") ||
+    marker.includes("slides/")
+  );
+}
+
+/**
+ * 作用：
+ *   从 Markdown 图片后的斜体说明或普通段落中提取轻量 caption。
+ *
+ * 关键输入输出：
+ *   输入为图片元素；输出为邻近说明文本，找不到时为空字符串。
+ *
+ * 调用场景：
+ *   inline PPT 图片预览 payload 构造时调用。
+ */
+function extractInlinePptCaption(imageElement: HTMLImageElement): string {
+  const paragraph = imageElement.closest("p");
+  const nextElement = paragraph?.nextElementSibling;
+  if (!nextElement) {
+    return "";
+  }
+  if (nextElement.matches("p, em, figcaption")) {
+    return nextElement.textContent?.trim() ?? "";
+  }
+  return "";
+}
+
+/**
+ * 作用：
+ *   把 Markdown 渲染出的 PPT 图片增强为可点击、可聚焦的预览入口。
+ *
+ * 调用场景：
+ *   正文 HTML 每次更新后调用，因为 `v-html` 节点不会自动拥有 Vue 事件绑定。
+ */
+function enhanceInlinePptImages(): void {
+  const images = containerRef.value?.querySelectorAll<HTMLImageElement>("img") ?? [];
+  for (const image of images) {
+    if (!isInlinePptImage(image)) {
+      continue;
+    }
+    image.classList.add("inline-ppt-image");
+    image.tabIndex = 0;
+    image.setAttribute("role", "button");
+    image.setAttribute(
+      "aria-label",
+      `${image.getAttribute("alt") || "PPT 图片"}，打开大图预览`
+    );
+  }
+}
+
+function buildInlinePptPreviewPayload(
+  imageElement: HTMLImageElement
+): InlinePptPreviewPayload {
+  return {
+    imageUrl: imageElement.getAttribute("src") || imageElement.currentSrc || "",
+    altText: imageElement.getAttribute("alt") ?? "",
+    captionText: extractInlinePptCaption(imageElement),
+    triggerElement: imageElement,
+  };
+}
+
+function openInlinePptPreview(imageElement: HTMLImageElement): void {
+  if (!isInlinePptImage(imageElement)) {
+    return;
+  }
+  emit("open-inline-ppt-preview", buildInlinePptPreviewPayload(imageElement));
+}
+
+/**
+ * 作用：
  *   将当前固定打开的 cite 来源作为提问上下文上抛给外层阅读页。
  *
  * 调用场景：
@@ -532,6 +632,16 @@ function handleArticleMouseOut(event: MouseEvent): void {
  *   Markdown 正文根节点的 `click` 事件触发时调用。
  */
 function handleArticleClick(event: MouseEvent): void {
+  const imageElement =
+    event.target instanceof HTMLElement
+      ? event.target.closest<HTMLImageElement>("img.inline-ppt-image")
+      : null;
+  if (imageElement) {
+    event.preventDefault();
+    openInlinePptPreview(imageElement);
+    return;
+  }
+
   const tokenElement =
     event.target instanceof HTMLElement
       ? event.target.closest<HTMLElement>("[data-cite-token='true']")
@@ -549,6 +659,28 @@ function handleArticleClick(event: MouseEvent): void {
     return;
   }
   pinCitationSource(citeId, tokenElement);
+}
+
+/**
+ * 作用：
+ *   通过事件代理支持键盘打开正文 PPT 图片预览。
+ *
+ * 调用场景：
+ *   Markdown 正文根节点的 `keydown` 事件触发时调用。
+ */
+function handleArticleKeyDown(event: KeyboardEvent): void {
+  if (event.key !== "Enter" && event.key !== " ") {
+    return;
+  }
+  const imageElement =
+    event.target instanceof HTMLElement
+      ? event.target.closest<HTMLImageElement>("img.inline-ppt-image")
+      : null;
+  if (!imageElement) {
+    return;
+  }
+  event.preventDefault();
+  openInlinePptPreview(imageElement);
 }
 
 /**
@@ -637,6 +769,7 @@ watch(
   [renderedHtml, activeCitationSourceHtml, panelMode],
   async () => {
     await nextTick();
+    enhanceInlinePptImages();
     await typesetElement(containerRef.value);
     await typesetElement(panelRef.value);
   },
@@ -683,6 +816,7 @@ onUnmounted(() => {
     @mouseover="handleArticleMouseOver"
     @mouseout="handleArticleMouseOut"
     @click="handleArticleClick"
+    @keydown="handleArticleKeyDown"
   ></article>
   <Teleport to="body">
     <div

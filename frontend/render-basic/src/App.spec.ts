@@ -756,6 +756,66 @@ describe("App slide rendering", () => {
     expect(previewText.html()).toBe(sidebarText.html());
   });
 
+  it("点击正文内 PPT 图片时会匹配当前 slide 元数据并打开预览", async () => {
+    fetchViewerMaterialMock.mockResolvedValueOnce({
+      ...buildViewerMaterial(),
+      periods: [
+        {
+          ...buildViewerMaterial().periods[0],
+          sections: [
+            {
+              ...buildViewerMaterial().periods[0].sections[0],
+              content:
+                "正文中的 PPT。\n\n![PPT 第 1 页：公式图](/api/assets?path=.cache/slide_0001.png)\n\n*公式图说明。*",
+              content_with_cite: null,
+            },
+          ],
+        },
+      ],
+    });
+    const wrapper = mount(App);
+
+    await flushPromises();
+    await wrapper.get(".markdown-content img").trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".preview-overlay").exists()).toBe(true);
+    expect(wrapper.find(".preview-shell").text()).toContain("第 1 页");
+    expect(wrapper.find(".preview-shell").text()).toContain("summary / text_only");
+    expect(wrapper.find(".preview-shell .slide-text-content").html()).toContain("x^2 + y^2");
+  });
+
+  it("正文 PPT 图片无法匹配 slide 元数据时仍会打开轻量预览", async () => {
+    fetchViewerMaterialMock.mockResolvedValueOnce({
+      ...buildViewerMaterial(),
+      periods: [
+        {
+          ...buildViewerMaterial().periods[0],
+          sections: [
+            {
+              ...buildViewerMaterial().periods[0].sections[0],
+              content:
+                "正文中的外部 PPT。\n\n![PPT 第 9 页：外部图](https://viewer.example.com/api/assets?path=.cache/unmatched.png)\n\n*外部图说明。*",
+              content_with_cite: null,
+            },
+          ],
+        },
+      ],
+    });
+    const wrapper = mount(App);
+
+    await flushPromises();
+    await wrapper.get(".markdown-content img").trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".preview-overlay").exists()).toBe(true);
+    expect(wrapper.find(".preview-shell").text()).toContain("PPT 图片预览");
+    expect(wrapper.find(".preview-shell").text()).toContain("外部图说明。");
+    expect(wrapper.get(".preview-image").attributes("src")).toBe(
+      "https://viewer.example.com/api/assets?path=.cache/unmatched.png"
+    );
+  });
+
   it("会按课程分组折叠材料，并在切换材料时展开所属课程", async () => {
     fetchMaterialSummariesMock.mockResolvedValueOnce([
       {

@@ -2062,7 +2062,30 @@ def _should_try_openai_streaming_structured_fallback(
         return True
     if "bad_response_body" in error_text:
         return True
+    if _is_pydantic_json_invalid_error(error):
+        return True
     return False
+
+
+def _is_pydantic_json_invalid_error(error: Exception) -> bool:
+    """判断异常是否来自 Pydantic 的 JSON 文本解析失败。
+
+    作用：
+        OpenAI-compatible structured wrapper 偶尔会拿到 `{"..."} trailing`
+        这类非严格 JSON 文本，并在本地抛出 `json_invalid`。这属于可通过重新
+        发起 Responses structured streaming 调用恢复的 provider 解析问题。
+
+    关键输入输出：
+        输入为结构化调用抛出的异常；输出为是否应按 JSON 解析失败处理。
+
+    调用场景：
+        `_should_try_openai_streaming_structured_fallback()` 判断是否启用
+        OpenAI streaming fallback 时调用。
+    """
+
+    if not isinstance(error, ValidationError):
+        return False
+    return any(item.get("type") == "json_invalid" for item in error.errors())
 
 
 def _resolve_openai_structured_output_strategy(

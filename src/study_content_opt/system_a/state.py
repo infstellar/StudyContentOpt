@@ -26,6 +26,7 @@ from study_content_opt.system_a.graphs.assembly.models import (
     ContentCore,
     CourseOverview,
     LearningMaterial,
+    PeriodSectionEmphasisPlan,
     PeriodSectionPlan,
     RawMaterialExplanationLayer,
     SectionContribution,
@@ -59,6 +60,7 @@ class GraphState(TypedDict, total=False):
     course_overview: CourseOverview
     raw_material_explanation_layer: RawMaterialExplanationLayer
     period_section_plans: list[PeriodSectionPlan]
+    period_section_emphasis_plans: list[PeriodSectionEmphasisPlan]
     strategy_plan: StrategyPlan
     strategy_fragments: list[StrategyFragment]
     section_contributions: list[SectionContribution]

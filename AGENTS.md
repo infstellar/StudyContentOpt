@@ -1,4 +1,5 @@
 # AGENTS.md
+本项目python虚拟环境位置 /home/infstellar/vscode/StudyContentOpt/.venv，使用uv管理。
 
 ## Comment Rules
 

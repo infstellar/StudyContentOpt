@@ -17,6 +17,16 @@ SESSION_NAME="study-content-opt"
 REGISTER_MISSING="prompt"
 COURSE_ID=""
 LESSON_ID=""
+COURSE_TMUX_RETRY_ENABLED="true"
+COURSE_TMUX_RETRY_DELAY_SECONDS="60"
+COURSE_TMUX_MAX_RETRIES="6"
+COURSE_TMUX_SMTP_HOST=""
+COURSE_TMUX_SMTP_PORT="587"
+COURSE_TMUX_SMTP_USERNAME=""
+COURSE_TMUX_SMTP_PASSWORD=""
+COURSE_TMUX_SMTP_USE_TLS="true"
+COURSE_TMUX_SMTP_FROM=""
+COURSE_TMUX_SMTP_TO=""
 
 # 作用：
 #   解析脚本参数，支持在启动分析前按需补齐课程注册表。
@@ -111,6 +121,122 @@ validate_numeric_id() {
     echo "$field_name 必须是纯数字，当前值: $field_value" >&2
     exit 1
   fi
+}
+
+# 作用：
+#   校验配置值是否为非负整数，避免把错误的重试参数注入 tmux 后才失败。
+#
+# 关键输入输出：
+#   输入为配置名称和值；值非法时输出错误并终止脚本。
+#
+# 调用场景：
+#   读取 `.env` 中的课程 tmux 重试配置后调用。
+validate_non_negative_integer() {
+  local field_name="$1"
+  local field_value="$2"
+
+  if [[ ! "$field_value" =~ ^[0-9]+$ ]]; then
+    echo "$field_name 必须是非负整数，当前值: $field_value" >&2
+    exit 1
+  fi
+}
+
+# 作用：
+#   从 `.env` 安全读取课程 tmux 启动器配置，并让真实环境变量保持最高优先级。
+#
+# 关键输入输出：
+#   输入为项目根目录下的 `.env`；输出为可被 bash source 的受控变量赋值。
+#
+# 调用场景：
+#   启动课程任务前加载 retry 与 SMTP 配置，避免执行 `.env` 中的任意 shell 代码。
+load_course_tmux_config() {
+  python3 - "$PROJECT_ROOT/.env" <<'PY'
+from __future__ import annotations
+
+import os
+import shlex
+import sys
+from pathlib import Path
+
+env_path = Path(sys.argv[1])
+defaults = {
+    "SCO_COURSE_TMUX_RETRY_ENABLED": "true",
+    "SCO_COURSE_TMUX_RETRY_DELAY_SECONDS": "60",
+    "SCO_COURSE_TMUX_MAX_RETRIES": "6",
+    "SCO_COURSE_TMUX_SMTP_HOST": "",
+    "SCO_COURSE_TMUX_SMTP_PORT": "587",
+    "SCO_COURSE_TMUX_SMTP_USERNAME": "",
+    "SCO_COURSE_TMUX_SMTP_PASSWORD": "",
+    "SCO_COURSE_TMUX_SMTP_USE_TLS": "true",
+    "SCO_COURSE_TMUX_SMTP_FROM": "",
+    "SCO_COURSE_TMUX_SMTP_TO": "",
+}
+
+
+def parse_dotenv_value(raw_value: str) -> str:
+    """解析 `.env` 值的常见 shell 引号形式，不执行命令替换等动态语法。"""
+
+    if raw_value == "":
+        return ""
+    try:
+        parts = shlex.split(raw_value, comments=True, posix=True)
+    except ValueError:
+        return raw_value.strip()
+    if not parts:
+        return ""
+    return " ".join(parts)
+
+
+dotenv_values: dict[str, str] = {}
+if env_path.is_file():
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key in defaults:
+            dotenv_values[key] = parse_dotenv_value(value.strip())
+
+for key, default_value in defaults.items():
+    value = os.environ.get(key, dotenv_values.get(key, default_value))
+    print(f"{key}={shlex.quote(value)}")
+PY
+}
+
+# 作用：
+#   把 `.env` 中读取的脚本配置映射到本脚本内部变量。
+#
+# 关键输入输出：
+#   输入为 `load_course_tmux_config` 输出的 `SCO_COURSE_TMUX_*` 值；
+#   输出为后续命令生成使用的 `COURSE_TMUX_*` 全局变量。
+#
+# 调用场景：
+#   依赖校验通过后、生成 tmux 命令前调用。
+load_and_validate_course_tmux_config() {
+  source <(load_course_tmux_config)
+
+  COURSE_TMUX_RETRY_ENABLED="$SCO_COURSE_TMUX_RETRY_ENABLED"
+  COURSE_TMUX_RETRY_DELAY_SECONDS="$SCO_COURSE_TMUX_RETRY_DELAY_SECONDS"
+  COURSE_TMUX_MAX_RETRIES="$SCO_COURSE_TMUX_MAX_RETRIES"
+  COURSE_TMUX_SMTP_HOST="$SCO_COURSE_TMUX_SMTP_HOST"
+  COURSE_TMUX_SMTP_PORT="$SCO_COURSE_TMUX_SMTP_PORT"
+  COURSE_TMUX_SMTP_USERNAME="$SCO_COURSE_TMUX_SMTP_USERNAME"
+  COURSE_TMUX_SMTP_PASSWORD="$SCO_COURSE_TMUX_SMTP_PASSWORD"
+  COURSE_TMUX_SMTP_USE_TLS="$SCO_COURSE_TMUX_SMTP_USE_TLS"
+  COURSE_TMUX_SMTP_FROM="$SCO_COURSE_TMUX_SMTP_FROM"
+  COURSE_TMUX_SMTP_TO="$SCO_COURSE_TMUX_SMTP_TO"
+
+  validate_non_negative_integer \
+    "SCO_COURSE_TMUX_RETRY_DELAY_SECONDS" \
+    "$COURSE_TMUX_RETRY_DELAY_SECONDS"
+  validate_non_negative_integer \
+    "SCO_COURSE_TMUX_MAX_RETRIES" \
+    "$COURSE_TMUX_MAX_RETRIES"
 }
 
 # 作用：
@@ -374,21 +500,209 @@ ensure_course_registry_material() {
 }
 
 # 作用：
-#   生成需要在交互 shell 中执行的课程处理命令。
+#   生成 SMTP 重试通知的 Python 标准库 helper，供 tmux 内部 wrapper 调用。
 #
 # 关键输入输出：
-#   输入为课程 ID 与课次编号；输出为一条可直接发送到 tmux pane 的命令字符串。
+#   输入来自 wrapper 注入的环境变量和课程命令退出码；输出为通知结果提示。
 #
 # 调用场景：
-#   创建好 tmux 会话或窗口后，通过 `tmux send-keys` 注入命令，使其进入 shell 历史。
-build_run_command() {
+#   课程命令失败且仍有重试次数时，在 sleep 前 best-effort 发送邮件。
+build_smtp_python_helper() {
+  cat <<'PY'
+import os
+import smtplib
+import ssl
+import sys
+from datetime import datetime
+from email.message import EmailMessage
+
+
+def env(name: str) -> str:
+    """读取并清理 SMTP helper 需要的环境变量。"""
+
+    return os.environ.get(name, "").strip()
+
+
+host = env("SCO_COURSE_TMUX_SMTP_HOST")
+port_text = env("SCO_COURSE_TMUX_SMTP_PORT") or "587"
+from_addr = env("SCO_COURSE_TMUX_SMTP_FROM")
+to_addr = env("SCO_COURSE_TMUX_SMTP_TO")
+if not host or not from_addr or not to_addr:
+    print("[study-content-opt] SMTP 通知已跳过：缺少必要配置", file=sys.stderr)
+    raise SystemExit(0)
+
+try:
+    port = int(port_text)
+except ValueError:
+    print(
+        f"[study-content-opt] SMTP 通知已跳过：端口不是整数: {port_text}",
+        file=sys.stderr,
+    )
+    raise SystemExit(0)
+
+status = sys.argv[1]
+next_attempt = sys.argv[2]
+course_id = env("SCO_COURSE_TMUX_COURSE_ID")
+lesson_id = env("SCO_COURSE_TMUX_LESSON_ID")
+delay_seconds = env("SCO_COURSE_TMUX_RETRY_DELAY_SECONDS")
+session_name = env("SCO_COURSE_TMUX_SESSION_NAME")
+window_name = env("SCO_COURSE_TMUX_WINDOW_NAME")
+project_root = env("SCO_COURSE_TMUX_PROJECT_ROOT")
+subject = (
+    f"[study-content-opt] 课程任务失败，将重试 {course_id}/{lesson_id} "
+    f"(exit {status}, retry {next_attempt})"
+)
+body = "\n".join(
+    [
+        "课程 tmux 任务失败，准备自动重试。",
+        f"course_id: {course_id}",
+        f"lesson_id: {lesson_id}",
+        f"exit_status: {status}",
+        f"next_retry: {next_attempt}",
+        f"retry_delay_seconds: {delay_seconds}",
+        f"tmux: {session_name}:{window_name}",
+        f"project_root: {project_root}",
+        f"time: {datetime.now().isoformat(timespec='seconds')}",
+    ]
+)
+
+message = EmailMessage()
+message["Subject"] = subject
+message["From"] = from_addr
+message["To"] = to_addr
+message.set_content(body)
+
+try:
+    use_tls = env("SCO_COURSE_TMUX_SMTP_USE_TLS").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    username = env("SCO_COURSE_TMUX_SMTP_USERNAME")
+    password = os.environ.get("SCO_COURSE_TMUX_SMTP_PASSWORD", "")
+    if use_tls and port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=20) as smtp:
+            if username:
+                smtp.login(username, password)
+            smtp.send_message(message)
+    else:
+        with smtplib.SMTP(host, port, timeout=20) as smtp:
+            if use_tls:
+                smtp.starttls(context=ssl.create_default_context())
+            if username:
+                smtp.login(username, password)
+            smtp.send_message(message)
+except Exception as error:
+    print(f"[study-content-opt] SMTP 通知发送失败: {error}", file=sys.stderr)
+    raise SystemExit(0)
+
+print("[study-content-opt] SMTP 通知已发送")
+PY
+}
+
+# 作用：
+#   生成 tmux 内部执行的课程处理 retry wrapper 脚本。
+#
+# 关键输入输出：
+#   输入为课程 ID、课次编号和 tmux 窗口名；输出为 wrapper 脚本的绝对路径。
+#
+# 调用场景：
+#   创建 tmux 窗口前调用，把复杂 retry 和 SMTP 逻辑落到文件，避免超长命令注入交互 shell。
+write_course_tmux_wrapper() {
   local course_id="$1"
   local lesson_id="$2"
+  local window_name="$3"
+  local wrapper_dir="$PROJECT_ROOT/artifacts/course_tmux_wrappers"
+  local wrapper_path="$wrapper_dir/course-${course_id}-${lesson_id}-$$.sh"
 
-  printf 'cd %q && uv run study-content-opt run --course-id %q --lesson-id %q; status=$?; echo; echo "[study-content-opt] 任务结束，退出码: ${status}"' \
-    "$PROJECT_ROOT" \
-    "$course_id" \
-    "$lesson_id"
+  mkdir -p "$wrapper_dir"
+  {
+    cat <<'SH'
+#!/usr/bin/env bash
+#
+# 作用：
+#   在 tmux pane 内执行单个课程任务，并在失败后按配置发送通知和重试。
+#
+# 调用场景：
+#   由 run_course_in_tmux.sh 生成并通过 tmux send-keys 触发。
+
+set -uo pipefail
+
+SH
+    printf 'cd %q\n' "$PROJECT_ROOT"
+    printf 'export SCO_COURSE_TMUX_RETRY_ENABLED=%q\n' "$COURSE_TMUX_RETRY_ENABLED"
+    printf 'export SCO_COURSE_TMUX_RETRY_DELAY_SECONDS=%q\n' "$COURSE_TMUX_RETRY_DELAY_SECONDS"
+    printf 'export SCO_COURSE_TMUX_MAX_RETRIES=%q\n' "$COURSE_TMUX_MAX_RETRIES"
+    printf 'export SCO_COURSE_TMUX_SMTP_HOST=%q\n' "$COURSE_TMUX_SMTP_HOST"
+    printf 'export SCO_COURSE_TMUX_SMTP_PORT=%q\n' "$COURSE_TMUX_SMTP_PORT"
+    printf 'export SCO_COURSE_TMUX_SMTP_USERNAME=%q\n' "$COURSE_TMUX_SMTP_USERNAME"
+    printf 'export SCO_COURSE_TMUX_SMTP_PASSWORD=%q\n' "$COURSE_TMUX_SMTP_PASSWORD"
+    printf 'export SCO_COURSE_TMUX_SMTP_USE_TLS=%q\n' "$COURSE_TMUX_SMTP_USE_TLS"
+    printf 'export SCO_COURSE_TMUX_SMTP_FROM=%q\n' "$COURSE_TMUX_SMTP_FROM"
+    printf 'export SCO_COURSE_TMUX_SMTP_TO=%q\n' "$COURSE_TMUX_SMTP_TO"
+    printf 'export SCO_COURSE_TMUX_COURSE_ID=%q\n' "$course_id"
+    printf 'export SCO_COURSE_TMUX_LESSON_ID=%q\n' "$lesson_id"
+    printf 'export SCO_COURSE_TMUX_SESSION_NAME=%q\n' "$SESSION_NAME"
+    printf 'export SCO_COURSE_TMUX_WINDOW_NAME=%q\n' "$window_name"
+    printf 'export SCO_COURSE_TMUX_PROJECT_ROOT=%q\n' "$PROJECT_ROOT"
+    cat <<'SH'
+
+send_retry_email() {
+  python3 - "$1" "$2" <<'PY'
+SH
+    build_smtp_python_helper
+    cat <<'SH'
+PY
+}
+
+attempt=0
+while true; do
+  uv run study-content-opt run \
+    --course-id "${SCO_COURSE_TMUX_COURSE_ID}" \
+    --lesson-id "${SCO_COURSE_TMUX_LESSON_ID}"
+  status=$?
+  echo
+  if [[ "${status}" -eq 0 ]]; then
+    echo "[study-content-opt] 任务结束，退出码: ${status}"
+    exit 0
+  fi
+
+  echo "[study-content-opt] 任务失败，退出码: ${status}"
+  if [[ "${SCO_COURSE_TMUX_RETRY_ENABLED}" != "true" && "${SCO_COURSE_TMUX_RETRY_ENABLED}" != "1" ]]; then
+    echo "[study-content-opt] 已关闭自动重试。"
+    echo "[study-content-opt] 任务结束，退出码: ${status}"
+    exit "${status}"
+  fi
+
+  if [[ "${attempt}" -ge "${SCO_COURSE_TMUX_MAX_RETRIES}" ]]; then
+    echo "[study-content-opt] 重试次数已耗尽，最终退出码: ${status}"
+    exit "${status}"
+  fi
+
+  send_retry_email "${status}" "$((attempt + 1))" || true
+  echo "[study-content-opt] 将在 ${SCO_COURSE_TMUX_RETRY_DELAY_SECONDS} 秒后进行第 $((attempt + 1)) 次重试（最多 ${SCO_COURSE_TMUX_MAX_RETRIES} 次）。"
+  sleep "${SCO_COURSE_TMUX_RETRY_DELAY_SECONDS}"
+  attempt=$((attempt + 1))
+done
+SH
+  } >"$wrapper_path"
+  chmod 700 "$wrapper_path"
+  printf '%s' "$wrapper_path"
+}
+
+# 作用：
+#   生成需要注入 tmux 交互 shell 的短启动命令。
+#
+# 关键输入输出：
+#   输入为 wrapper 脚本路径；输出为可直接发送到 tmux pane 的短命令字符串。
+#
+# 调用场景：
+#   wrapper 文件生成后调用，避免把大段 retry 和 Python helper 直接注入交互 shell。
+build_run_command() {
+  local wrapper_path="$1"
+
+  printf 'bash %q' "$wrapper_path"
 }
 
 # 作用：
@@ -447,7 +761,11 @@ usage() {
   3. 脚本会在 tmux 会话中执行：
      uv run study-content-opt run --course-id <course_id> --lesson-id <lesson_id>
      输出目录由 courses/course_registry.json 中的 artifact_path 决定。
-  4. 执行后会自动切换当前终端到对应 tmux 会话。
+  4. 课程命令失败时默认 60 秒后自动重试，最多重试 6 次；
+     可在 .env 中通过 SCO_COURSE_TMUX_RETRY_* 调整或关闭。
+  5. 每次重试前会按 .env 中的 SCO_COURSE_TMUX_SMTP_* 配置尝试发送 SMTP 邮件；
+     SMTP 未配置或发送失败时只在 tmux 窗口提示，不阻断重试。
+  6. 执行后会自动切换当前终端到对应 tmux 会话。
 
 示例:
   ./run_course_in_tmux.sh
@@ -461,6 +779,7 @@ parse_args "$@"
 require_command tmux
 require_command uv
 require_command python3
+load_and_validate_course_tmux_config
 
 COURSE_ID="$(prompt_required_value '请输入 course_id: ' "$COURSE_ID")"
 LESSON_ID="$(prompt_required_value '请输入 lesson_id（优先使用 sub_id，旧序号兼容）: ' "$LESSON_ID")"
@@ -471,7 +790,8 @@ ensure_course_registry_material
 
 WINDOW_NAME="$(resolve_window_name "$SESSION_NAME" "course-${COURSE_ID}-${LESSON_ID}")"
 TMUX_TARGET=""
-RUN_COMMAND="$(build_run_command "$COURSE_ID" "$LESSON_ID")"
+WRAPPER_PATH="$(write_course_tmux_wrapper "$COURSE_ID" "$LESSON_ID" "$WINDOW_NAME")"
+RUN_COMMAND="$(build_run_command "$WRAPPER_PATH")"
 
 mkdir -p "$PROJECT_ROOT/artifacts"
 

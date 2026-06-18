@@ -16,6 +16,7 @@ from study_content_opt.system_a.graphs.assembly.models import (
     ContentBriefs,
     ContentCore,
     PeriodBrief,
+    PeriodSectionEmphasisPlan,
     PeriodSectionPlan,
     SectionPlanningContext,
     SectionPlanningSlideReference,
@@ -83,6 +84,7 @@ def build_single_period_context(
     include_raw_transcript: bool,
     include_slide_images: bool,
     section_plan: PeriodSectionPlan | None = None,
+    section_emphasis_plan: PeriodSectionEmphasisPlan | None = None,
     baseline_fragments: list[StrategyFragment] | None = None,
 ) -> SinglePeriodStrategyContext:
     """构造单 period 策略上下文。
@@ -117,6 +119,7 @@ def build_single_period_context(
         subtitle_units=subtitle_units,
         include_slide_images=include_slide_images,
         section_plan=section_plan,
+        section_emphasis_plan=section_emphasis_plan,
         baseline_fragments=list(baseline_fragments or []),
     )
 

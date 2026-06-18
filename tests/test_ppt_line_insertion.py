@@ -25,6 +25,7 @@ from study_content_opt.system_a.graphs.assembly.models import (
     StrategyPlan,
 )
 from study_content_opt.system_a.graphs.assembly.ppt_line_insertion import (
+    apply_ppt_insertions_to_current_snapshot,
     convert_ppt_insertions_to_patch_requests,
     is_low_value_slide,
 )
@@ -256,6 +257,63 @@ def test_convert_ppt_insertions_preserves_order_and_uses_base_snapshot_service()
         "D\n"
         "![PPT 第 2 页](https://viewer.example.com/s2.png)"
     )
+
+
+def test_apply_ppt_insertions_uses_current_snapshot_text_for_match() -> None:
+    """PPT 插入转换应使用当前投影行文本作为 match，避免依赖 LLM 摘抄。"""
+
+    response = LLMPPTLineInsertionResponse.model_validate(
+        {
+            "insertions": [
+                {
+                    "op": "insert_after",
+                    "target": {
+                        "period_id": "period_001",
+                        "section_id": "section_001",
+                        "start_line": 2,
+                        "end_line": 2,
+                    },
+                    "match_text": "Z 变换定义。",
+                    "markdown": "![PPT](/api/assets?path=s1.png)",
+                    "slide_id": "slide_0001",
+                    "slide_url": "/api/assets?path=s1.png",
+                    "reason": "测试行快照兜底。",
+                }
+            ]
+        }
+    )
+    material = LearningMaterial(
+        material_id="material_001",
+        title="测试材料",
+        content_core=ContentCore(
+            periods=[
+                Period(
+                    period_id="period_001",
+                    start_ts=0.0,
+                    end_ts=10.0,
+                    title="测试 period",
+                    teaching_goal="测试 PPT 插入",
+                    boundary_reason="test",
+                )
+            ],
+            chunks=[],
+        ),
+        strategy_plan=StrategyPlan(),
+        sections=[
+            ComposedSection(
+                section_id="section_001",
+                placement="within_period",
+                period_id="period_001",
+                order=1,
+                content="A\n要回答这个问题，我们需要回到 Z 变换定义。",
+                fused=False,
+            )
+        ],
+    )
+
+    requests = apply_ppt_insertions_to_current_snapshot(material=material, response=response)
+
+    assert requests[0].match.text == "要回答这个问题，我们需要回到 Z 变换定义。"
 
 
 @pytest.mark.parametrize(

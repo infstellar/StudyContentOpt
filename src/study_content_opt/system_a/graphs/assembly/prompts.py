@@ -25,6 +25,7 @@ from study_content_opt.prompts.structured_output_examples import (
 from study_content_opt.system_a.graphs.assembly.models import (
     AllPeriodsStrategyContext,
     PeriodBrief,
+    PeriodSectionEmphasisPlan,
     PeriodSectionPlan,
     SectionPlanningContext,
     SinglePeriodStrategyContext,
@@ -129,6 +130,11 @@ def render_single_period_context(context: SinglePeriodStrategyContext) -> str:
         if context.section_plan is not None
         else "尚未提供 section plan。"
     )
+    emphasis_plan_block = (
+        render_period_section_emphasis_plan_for_prompt(context.section_emphasis_plan)
+        if context.section_emphasis_plan is not None
+        else "尚未提供 section emphasis budget review。"
+    )
     return f"""
 当前 period：
 - period_id: {context.period.period_id}
@@ -144,6 +150,9 @@ chunk 摘要：
 
 当前 period 的 base section plan：
 {section_plan_block}
+
+当前 period 的 section emphasis budget review：
+{emphasis_plan_block}
 
 原始字幕：
 {raw_transcript_block}
@@ -182,6 +191,50 @@ def render_period_section_plan_for_prompt(section_plan: PeriodSectionPlan | None
             lines.append(f"  source_subtitle_ids: {', '.join(section.source_subtitle_ids)}")
         if section.source_slide_ids:
             lines.append(f"  source_slide_ids: {', '.join(section.source_slide_ids)}")
+    return "\n".join(lines)
+
+
+def render_period_section_emphasis_plan_for_prompt(
+    emphasis_plan: PeriodSectionEmphasisPlan | None,
+) -> str:
+    """把 section emphasis review 渲染为策略可读预算文本。
+
+    作用：
+        让单 period 策略在生成 contribution 前知道每个 section 的允许策略和展开档位。
+
+    关键输入输出：
+        输入为可选 `PeriodSectionEmphasisPlan`；输出为包含 emphasis、evidence、
+        budget 和策略边界的文本。
+
+    调用场景：
+        `render_single_period_context()` 和相关 prompt 测试使用。
+    """
+
+    if emphasis_plan is None or not emphasis_plan.sections:
+        return "无 section emphasis budget review。"
+    lines: list[str] = []
+    for section in emphasis_plan.sections:
+        lines.append(
+            "- "
+            f"section_id: {section.section_id} | "
+            f"emphasis_level: {section.emphasis_level} | "
+            f"evidence_strength: {section.evidence_strength} | "
+            f"expansion_budget: {section.expansion_budget}"
+        )
+        if section.allowed_strategy_names:
+            lines.append(
+                f"  allowed_strategy_names: {', '.join(section.allowed_strategy_names)}"
+            )
+        if section.disallowed_strategy_names:
+            lines.append(
+                f"  disallowed_strategy_names: {', '.join(section.disallowed_strategy_names)}"
+            )
+        if section.rationale:
+            lines.append(f"  rationale: {section.rationale}")
+        if section.warnings:
+            lines.append(f"  warnings: {'; '.join(section.warnings)}")
+    if emphasis_plan.warnings:
+        lines.append(f"period_warnings: {'; '.join(emphasis_plan.warnings)}")
     return "\n".join(lines)
 
 
@@ -515,7 +568,7 @@ def build_strategy_execution_prompt(
 
 ## 输出要求
 1. 以{available_inputs}为核心素材生成内容，鼓励引入相关的补充知识、背景信息和关联概念来帮助学生更好地理解，但必须始终围绕老师的主线。
-2. 返回 1 到 3 个 fragments，优先覆盖最核心的教学主线，避免一次输出过多片段。如果明确不适用，可以返回空列表。
+2. 返回 1 到 4 个 fragments，优先覆盖最核心的教学主线，避免一次输出过多片段。如果明确不适用，可以返回空列表。
 3. content_type 用中文短语描述当前片段形态。
 4. content 使用 Markdown，内容要详尽、有层次。
 5. 如果涉及公式，必须使用 MathJax 定界符 `\\(...\\)`、`\\[...\\]` 或 `$$...$$`；禁止把公式放进 ```markdown```、```tex``` 或其他 fenced code block。
@@ -527,8 +580,10 @@ def build_strategy_execution_prompt(
 11. 对老师没有明确强调的内容可以展开，但必须明确说明这只是补充说明、相关背景或帮助理解，不是本节重点。
 12. 不要把老师只是顺带提到的内容写成新的主线，也不要把补充解释伪装成老师的重点。
 13. 每一处展开都必须明确说明这是补充说明、相关背景或帮助理解，不是本节重点。
-14. 如果上下文提供了 base section plan，每个 fragment 必须额外返回 `section_id`，只能从 section plan 中选择；若该策略不适合任何 section，可以返回空 fragments。
+14. 如果上下文提供了 base section plan，每个 fragment 必须额外返回 `section_id`，只能从 section plan 中选择；`section_id` 只是内容归属锚点，不表示必须覆盖所有 section。若该策略不适合任何 section，可以返回空 fragments。
 15. `contribution_role` 使用受控值：`mainline`、`supplement`、`clarification`、`example`、`rhetorical_check`、`transition`。不确定时使用 `supplement`。
+16. 如果上下文提供了 section emphasis budget review，必须遵守每个 section 的 `allowed_strategy_names`、`disallowed_strategy_names` 和 `expansion_budget`。
+17. 对 `skip` section 不要生成 fragment；对 `one_paragraph` 或 `concise` section 只生成必要的短说明或澄清，不要使用展开型讲解把它放大成主线。
 
 {writing_style_block}
 
@@ -597,6 +652,7 @@ def build_faq_strategy_execution_prompt(
 9. `source_subtitle_ids` 与 `source_slide_ids` 只能从下方“可引用字幕列表”和“可引用 PPT 列表”中选择，禁止编造新的 id。
 10. provenance 应尽量克制，只保留支撑当前问答的最小必要来源；如果没有使用某类来源，可以返回空列表。
 11. 如果提供了 statement baseline，FAQ 必须围绕 statement baseline 做澄清、误区辨析或理解补洞，避免把答案写成 statement 正文的重复版本。
+12. 如果上下文提供了 section emphasis budget review，必须遵守 `allowed_strategy_names`、`disallowed_strategy_names` 和 `expansion_budget`；对 `skip`、`one_paragraph` 或 `concise` section 不要生成长 FAQ。
 
 {writing_style_block}
 
@@ -677,6 +733,7 @@ def build_quiz_strategy_execution_prompt(
 10. provenance 应尽量克制，只保留支撑当前练习卡的最小必要来源；如果没有使用某类来源，可以返回空列表。
 11. 不要在题干、选项、提示或解析中解释“这是 Quiz 策略产出”。
 12. 如果提供了 statement baseline，Quiz 必须围绕 statement baseline 设计理解检查、误区辨析和边界判断，避免把解析写成 statement 正文的重复版本。
+13. 如果上下文提供了 section emphasis budget review，必须遵守 `allowed_strategy_names`、`disallowed_strategy_names` 和 `expansion_budget`；对 `skip`、`one_paragraph` 或 `concise` section 不要生成 Quiz。
 
 {render_structured_output_example(
     title="结构化输出格式示例",
@@ -891,6 +948,88 @@ base section 不是字幕、slide 或策略 fragment 的机械切分，而是完
 {chunk_lines or "无 chunk 摘要。"}
 
 {provenance_reference_block}
+""".strip()
+
+
+def build_period_section_emphasis_review_prompt(
+    *,
+    context: SectionPlanningContext,
+    section_plan: PeriodSectionPlan,
+    strategy_catalog_text: str,
+    global_teacher_emphasis: str = "",
+    style_instruction: str = "",
+) -> str:
+    """构造 section emphasis budget review prompt。
+
+    作用：
+        在 section plan 已经固定后，让 LLM 审阅每个 planned section 的强调等级、
+        证据强度、展开预算和允许策略边界。
+
+    关键输入输出：
+        输入为当前 period 的规划上下文、section plan 和策略目录；
+        输出为 `period_section_emphasis_review` 调用使用的 prompt 字符串。
+
+    调用场景：
+        `review_period_section_emphasis()` 节点逐 period 调用。
+    """
+
+    writing_style_block = render_writing_style_requirements(style_instruction)
+    chunk_lines = "\n".join(
+        (
+            f"- {item.chunk_id} | type={item.chunk_type.value} | summary={item.summary}"
+        )
+        for item in context.content_briefs.chunk_summaries
+    )
+    global_emphasis_block = global_teacher_emphasis.strip() or "无额外全局老师侧重点摘要。"
+    return f"""
+你是一名 section emphasis budget reviewer。你的任务不是重新切 section，而是审阅当前 period 已有的 planned sections，并判断每个 section 应该获得多少展开预算。
+
+## 核心判断
+1. 区分“老师只是提了一嘴”和“老师反复推进的教学重点”。
+2. 判断依据包括语义推进、反复强调、板书或 slide 支撑、例题推进、纠错澄清、学生互动中的概念密度。
+3. 字幕数量和讲授时长只能作为辅助证据，不能机械决定预算。
+4. 不设置硬性字符数上限；预算通过策略类型、contribution 数量、contribution 角色和 composer 指令体现。
+5. 如果内容主要是行政事务、闲聊、等待、课堂转场或低信息重复，必须保守压缩。
+6. 如果内容很短但包含关键定义、边界条件、考试提醒或解题转折，可以给 normal 或 high。
+
+## 预算枚举
+- full: 主线推导、核心例题、关键概念簇，可接受多策略覆盖。
+- normal: 常规重点，可接受常规策略覆盖，但不鼓励堆叠多个展开型策略。
+- concise: 只允许 statement、必要澄清或短解释类策略。
+- one_paragraph: 最终正文只应是一段短说明，禁止 worked_example、multi_perspective、quiz、长 FAQ 等展开型策略。
+- skip: 不应生成主正文 contribution，只保留诊断或必要过渡。
+
+## 当前 period
+- period_id: {context.period.period_id}
+- title: {context.period.title}
+- teaching_goal: {context.period.teaching_goal}
+- period_summary: {context.content_briefs.period_summary}
+
+## 全局老师侧重点
+{global_emphasis_block}
+
+## chunk 摘要
+{chunk_lines or "无 chunk 摘要。"}
+
+## planned sections
+{render_period_section_plan_for_prompt(section_plan)}
+
+## 可用策略目录
+{strategy_catalog_text or "无策略目录。"}
+
+{render_section_planning_reference_block(context)}
+
+## 输出要求
+1. 只输出 `sections` 数组。
+2. 每个 planned section 必须输出一条 review，禁止遗漏。
+3. `section_id` 必须来自 planned sections，禁止新增 section。
+4. `emphasis_level` 只能是 high、normal、low、administrative。
+5. `evidence_strength` 只能是 strong、medium、weak。
+6. `expansion_budget` 只能是 full、normal、concise、one_paragraph、skip。
+7. `allowed_strategy_names` 和 `disallowed_strategy_names` 只能使用策略目录中的策略名。
+8. `rationale` 简短说明为什么该 section 应获得这个预算，尤其说明是“顺手提及”还是“反复推进的重点”。
+
+{writing_style_block}
 """.strip()
 
 
