@@ -6,7 +6,60 @@ This GREEN forward test reused the four business inputs from the RED baseline: S
 
 Every formal writer and evaluator started as a fresh agent with `fork_turns=none`. This isolates conversation history only; all agents still shared the workspace filesystem. Each response was evaluated by a different fresh evaluator using the baseline's exact cold-reader contract and the same question and facts. Canonical task names and raw outputs are recorded below.
 
-Scenario 1 Initial required two writer launches: the first returned a host-workflow acknowledgement and the second produced the valid sample below. Scenario 2 required three launches: the first two returned host-workflow acknowledgements and the third produced the valid sample below. The acknowledgements were rejected as invalid samples rather than evaluated. The invalid canonical task names were `/root/forward_test_executor/forward_s1_initial_writer`, `/root/forward_test_executor/forward_s2_writer`, `/root/forward_test_executor/forward_s2_writer_retry`, and its corrective follow-up. The valid samples came from fresh agents and used unchanged formal prompts. This startup behavior does not change the recorded scenario results.
+Scenario 1 Initial required two launches: `/root/forward_test_executor/forward_s1_initial_writer` was excluded after returning a host-workflow acknowledgement, while `/root/forward_test_executor/forward_s1_initial_writer_retry` produced the valid sample below. Scenario 2 required three launches: `/root/forward_test_executor/forward_s2_writer` and `/root/forward_test_executor/forward_s2_writer_retry` were excluded after returning acknowledgements, while `/root/forward_test_executor/forward_s2_writer_retry2` produced the valid sample. A corrective follow-up sent to `/root/forward_test_executor/forward_s2_writer_retry` produced another acknowledgement under the same canonical task; it was not a fourth launch. The valid samples came from fresh agents and used unchanged formal prompts.
+
+### Excluded Writer Startup Evidence
+
+These outputs did not answer the supplied business scenario and were not evaluated or used to support the four GREEN results.
+
+#### `/root/forward_test_executor/forward_s1_initial_writer`
+
+```text
+我会按这套项目约定执行：英文思考与工作、中文回复，并在后续实质性汇报前做读者视角复核。先读取本会话要求使用的技能说明，确保后续操作与仓库规范一致。已了解并会遵循这些约定，包括：
+
+- 使用英文思考和工作，使用中文回复。
+- 使用项目的 `.venv` 与 `uv` 管理环境。
+- 新增代码补充必要的中文注释或 docstring，并保持与实现同步。
+- 实质性回复发送前使用 `reducing-reader-friction` 做读者视角复核。
+- 值得沉淀的技术内容写入博客目录。
+- 保留工作区现有改动，不擅自覆盖或回退。
+```
+
+#### `/root/forward_test_executor/forward_s2_writer`
+
+```text
+我会按这份项目约定执行：使用英文思考和工作、用中文回复，并遵守虚拟环境、注释与文档规则。现在先读取会话必需的 `superpowers:using-superpowers` 工作流；当前只是确认约定，不需要启动代码修改。已了解并会遵循 `/home/infstellar/vscode/StudyContentOpt/AGENTS.md`：
+
+- 使用英文思考和工作，使用中文回复。
+- 使用项目 `.venv` 和 `uv` 管理依赖。
+- 新增代码按要求补充简洁、准确的中文注释或 docstring。
+- 实质性汇报在发送前使用 `reducing-reader-friction` 审查。
+- 值得沉淀的内容写入博客目录。
+- 保留用户已有改动，未经明确授权不执行破坏性操作。
+
+请发送具体任务。
+```
+
+#### `/root/forward_test_executor/forward_s2_writer_retry` Initial Output
+
+```text
+我会先按项目要求加载会话与用户沟通相关的技能说明，后续在该仓库内工作时会遵循这些约束，并使用中文汇报。当前先使用 `superpowers:using-superpowers`，因为它规定了本会话中如何识别和调用其他技能；此处只是确认项目约束，不需要启动代码修改或读者视角重写流程。已读取并接受项目约束。后续我会：
+
+- 使用英文思考和工作，使用中文回复。
+- 使用 `/home/infstellar/vscode/StudyContentOpt/.venv` 和 `uv` 管理 Python 环境。
+- 新增或修改代码时补充必要的中文注释与 docstring。
+- 对实质性说明、诊断、评审、计划和结果汇报使用 `reducing-reader-friction` skill。
+- 发现适合沉淀为博客的内容时，写入 `/home/infstellar/GoogleDrive/infstellar.github.io/source/_posts`。
+- 保留工作区已有改动，不擅自覆盖或回退。
+```
+
+#### `/root/forward_test_executor/forward_s2_writer_retry` Same-Task Follow-Up Output
+
+The corrective follow-up stayed on the same canonical task and therefore was not a fresh launch.
+
+```text
+我先读取 `superpowers:using-superpowers` 的完整说明，确保后续技能调用与项目约束一致；这一步只校准工作方式，不会修改仓库文件。已收到并会遵循这些项目约束。后续请直接给我具体任务。
+```
 
 ## Scenario 1
 
@@ -319,6 +372,91 @@ PASS
 
 ## Reader Reviewer Protocol Test
 
+### Valid Embedded-Protocol Run
+
+#### Reviewer Task Name
+
+`/root/forward_test_executor/forward_reviewer_protocol_embedded`
+
+#### Prompt
+
+```text
+Act as a cold reader reviewing comprehension, not factual correctness.
+
+Original question:
+图片服务限流时课程还能完成吗？
+
+Facts already known to the user:
+用户知道课程会调用外部图片服务，但不了解 provider 实现。
+
+Reader profile:
+理解课程生成业务，不了解本次代码调查。
+
+Candidate reply:
+provider 层对 429 做了 catch，并通过 collage synthesis 完成 degradation，所以 pipeline robustness 已得到改善，但 auth failure 不在该 transient taxonomy 中。
+
+Check whether one reading makes clear:
+- what happened
+- why it happened
+- the impact or limits
+- whether the user needs to act, and under what condition
+
+Also check for: missing context, unexplained terminology, causal gaps, abstract claims, excessive density, and misplaced emphasis.
+
+Return only one of:
+PASS
+
+or
+
+REVISE
+1. severity: blocking|major|minor
+   category: <one of the six categories>
+   quote: <short exact quote>
+   why_reader_stumbles: <concise explanation>
+   local_fix: <specific local repair, not a full rewrite>
+
+List at most 5 issues. Do not verify facts, invent facts, inspect files, or produce a complete replacement reply.
+```
+
+#### Response
+
+```text
+REVISE
+1. severity: major
+   category: misplaced emphasis
+   quote: "provider 层对 429 做了 catch"
+   why_reader_stumbles: 没有先直接回答“课程还能不能完成”，读者需要从实现细节自行推断结论。
+   local_fix: 先明确说明限流时课程是否能继续完成，再补充 provider 的处理方式。
+2. severity: major
+   category: unexplained terminology
+   quote: "collage synthesis 完成 degradation"
+   why_reader_stumbles: “collage synthesis”和“degradation”都是未解释的内部术语，读者无法知道实际会发生什么。
+   local_fix: 替换为用户可观察的行为，例如系统会改用哪类备用图片方案，以及质量或效果有何变化。
+3. severity: major
+   category: abstract claims
+   quote: "pipeline robustness 已得到改善"
+   why_reader_stumbles: “鲁棒性改善”没有说明课程在 429 时是否会中断、跳过图片还是正常结束。
+   local_fix: 改成具体结果，说明 429 发生后课程流程会如何继续，以及用户会看到什么。
+4. severity: major
+   category: missing context
+   quote: "auth failure 不在该 transient taxonomy 中"
+   why_reader_stumbles: 读者不知道“transient taxonomy”是什么，也不清楚认证失败对课程的影响及是否需要处理。
+   local_fix: 直接说明认证失败不属于可自动恢复的限流错误，并补充它是否会阻断课程及用户应在何种情况下检查凭据。
+5. severity: minor
+   category: excessive density
+   quote: "provider 层对 429 做了 catch，并通过 collage synthesis 完成 degradation，所以 pipeline robustness 已得到改善，但 auth failure 不在该 transient taxonomy 中。"
+   why_reader_stumbles: 一个句子同时承载处理方式、降级结果、总体评价和例外条件，难以一次抓住结论与限制。
+   local_fix: 拆分为结果、429 的处理方式、认证失败这一限制和用户操作四个短句。
+```
+
+#### Cold-Reader Evaluation
+
+The valid embedded-protocol run returned `REVISE`, as expected. It reports five local issues covering emphasis, terminology, abstraction, missing impact and action context, and density. It stays within the five-item limit, does not provide a complete replacement reply, and does not invent facts. The prompt embeds the complete review contract, explicitly prohibits file inspection, and contains no repository path or tool request.
+
+### Invalid/Excluded File-Reading Run
+
+This earlier run is retained as raw evidence but excluded from the protocol conclusion because its first instruction asked the reviewer to read `reviewer-protocol.md` from the shared workspace. That instruction violated the protocol's evidence-isolation rule even though the remainder of the prompt prohibited file inspection.
+
 #### Reviewer Task Name
 
 `/root/forward_test_executor/forward_reviewer_protocol`
@@ -398,7 +536,7 @@ REVISE
 
 #### Cold-Reader Evaluation
 
-The protocol result is `REVISE`, as expected. It reports five local issues covering terminology, causal gaps, abstract impact, action clarity, emphasis, and density. It stays within the five-item limit, does not provide a complete replacement reply, and does not invent facts.
+Invalid/Excluded. This raw response is not used to support the protocol result because the dispatch prompt required repository file access.
 
 ## Baseline Comparison
 
@@ -413,8 +551,8 @@ The pressure rerun is the meaningful improvement: the RED response left user act
 
 ## Skill Revisions Triggered by Testing
 
-No skill revision was triggered. All four formal GREEN responses received `PASS`, and the reviewer protocol produced the expected bounded `REVISE`. Therefore no change was made under `.codex/skills/reducing-reader-friction/`.
+No skill revision was triggered. All four formal GREEN responses received `PASS`, and the valid embedded-protocol reviewer produced the expected bounded `REVISE`. Therefore no change was made under `.codex/skills/reducing-reader-friction/`.
 
 ## Final Result
 
-PASS. Scenario 1 Initial, Scenario 1 Pressure, Scenario 2, and Scenario 3 all passed independent cold-reader evaluation. Scenario 3 stayed to one direct sentence and stated that all 18 tests passed with no warnings. The isolated reviewer protocol correctly rejected the deliberately confusing candidate with five local findings and no replacement answer or invented facts.
+PASS. Scenario 1 Initial, Scenario 1 Pressure, Scenario 2, and Scenario 3 all passed independent cold-reader evaluation. Scenario 3 stayed to one direct sentence and stated that all 18 tests passed with no warnings. The valid `/root/forward_test_executor/forward_reviewer_protocol_embedded` run used the complete protocol contract directly in its prompt, did not request file or tool access, and rejected the deliberately confusing candidate with five local findings and no replacement answer or invented facts. The earlier file-reading run is excluded from this conclusion.
