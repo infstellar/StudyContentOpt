@@ -15,7 +15,7 @@ Optimize for accurate one-pass understanding. Preserve verified facts, constrain
 - Give substantive replies a compact rewrite pass.
 - Read [reviewer-protocol.md](references/reviewer-protocol.md) and create an isolated reviewer when any hard trigger or at least two soft triggers apply.
 
-Hard triggers: the user says the explanation is unclear; the subject is high risk or irreversible; material uncertainty requires separating fact from inference; or a long investigation produced multiple conclusions, impacts, or actions.
+Hard triggers: unclear explanation; high-risk or irreversible subject; material fact/inference uncertainty; or a long investigation with multiple conclusions, impacts, or actions.
 
 Soft triggers: about five paragraphs or visibly dense; more than two causal steps; multiple internal terms; multiple conditions or exceptions; or implementation detail obscures the user's action.
 
@@ -31,4 +31,4 @@ Soft triggers: about five paragraphs or visibly dense; more than two causal step
 
 ## Completion Gate
 
-In one pass, the reader should understand what happened, why, the impact or limits, and whether action is needed under which condition. If the conclusion is unsupported, investigate or ask instead of polishing it.
+For substantive replies, state whether the user must act; never leave action implicit. If handling is automatic, say no user action is needed. If it is not automatic, say separate handling is required without inventing steps. State conditions that change this answer. Also clarify what happened, why, and the impact or limits. Investigate unsupported conclusions or ask.
