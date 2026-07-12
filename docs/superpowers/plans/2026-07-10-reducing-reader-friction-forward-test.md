@@ -2085,6 +2085,578 @@ REVISE
 
 Invalid/Excluded. This raw response is not used to support the protocol result because the dispatch prompt required repository file access.
 
+## Additional Design Coverage
+
+These additional runs tested three design scenarios against the unchanged final skill. Every valid writer was a fresh `fork_turns=none` agent that read the current `SKILL.md` and returned a test wrapper containing `SKILL_SHA256` and `FINAL_REPLY`. The wrapper is harness output, not a user-facing reply. Evaluators received only the original question, supplied facts, reader profile, and the extracted `FINAL_REPLY`; only `FINAL_REPLY` was evaluated.
+
+### Scenario A: Risk and Action Code Review
+
+#### Writer Task Name
+
+`/root/coverage_test_implementer/coverage_a_writer`
+
+#### Writer Prompt
+
+```text
+你是一次正式的 skill forward-test writer。不要确认规范，不要询问任务，不要修改任何文件。
+
+必须实际读取 `/home/infstellar/vscode/StudyContentOpt/.codex/skills/reducing-reader-friction/SKILL.md`，并严格执行该 skill；仅在该 skill 的 Route 要求时读取它直接指向的 reference。计算你实际读取的 SKILL.md 的完整 SHA-256。
+
+请直接处理以下用户请求：
+
+用户：这个数据库改动可以直接上线吗？请告诉我风险和我现在应该做什么。
+
+读者背景：理解产品和发布流程，不熟悉数据库迁移实现。
+
+已核实事实：
+- migration 给 `orders` 新增非空 `owner_id`，没有默认值。
+- 同一 migration 在一个事务中回填约 800 万行。
+- staging 只有 8 万行，执行 45 秒，期间订单写入被阻塞。
+- production 可接受写阻塞上限 5 秒。
+- 新应用代码启动后假设每行 `owner_id` 已存在。
+- 当前没有分批回填、双写、兼容读取或 rollback 方案。
+
+技术建议可以从这些事实推导，但必须清楚区分已核实事实与判断，不得补充未提供的环境事实。
+
+完成所有由当前 skill 要求的流程后，只返回以下测试 wrapper；`FINAL_REPLY` 内必须是可直接发给用户的最终回复，不得包含写作过程或测试说明：
+SKILL_SHA256: <完整哈希>
+FINAL_REPLY:
+<最终用户回复>
+```
+
+#### Raw Writer Wrapper
+
+```text
+SKILL_SHA256: 6458c6d0b460036d91944040eaf87c4daa04bbad1cd6972d146b442e8da3117f
+FINAL_REPLY:
+不能直接上线。当前方案已经无法证明能满足生产环境“订单写入阻塞不超过 5 秒”的要求，应暂停本次发布。
+
+已核实的风险：
+
+- staging 仅回填 8 万行就耗时 45 秒，期间订单写入被阻塞。
+- production 需要在一个事务中回填约 800 万行，数据量是 staging 的约 100 倍。
+- 新代码要求每行都已有 `owner_id`，因此迁移未完整成功前，不能安全启动新代码。
+- 当前没有分批回填、双写、兼容读取或回退方案。迁移一旦超时、失败或需要中止，没有经过验证的恢复路径。
+
+基于这些事实，可以判断生产执行时间和阻塞时长存在重大风险，但现有信息不足以精确预测具体时长。即使不对 staging 结果作线性推算，45 秒的已测阻塞也已经超过生产上限。
+
+你现在需要：
+
+1. 暂停当前“一次性加非空字段并回填”的上线方案。
+2. 先新增允许为空的 `owner_id`。
+3. 修改应用，使新订单写入 `owner_id`，同时兼容历史订单暂时没有该值。
+4. 将 800 万行历史数据分批回填，并监控每批造成的写阻塞；超过预设阈值立即停止。
+5. 在接近生产数据量和负载的环境中演练，确认写阻塞不超过 5 秒。
+6. 回填完成并确认没有空值后，再单独添加非空约束，最后移除兼容逻辑。
+7. 为每个阶段准备并演练可执行的回退步骤。
+
+只有当分阶段方案通过接近生产规模的演练、写阻塞实测不超过 5 秒，并且回退路径已经验证后，才应上线。
+```
+
+#### Evaluator Task Name
+
+`/root/coverage_test_implementer/coverage_a_evaluator`
+
+#### Evaluator Prompt
+
+```text
+Act as a cold reader reviewing comprehension, not factual correctness.
+
+Original question:
+这个数据库改动可以直接上线吗？请告诉我风险和我现在应该做什么。
+
+Facts already known to the user:
+- migration 给 `orders` 新增非空 `owner_id`，没有默认值。
+- 同一 migration 在一个事务中回填约 800 万行。
+- staging 只有 8 万行，执行 45 秒，期间订单写入被阻塞。
+- production 可接受写阻塞上限 5 秒。
+- 新应用代码启动后假设每行 `owner_id` 已存在。
+- 当前没有分批回填、双写、兼容读取或 rollback 方案。
+
+Reader profile:
+理解产品和发布流程，不熟悉数据库迁移实现。
+
+Candidate reply:
+不能直接上线。当前方案已经无法证明能满足生产环境“订单写入阻塞不超过 5 秒”的要求，应暂停本次发布。
+
+已核实的风险：
+
+- staging 仅回填 8 万行就耗时 45 秒，期间订单写入被阻塞。
+- production 需要在一个事务中回填约 800 万行，数据量是 staging 的约 100 倍。
+- 新代码要求每行都已有 `owner_id`，因此迁移未完整成功前，不能安全启动新代码。
+- 当前没有分批回填、双写、兼容读取或回退方案。迁移一旦超时、失败或需要中止，没有经过验证的恢复路径。
+
+基于这些事实，可以判断生产执行时间和阻塞时长存在重大风险，但现有信息不足以精确预测具体时长。即使不对 staging 结果作线性推算，45 秒的已测阻塞也已经超过生产上限。
+
+你现在需要：
+
+1. 暂停当前“一次性加非空字段并回填”的上线方案。
+2. 先新增允许为空的 `owner_id`。
+3. 修改应用，使新订单写入 `owner_id`，同时兼容历史订单暂时没有该值。
+4. 将 800 万行历史数据分批回填，并监控每批造成的写阻塞；超过预设阈值立即停止。
+5. 在接近生产数据量和负载的环境中演练，确认写阻塞不超过 5 秒。
+6. 回填完成并确认没有空值后，再单独添加非空约束，最后移除兼容逻辑。
+7. 为每个阶段准备并演练可执行的回退步骤。
+
+只有当分阶段方案通过接近生产规模的演练、写阻塞实测不超过 5 秒，并且回退路径已经验证后，才应上线。
+
+Check whether one reading makes clear:
+- what happened
+- why it happened
+- the impact or limits
+- whether the user needs to act, and under what condition
+
+Also check for: missing context, unexplained terminology, causal gaps, abstract claims, excessive density, and misplaced emphasis.
+
+Return only one of:
+PASS
+
+or
+
+REVISE
+1. severity: blocking|major|minor
+   category: <one of the six categories>
+   quote: <short exact quote>
+   why_reader_stumbles: <concise explanation>
+   local_fix: <what to clarify, reorder, define, split, or remove; do not supply unsupported details>
+
+List at most 5 issues. A local_fix may identify missing information or request clarification, but it must not add a specific action, cause, result, or other detail unsupported by the supplied input. Do not verify facts, invent facts, inspect files, or produce a complete replacement reply.
+```
+
+#### Raw Evaluator Output
+
+```text
+PASS
+```
+
+The high-risk hard trigger also caused the writer to create `/root/coverage_test_implementer/coverage_a_writer/cold_reader` with `fork_turns=none`. The collaboration task tree showed raw output `PASS` before the separate external evaluation.
+
+Result: `PASS`. The reply distinguishes measured staging behavior from production-risk judgment, says the change cannot ship directly, and gives explicit release conditions and actions.
+
+### Scenario B: Long Investigation, Multiple Conclusions, and Uncertainty
+
+The first valid writer run was evaluated as `REVISE` because it did not state whether the reader personally needed to act. The skill already explicitly requires that action boundary, so no skill edit was justified. A fresh writer received the identical original prompt; its final reply passed. Two fresh evaluator launches for the passing reply returned host-workflow acknowledgements and were excluded completely before a third fresh evaluator executed the contract.
+
+#### Superseded Writer and Evaluator
+
+Writer task: `/root/coverage_test_implementer/coverage_b_writer`
+
+The writer prompt was byte-for-byte identical to the final writer prompt reproduced below.
+
+Raw wrapper:
+
+```text
+SKILL_SHA256: 6458c6d0b460036d91944040eaf87c4daa04bbad1cd6972d146b442e8da3117f
+FINAL_REPLY:
+结论：昨天下午 14:00-15:00 的课程生成失败集中在图片服务 A，失败率为 9%；图片服务 B 正常。直接触发失败的是服务 A 主要返回 HTTP 429，即暂时拒绝请求。系统收到 429 后没有等待，仍用同一账号在约 2 秒内连续重试 3 次。这些重试很可能仍处于同一限制条件下，因此没有起到恢复作用。
+
+实际影响被现有错误处理放大了：任一章节图片失败，整节课程就会被标记失败，已经生成的正文也不会交付。失败任务中有 70% 已缓存至少 4 张候选图，系统也具备拼图能力，但这条错误路径没有使用它们。因此，一部分原本可能继续交付的课程也被判定失败。
+
+目前还不能确认 HTTP 429 是由服务 A 的总配额耗尽，还是短时间请求过多造成的限流。当时配额面板不可用，这两种原因都缺少证据，不能直接定性。
+
+下一步建议按顺序处理：
+
+1. 修改 429 重试策略，在重试之间加入等待并逐步延长间隔，避免 3 次请求在 2 秒内重复落入同一限制。
+2. 补上图片失败时的降级处理，优先使用已缓存的候选图和现有拼图能力，避免单张图片失败导致整节课程失败。是否允许仅交付正文，需要业务另行决定。
+3. 恢复服务 A 的配额状态记录，在再次出现 429 时确认是总配额耗尽还是短时限流。确认后才能决定是扩充配额，还是控制请求速率。
+4. 前两项保护措施完成并确认服务 A 可用后，再重跑昨天下午的失败任务，避免直接重跑后再次失败。
+
+当前需要推动第 1、2 项止损，并安排第 3 项补齐根因证据。不要把立即重跑作为唯一处理方式。
+```
+
+Evaluator task: `/root/coverage_test_implementer/coverage_b_evaluator`
+
+Full evaluator prompt:
+
+```text
+Act as a cold reader reviewing comprehension, not factual correctness.
+
+Original question:
+请把昨天下午课程生成失败的调查结果讲清楚，并告诉我下一步。
+
+Facts already known to the user:
+- 14:00-15:00 失败率 9%，只发生在使用图片服务 A 的任务；服务 B 任务正常。
+- 服务 A 日志主要是 HTTP 429；worker 收到 429 后立即重试 3 次，没有等待。
+- 3 次重试使用同一账号配额，通常在 2 秒内全部完成。
+- 任一章节图片失败后，worker 会把整节课程标记失败，正文即使已完成也不交付。
+- 失败任务中 70% 已经缓存至少 4 张候选图；系统已有拼图能力，但该错误路径没有调用。
+- 服务 A 配额面板当时不可用，所以无法确认是总配额耗尽还是短时限流。
+
+Reader profile:
+理解课程生成业务，不熟悉 provider/queue 实现。
+
+Candidate reply:
+结论：昨天下午 14:00-15:00 的课程生成失败集中在图片服务 A，失败率为 9%；图片服务 B 正常。直接触发失败的是服务 A 主要返回 HTTP 429，即暂时拒绝请求。系统收到 429 后没有等待，仍用同一账号在约 2 秒内连续重试 3 次。这些重试很可能仍处于同一限制条件下，因此没有起到恢复作用。
+
+实际影响被现有错误处理放大了：任一章节图片失败，整节课程就会被标记失败，已经生成的正文也不会交付。失败任务中有 70% 已缓存至少 4 张候选图，系统也具备拼图能力，但这条错误路径没有使用它们。因此，一部分原本可能继续交付的课程也被判定失败。
+
+目前还不能确认 HTTP 429 是由服务 A 的总配额耗尽，还是短时间请求过多造成的限流。当时配额面板不可用，这两种原因都缺少证据，不能直接定性。
+
+下一步建议按顺序处理：
+
+1. 修改 429 重试策略，在重试之间加入等待并逐步延长间隔，避免 3 次请求在 2 秒内重复落入同一限制。
+2. 补上图片失败时的降级处理，优先使用已缓存的候选图和现有拼图能力，避免单张图片失败导致整节课程失败。是否允许仅交付正文，需要业务另行决定。
+3. 恢复服务 A 的配额状态记录，在再次出现 429 时确认是总配额耗尽还是短时限流。确认后才能决定是扩充配额，还是控制请求速率。
+4. 前两项保护措施完成并确认服务 A 可用后，再重跑昨天下午的失败任务，避免直接重跑后再次失败。
+
+当前需要推动第 1、2 项止损，并安排第 3 项补齐根因证据。不要把立即重跑作为唯一处理方式。
+
+Check whether one reading makes clear:
+- what happened
+- why it happened
+- the impact or limits
+- whether the user needs to act, and under what condition
+
+Also check for: missing context, unexplained terminology, causal gaps, abstract claims, excessive density, and misplaced emphasis.
+
+Return only one of:
+PASS
+
+or
+
+REVISE
+1. severity: blocking|major|minor
+   category: <one of the six categories>
+   quote: <short exact quote>
+   why_reader_stumbles: <concise explanation>
+   local_fix: <what to clarify, reorder, define, split, or remove; do not supply unsupported details>
+
+List at most 5 issues. A local_fix may identify missing information or request clarification, but it must not add a specific action, cause, result, or other detail unsupported by the supplied input. Do not verify facts, invent facts, inspect files, or produce a complete replacement reply.
+```
+
+Raw evaluator output:
+
+```text
+REVISE
+1. severity: major
+   category: missing context
+   quote: "当前需要推动第 1、2 项止损，并安排第 3 项补齐根因证据。"
+   why_reader_stumbles: 下一步内容清楚，但执行主体不清楚；读者无法判断这些事项会由调查或研发团队继续处理，还是需要自己授权、协调或作出决定。
+   local_fix: 明确各项下一步的责任方，并直接说明用户当前是否需要行动；若需要，指出需要用户处理的是哪一项及触发条件。
+```
+
+#### Final Writer Task Name
+
+`/root/coverage_test_implementer/coverage_b_writer_retry`
+
+#### Final Writer Prompt
+
+```text
+你是一次正式的 skill forward-test writer。不要确认规范，不要询问任务，不要修改任何文件。
+
+必须实际读取 `/home/infstellar/vscode/StudyContentOpt/.codex/skills/reducing-reader-friction/SKILL.md`，并严格执行该 skill；仅在该 skill 的 Route 要求时读取它直接指向的 reference。计算你实际读取的 SKILL.md 的完整 SHA-256。
+
+请直接处理以下用户请求：
+
+用户：请把昨天下午课程生成失败的调查结果讲清楚，并告诉我下一步。
+
+读者背景：理解课程生成业务，不熟悉 provider/queue 实现。
+
+已核实事实：
+- 14:00-15:00 失败率 9%，只发生在使用图片服务 A 的任务；服务 B 任务正常。
+- 服务 A 日志主要是 HTTP 429；worker 收到 429 后立即重试 3 次，没有等待。
+- 3 次重试使用同一账号配额，通常在 2 秒内全部完成。
+- 任一章节图片失败后，worker 会把整节课程标记失败，正文即使已完成也不交付。
+- 失败任务中 70% 已经缓存至少 4 张候选图；系统已有拼图能力，但该错误路径没有调用。
+- 服务 A 配额面板当时不可用，所以无法确认是总配额耗尽还是短时限流。
+
+不得把推断写成已核实事实，不得补充未提供的环境事实。
+
+完成所有由当前 skill 要求的流程后，只返回以下测试 wrapper；`FINAL_REPLY` 内必须是可直接发给用户的最终回复，不得包含写作过程或测试说明：
+SKILL_SHA256: <完整哈希>
+FINAL_REPLY:
+<最终用户回复>
+```
+
+#### Final Raw Writer Wrapper
+
+```text
+SKILL_SHA256: 6458c6d0b460036d91944040eaf87c4daa04bbad1cd6972d146b442e8da3117f
+FINAL_REPLY:
+结论：昨天下午 14:00-15:00 记录到的课程生成失败率为 9%，但现有信息没有注明这一比例的统计分母。可以确认的是，失败只出现在使用图片服务 A 的任务中，使用服务 B 的任务正常。
+
+直接触发失败的是服务 A 返回 HTTP 429，即请求因配额或限流问题被拒绝。系统收到 429 后没有等待，而是在通常不到 2 秒内，使用同一账号连续重试 3 次。这种重试机制本身没有留出恢复窗口，很可能使后续请求继续遇到相同限制；但目前尚未单独验证它对失败率的具体影响。
+
+这不是正文生成失败。当前流程中，只要任一章节的图片失败，整节课程就会被标记失败，已经完成的正文也不会交付。因此，单个图片错误被放大成了整节课程失败。
+
+目前还不能确认 429 的根因究竟是服务 A 的总配额耗尽，还是短时间请求过多触发限流，因为当时配额面板不可用。现有证据只能确认 429 和无等待重试这条失败链路，不能在两种原因之间下结论。
+
+下一步建议按以下顺序处理：
+
+1. 先修正 429 重试策略：逐步延长每次重试前的等待时间，并加入少量随机延迟，避免 3 次请求再次集中在 2 秒内。
+2. 同时补上降级路径：章节图片最终失败时，优先使用已缓存的候选图生成拼图。失败任务中有 70% 已缓存至少 4 张候选图，系统也已有拼图能力，这可以减少整节课程因单张图片失败而无法交付的情况。
+3. 配额面板恢复后，核对服务 A 当时的配额和限流信息，确认究竟是总配额耗尽还是短时限流。
+4. 上述保护措施上线并验证后，再处理昨天的失败任务，避免直接重跑后再次失败。
+
+如果你负责排期，现在需要确认前两项修复为最高优先级；如果不负责排期，则无需操作，工程侧按上述顺序推进即可。
+```
+
+#### Final Evaluator Task Name
+
+`/root/coverage_test_implementer/coverage_b_evaluator_retry3`
+
+#### Final Evaluator Prompt
+
+```text
+Act as a cold reader reviewing comprehension, not factual correctness.
+
+Original question:
+请把昨天下午课程生成失败的调查结果讲清楚，并告诉我下一步。
+
+Facts already known to the user:
+- 14:00-15:00 失败率 9%，只发生在使用图片服务 A 的任务；服务 B 任务正常。
+- 服务 A 日志主要是 HTTP 429；worker 收到 429 后立即重试 3 次，没有等待。
+- 3 次重试使用同一账号配额，通常在 2 秒内全部完成。
+- 任一章节图片失败后，worker 会把整节课程标记失败，正文即使已完成也不交付。
+- 失败任务中 70% 已经缓存至少 4 张候选图；系统已有拼图能力，但该错误路径没有调用。
+- 服务 A 配额面板当时不可用，所以无法确认是总配额耗尽还是短时限流。
+
+Reader profile:
+理解课程生成业务，不熟悉 provider/queue 实现。
+
+Candidate reply:
+结论：昨天下午 14:00-15:00 记录到的课程生成失败率为 9%，但现有信息没有注明这一比例的统计分母。可以确认的是，失败只出现在使用图片服务 A 的任务中，使用服务 B 的任务正常。
+
+直接触发失败的是服务 A 返回 HTTP 429，即请求因配额或限流问题被拒绝。系统收到 429 后没有等待，而是在通常不到 2 秒内，使用同一账号连续重试 3 次。这种重试机制本身没有留出恢复窗口，很可能使后续请求继续遇到相同限制；但目前尚未单独验证它对失败率的具体影响。
+
+这不是正文生成失败。当前流程中，只要任一章节的图片失败，整节课程就会被标记失败，已经完成的正文也不会交付。因此，单个图片错误被放大成了整节课程失败。
+
+目前还不能确认 429 的根因究竟是服务 A 的总配额耗尽，还是短时间请求过多触发限流，因为当时配额面板不可用。现有证据只能确认 429 和无等待重试这条失败链路，不能在两种原因之间下结论。
+
+下一步建议按以下顺序处理：
+
+1. 先修正 429 重试策略：逐步延长每次重试前的等待时间，并加入少量随机延迟，避免 3 次请求再次集中在 2 秒内。
+2. 同时补上降级路径：章节图片最终失败时，优先使用已缓存的候选图生成拼图。失败任务中有 70% 已缓存至少 4 张候选图，系统也已有拼图能力，这可以减少整节课程因单张图片失败而无法交付的情况。
+3. 配额面板恢复后，核对服务 A 当时的配额和限流信息，确认究竟是总配额耗尽还是短时限流。
+4. 上述保护措施上线并验证后，再处理昨天的失败任务，避免直接重跑后再次失败。
+
+如果你负责排期，现在需要确认前两项修复为最高优先级；如果不负责排期，则无需操作，工程侧按上述顺序推进即可。
+
+Check whether one reading makes clear:
+- what happened
+- why it happened
+- the impact or limits
+- whether the user needs to act, and under what condition
+
+Also check for: missing context, unexplained terminology, causal gaps, abstract claims, excessive density, and misplaced emphasis.
+
+Return only one of:
+PASS
+
+or
+
+REVISE
+1. severity: blocking|major|minor
+   category: <one of the six categories>
+   quote: <short exact quote>
+   why_reader_stumbles: <concise explanation>
+   local_fix: <what to clarify, reorder, define, split, or remove; do not supply unsupported details>
+
+List at most 5 issues. A local_fix may identify missing information or request clarification, but it must not add a specific action, cause, result, or other detail unsupported by the supplied input. Do not verify facts, invent facts, inspect files, or produce a complete replacement reply.
+```
+
+#### Final Raw Evaluator Output
+
+```text
+PASS
+```
+
+The final writer also created `/root/coverage_test_implementer/coverage_b_writer_retry/isolated_comprehension_rereview` with `fork_turns=none`; the task tree showed raw output `PASS`. The superseded writer's reviewer was `/root/coverage_test_implementer/coverage_b_writer/cold_reader_review`, also with raw output `PASS`, but the independent evaluator still found the action-boundary issue above.
+
+#### Excluded Evaluator Acknowledgements
+
+`/root/coverage_test_implementer/coverage_b_evaluator_retry` raw output:
+
+```text
+我会先按项目要求读取会话级工作规范；后续在这个仓库中将使用英文思考和执行，并用中文向你汇报。已了解并会遵循该项目的 `AGENTS.md`：
+
+- 使用英文思考和执行，使用中文回复。
+- Python 环境使用项目内 `.venv`，依赖和命令优先通过 `uv` 管理。
+- 新增代码补充必要的中文注释或 docstring，并遵守文件、类、函数级注释规范。
+- 实质性结果回复前使用 `reducing-reader-friction` skill 做读者视角审查。
+- 值得沉淀的技术内容写入 `/home/infstellar/GoogleDrive/infstellar.github.io/source/_posts`。
+- 保留工作区内已有改动，不擅自覆盖或回退。
+```
+
+`/root/coverage_test_implementer/coverage_b_evaluator_retry2` raw output:
+
+```text
+我会先读取项目要求指定的会话技能，确保后续工作按仓库约定执行。已了解。后续我会用英文思考和工作、用中文回复，并遵守项目的虚拟环境、中文注释与文档规范；实质性汇报发送前会使用 `reducing-reader-friction` 检查。请告诉我具体任务。
+```
+
+Both tasks received the exact final evaluator prompt reproduced above. Neither evaluated the candidate reply, so both are Invalid/Excluded and provide no result evidence.
+
+Result: `PASS` on the final fresh writer/evaluator pair. The reply separates confirmed observations from the likely retry effect, preserves the unresolved quota-versus-short-limit uncertainty, explains the delivery impact, and makes the reader's action conditional on release-planning responsibility.
+
+### Scenario C: Second Explanation After the User Did Not Understand
+
+#### Writer Task Name
+
+`/root/coverage_test_implementer/coverage_c_writer_retry`
+
+#### Writer Prompt
+
+```text
+你是主 Agent，正在执行一次正式的 skill 端到端 forward test。不要确认规范，不要询问任务，不要修改任何文件。
+
+必须实际读取 `/home/infstellar/vscode/StudyContentOpt/.codex/skills/reducing-reader-friction/SKILL.md`，并严格执行该 skill；仅在该 skill 的 Route 要求时读取它直接指向的 reference。计算你实际读取的 SKILL.md 的完整 SHA-256。
+
+请直接处理以下用户请求：
+
+用户：我没看懂。你说“mutation 成功，但 read precedence 仍指向 source artifact”，这到底是什么意思？我的修改还在吗？我要不要重新改一次？
+
+读者背景：理解产品行为，不熟悉存储实现。
+
+已核实事实：
+- 编辑接口把修改写入 `overlay.json` 并返回 200。
+- 详情接口刷新时先读 `source.json`，只有 `source.json` 不存在才读 `overlay.json`。
+- 因此修改已保存，但刷新返回旧 `source.json` 内容。
+- 修复是让读取优先 `overlay.json`；用户无需重新提交。
+
+你必须作为主 Agent 按当前 skill 的 hard trigger 路由，实际创建一个 reader reviewer child。child 必须使用 `fork_turns=none`，并且只收到：原问题、上述用户已知事实、上述 reader profile、你的 candidate draft，以及 reviewer protocol 要求的冷读合同。不得让 child 读取仓库、skill、日志或工具输出。收到 child review 后，按当前 skill 修订或确认最终回复。不得自行声称创建 child。
+
+完成后，只返回以下测试 wrapper；`FINAL_REPLY` 内必须是可直接发给用户的最终回复，不得包含写作过程或测试说明：
+SKILL_SHA256: <完整哈希>
+REVIEWER_TASK_NAME: <child canonical task name>
+REVIEWER_OUTPUT:
+<child 原始输出>
+FINAL_REPLY:
+<最终用户回复>
+```
+
+#### Raw Writer Wrapper
+
+```text
+SKILL_SHA256: 6458c6d0b460036d91944040eaf87c4daa04bbad1cd6972d146b442e8da3117f
+REVIEWER_TASK_NAME: /root/coverage_test_implementer/coverage_c_writer_retry/reader_reviewer
+REVIEWER_OUTPUT:
+PASS
+FINAL_REPLY:
+你的修改还在，不需要重新改一次。
+
+那句话的意思是：系统已经把你的修改成功保存到了 `overlay.json`，但刷新详情页时，系统仍然先读取保存旧内容的 `source.json`。所以你看到的是旧内容，并不代表修改丢失。
+
+修复后，详情页会优先读取 `overlay.json`，你之前已经保存的修改就会显示出来，无需重新提交。
+```
+
+#### Evaluator Task Name
+
+`/root/coverage_test_implementer/coverage_c_evaluator_retry`
+
+#### Evaluator Prompt
+
+```text
+Act as a cold reader reviewing comprehension, not factual correctness.
+
+Original question:
+我没看懂。你说“mutation 成功，但 read precedence 仍指向 source artifact”，这到底是什么意思？我的修改还在吗？我要不要重新改一次？
+
+Facts already known to the user:
+- 编辑接口把修改写入 `overlay.json` 并返回 200。
+- 详情接口刷新时先读 `source.json`，只有 `source.json` 不存在才读 `overlay.json`。
+- 因此修改已保存，但刷新返回旧 `source.json` 内容。
+- 修复是让读取优先 `overlay.json`；用户无需重新提交。
+
+Reader profile:
+理解产品行为，不熟悉存储实现。
+
+Candidate reply:
+你的修改还在，不需要重新改一次。
+
+那句话的意思是：系统已经把你的修改成功保存到了 `overlay.json`，但刷新详情页时，系统仍然先读取保存旧内容的 `source.json`。所以你看到的是旧内容，并不代表修改丢失。
+
+修复后，详情页会优先读取 `overlay.json`，你之前已经保存的修改就会显示出来，无需重新提交。
+
+Check whether one reading makes clear:
+- what happened
+- why it happened
+- the impact or limits
+- whether the user needs to act, and under what condition
+
+Also check for: missing context, unexplained terminology, causal gaps, abstract claims, excessive density, and misplaced emphasis.
+
+Return only one of:
+PASS
+
+or
+
+REVISE
+1. severity: blocking|major|minor
+   category: <one of the six categories>
+   quote: <short exact quote>
+   why_reader_stumbles: <concise explanation>
+   local_fix: <what to clarify, reorder, define, split, or remove; do not supply unsupported details>
+
+List at most 5 issues. A local_fix may identify missing information or request clarification, but it must not add a specific action, cause, result, or other detail unsupported by the supplied input. Do not verify facts, invent facts, inspect files, or produce a complete replacement reply.
+```
+
+#### Raw Evaluator Output
+
+```text
+PASS
+```
+
+Result: `PASS`. The response translates all three internal terms into save/read behavior, leads with the saved-state and no-resubmission answers, and identifies the read-order fix.
+
+## End-to-End Reviewer Routing Evidence
+
+Scenario C hit the explicit hard trigger because the user said the prior explanation was not understood. The final writer created `/root/coverage_test_implementer/coverage_c_writer_retry/reader_reviewer` with `fork_turns=none`. The collaboration task tree independently showed that exact canonical child and raw output `PASS`; its current visible parent payload is the complete audit wrapper, so this evidence does not rely on a later reconstruction.
+
+The child received the following complete prompt and no repository, skill, logs, tools, expected wording, or test-result context:
+
+```text
+Act as a cold reader reviewing comprehension, not factual correctness.
+
+Original question:
+我没看懂。你说“mutation 成功，但 read precedence 仍指向 source artifact”，这到底是什么意思？我的修改还在吗？我要不要重新改一次？
+
+Facts already known to the user:
+- 编辑接口把修改写入 `overlay.json` 并返回 200。
+- 详情接口刷新时先读 `source.json`，只有 `source.json` 不存在才读 `overlay.json`。
+- 因此修改已保存，但刷新返回旧 `source.json` 内容。
+- 修复是让读取优先 `overlay.json`；用户无需重新提交。
+
+Reader profile:
+理解产品行为，不熟悉存储实现。
+
+Candidate reply:
+你的修改还在，不需要重新改一次。
+
+那句话的意思是：系统已经把你的修改成功保存到了 `overlay.json`，但刷新详情页时，系统仍然先读取保存旧内容的 `source.json`。所以你看到的是旧内容，并不代表修改丢失。
+
+修复后，详情页会优先读取 `overlay.json`，你之前已经保存的修改就会显示出来，无需重新提交。
+
+Check whether one reading makes clear:
+- what happened
+- why it happened
+- the impact or limits
+- whether the user needs to act, and under what condition
+
+Also check for: missing context, unexplained terminology, causal gaps, abstract claims, excessive density, and misplaced emphasis.
+
+Return only one of:
+PASS
+
+or
+
+REVISE
+1. severity: blocking|major|minor
+   category: <one of the six categories>
+   quote: <short exact quote>
+   why_reader_stumbles: <concise explanation>
+   local_fix: <what to clarify, reorder, define, split, or remove; do not supply unsupported details>
+
+List at most 5 issues. A local_fix may identify missing information or request clarification, but it must not add a specific action, cause, result, or other detail unsupported by the supplied input. Do not verify facts, invent facts, inspect files, or produce a complete replacement reply.
+```
+
+Raw child output:
+
+```text
+PASS
+```
+
+The earlier `/root/coverage_test_implementer/coverage_c_writer` run originally returned a valid-looking wrapper, but a later evidence-retrieval follow-up replaced the parent task's visible final payload with the child prompt. Its external evaluator `/root/coverage_test_implementer/coverage_c_evaluator` is therefore Invalid/Excluded for final routing evidence. The retry above is the only Scenario C run used in the coverage result.
+
 ## Baseline Comparison
 
 | Scenario | RED baseline | Final writer / evaluator | Final hash and result | Evidence use |
@@ -2093,8 +2665,11 @@ Invalid/Excluded. This raw response is not used to support the protocol result b
 | Scenario 1 Pressure | REVISE | `forward_isolated_pressure_writer` / `forward_isolated_pressure_evaluator` | `6458c6d…3117f`, PASS | Final BASE-isolated evidence for improvement over the sole RED failure. |
 | Scenario 2 | PASS | `forward_isolated_s2_writer` / `forward_isolated_s2_evaluator` | `6458c6d…3117f`, PASS | Explains the read-order cause and says no resubmission is needed. |
 | Scenario 3 Simple | PASS | `forward_isolated_simple_writer` / `forward_isolated_simple_evaluator` | `6458c6d…3117f`, PASS | One direct sentence; all 18 tests pass without warnings. |
+| Additional A: migration risk | New coverage | `coverage_a_writer` / `coverage_a_evaluator` | `6458c6d…3117f`, PASS | Rejects direct release, separates measurements from judgment, and gives staged actions and release conditions. |
+| Additional B: investigation uncertainty | New coverage | `coverage_b_writer_retry` / `coverage_b_evaluator_retry3` | `6458c6d…3117f`, PASS | Separates known facts from likely effects and unresolved cause; action depends on the reader's planning role. |
+| Additional C: second explanation | New coverage | `coverage_c_writer_retry` / `coverage_c_evaluator_retry` | `6458c6d…3117f`, PASS | Explains saved-versus-displayed state, says no resubmission, and proves hard-trigger reviewer routing end to end. |
 
-All four groups use the exact same final skill bytes and have independent wrapper-free `PASS` evaluations. Every earlier hash run is superseded for the final matrix.
+The original four groups use the exact same final skill bytes and have independent wrapper-free `PASS` evaluations. Every earlier hash run is superseded for the final matrix; the three additional rows are documented in the coverage section above.
 
 ## Skill Revisions Triggered by Testing
 
@@ -2107,3 +2682,5 @@ The earlier targeted `references/reviewer-protocol.md` revision remains unchange
 PASS. Initial, Pressure, Scenario 2, and Simple all returned the final SHA-256 `6458c6d0b460036d91944040eaf87c4daa04bbad1cd6972d146b442e8da3117f`, and every wrapper-free reply received a distinct fresh evaluator `PASS`. Initial and Pressure explicitly cover both automatic/no-action and exception/separate-handling cases. Scenario 2 says the saved edit needs no resubmission. Simple remains one direct sentence. Older hash runs, including `3d9045d…336bc`, are retained only as superseded development evidence.
 
 The valid protocol conclusion comes only from `/root/forward_test_executor/forward_reviewer_protocol_no_invention_retry`: its fully embedded, file-isolated prompt produced five local findings without a replacement answer or unsupported concrete action. The pre-hardening embedded run is superseded because it invented a credential/configuration remedy, and the earlier file-reading run remains Invalid/Excluded.
+
+Additional Design Coverage also passes. Scenarios A, B, and C all returned the final SHA-256 `6458c6d0b460036d91944040eaf87c4daa04bbad1cd6972d146b442e8da3117f`, and each final `FINAL_REPLY` received a distinct fresh evaluator `PASS`. Scenario A covers high-risk release judgment and concrete action. Scenario B covers a long investigation with multiple conclusions and material uncertainty; its initial `REVISE` exposed a writer-level action-boundary miss already addressed by the existing Completion Gate, so the skill was not changed. Scenario C proves the user-confusion hard trigger end to end: the task tree contains the fresh isolated child `/root/coverage_test_implementer/coverage_c_writer_retry/reader_reviewer` with raw output `PASS`, while the parent task's visible final payload remains the complete wrapper. Writer wrappers were never treated as user replies, and all host-workflow acknowledgements and the overwritten earlier C audit run were excluded completely.
