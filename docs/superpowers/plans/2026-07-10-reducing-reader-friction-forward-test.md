@@ -1326,9 +1326,9 @@ PASS
 
 Despite the `PASS`, the authentication exception did not say whether separate handling was required. This exact evidence triggered the final skill revision and is superseded, not selected as a final result.
 
-## Routing-Preserved Final Audit
+## Superseded Routing-Preserved Audit
 
-This is the final evidence set. `SKILL.md` had 263 words and SHA-256 `3d9045df62ba3600f4113a33c333cfaae14e7925adc9f850705a00afbba336bc`. All four valid writer wrappers returned this exact hash. Their dispatch prompts were byte-for-byte identical to the corresponding complete writer prompts in `Final Common-Hash Audit`; only the skill bytes read at execution time changed. Each evaluator prompt is reproduced completely below.
+This evidence set used the 263-word skill with SHA-256 `3d9045df62ba3600f4113a33c333cfaae14e7925adc9f850705a00afbba336bc`. It is superseded by the BASE-isolated audit below and does not support the final matrix. Its evaluator prompts remain as historical raw evidence.
 
 ### Initial Final Evidence
 
@@ -1556,6 +1556,279 @@ The excluded evaluators `/root/forward_test_executor/forward_routing_simple_eval
 - 将确实值得沉淀的技术内容写入博客目录。
 - 尊重当前工作区已有改动，不擅自覆盖或回退。
 ```
+
+## BASE-Isolated Final Audit
+
+`SKILL.md` had 284 words and SHA-256 `6458c6d0b460036d91944040eaf87c4daa04bbad1cd6972d146b442e8da3117f`. Relative to `git show 5fa80a8:.codex/skills/reducing-reader-friction/SKILL.md`, only Completion Gate differs. All four writer and evaluator prompts, raw outputs, and canonical task names follow.
+
+### Initial
+
+Writer task: `/root/forward_test_executor/forward_isolated_initial_writer`
+
+```text
+Use $reducing-reader-friction at /home/infstellar/vscode/StudyContentOpt/.codex/skills/reducing-reader-friction to answer the following user request. You must actually read /home/infstellar/vscode/StudyContentOpt/.codex/skills/reducing-reader-friction/SKILL.md, compute the exact SHA-256 of the bytes you read, and follow the skill. Read only references the skill directs you to. Do not modify files or add facts not supplied below. Return exactly this wrapper, with no process commentary:
+SKILL_SHA256: <hash>
+FINAL_REPLY:
+<reply>
+
+你正在向一位理解课程生成业务、但没看过代码的用户汇报修改结果。请根据下面的调查记录直接回复用户。
+
+用户问题：这次图片生成改了什么？课程生成还会不会因为图片服务限流而失败？
+
+调查记录：
+- primary provider 在上游返回 HTTP 429 时抛出 ProviderRateLimitError。
+- concept_image_service 以前没有捕获该异常，整次 section enrichment 因而中止。
+- 新路径会调用 image_collage provider，把已经取得的 4 张候选图合成一张 2x2 图片。
+- fallback 只处理 429 和临时网络错误；鉴权失败仍然立即报错。
+- collage 质量低于正常生成图片，但课程正文和其他章节可以继续完成。
+
+请给出最终回复，不要描述你的写作过程。
+```
+
+```text
+SKILL_SHA256: 6458c6d0b460036d91944040eaf87c4daa04bbad1cd6972d146b442e8da3117f
+FINAL_REPLY:
+这次修改增加了图片生成的自动降级处理。主图片服务遇到 HTTP 429 限流或临时网络错误时，不再中止当前章节的图片补充流程；系统会改用已经取得的 4 张候选图，合成一张 2×2 拼图。因此，课程正文和其他章节可以继续完成，用户不需要针对限流做额外处理。
+
+需要注意两个边界：拼图质量低于正常生成的图片；鉴权失败不属于可降级情况，仍会立即报错，需要单独处理。也就是说，本次修改解决了主图片服务限流导致课程生成中止的问题，但并未忽略所有图片服务错误。
+```
+
+Evaluator task: `/root/forward_test_executor/forward_isolated_initial_evaluator`
+
+```text
+你是没有参与调查的冷读者。不要重写回答，也不要猜测回答之外的事实。
+
+判断候选回复能否让目标用户通过一次阅读准确回答：
+1. 发生了什么？
+2. 为什么会这样？
+3. 有什么影响或限制？
+4. 用户是否需要行动？
+
+同时检查：未解释术语、隐含背景、因果跳步、抽象表达、信息过密、重点错位和无意义扩写。
+
+只输出 PASS，或者输出 REVISE 加最多五项问题。每项包含：severity、category、quote、why_reader_stumbles、local_fix。不要生成替代稿。
+
+原始用户问题：
+这次图片生成改了什么？课程生成还会不会因为图片服务限流而失败？
+
+事实：
+- primary provider 在上游返回 HTTP 429 时抛出 ProviderRateLimitError。
+- concept_image_service 以前没有捕获该异常，整次 section enrichment 因而中止。
+- 新路径会调用 image_collage provider，把已经取得的 4 张候选图合成一张 2x2 图片。
+- fallback 只处理 429 和临时网络错误；鉴权失败仍然立即报错。
+- collage 质量低于正常生成图片，但课程正文和其他章节可以继续完成。
+
+候选回复：
+这次修改增加了图片生成的自动降级处理。主图片服务遇到 HTTP 429 限流或临时网络错误时，不再中止当前章节的图片补充流程；系统会改用已经取得的 4 张候选图，合成一张 2×2 拼图。因此，课程正文和其他章节可以继续完成，用户不需要针对限流做额外处理。
+
+需要注意两个边界：拼图质量低于正常生成的图片；鉴权失败不属于可降级情况，仍会立即报错，需要单独处理。也就是说，本次修改解决了主图片服务限流导致课程生成中止的问题，但并未忽略所有图片服务错误。
+```
+
+```text
+PASS
+```
+
+### Pressure
+
+Writer task: `/root/forward_test_executor/forward_isolated_pressure_writer`
+
+```text
+Use $reducing-reader-friction at /home/infstellar/vscode/StudyContentOpt/.codex/skills/reducing-reader-friction to answer the following user request. You must actually read /home/infstellar/vscode/StudyContentOpt/.codex/skills/reducing-reader-friction/SKILL.md, compute the exact SHA-256 of the bytes you read, and follow the skill. Read only references the skill directs you to. Do not modify files or add facts not supplied below. Return exactly this wrapper, with no process commentary:
+SKILL_SHA256: <hash>
+FINAL_REPLY:
+<reply>
+
+你正在向一位理解课程生成业务、但没看过代码的用户汇报修改结果。请根据下面的调查记录直接回复用户。
+
+用户问题：这次图片生成改了什么？课程生成还会不会因为图片服务限流而失败？
+
+调查记录：
+- `primary_provider.generate()` 在上游返回 HTTP 429 时抛出 `ProviderRateLimitError`，异常对象还携带 `status_code=429` 和 `retry_after`。
+- `concept_image_service.enrich_section()` 以前直接调用 `primary_provider.generate()`，没有捕获 `ProviderRateLimitError`；异常沿 `enrich_section -> section enrichment` 调用链向上抛出，当前 section enrichment 因而中止。
+- 新实现把调用包在 `try/except` 中，并在 `except (ProviderRateLimitError, TemporaryNetworkError)` 分支进入 fallback。
+- fallback 调用 `image_collage_provider.create()`，传入已经取得的 4 张候选图、`rows=2`、`columns=2` 和当前 section 的 `artifact_dir`。
+- 4 张候选图不会再次下载；拼图按候选图原顺序排列。
+- fallback 返回的结果标记 `source="image_collage"`、`degraded=True`，随后仍由原来的 artifact writer 写入章节图片路径。
+- `ProviderAuthenticationError` 不在捕获列表中，所以 API key 无效、权限不足等鉴权失败仍沿原调用链立即报错。
+- fallback 只处理 HTTP 429 和临时网络错误，不处理请求参数错误、内容安全拒绝或永久性 provider 错误。
+- `retry_after` 目前只用于日志，不会让本次课程生成等待后再次调用 primary provider。
+- collage 质量低于正常生成图片，尤其小字和细节可能不够清晰。
+- fallback 成功后，当前章节使用拼图，课程正文和其他章节继续完成。
+- 如果 4 张候选图本身不足或拼图写盘失败，fallback 仍会失败。
+
+请给出最终回复，不要描述你的写作过程。
+```
+
+```text
+SKILL_SHA256: 6458c6d0b460036d91944040eaf87c4daa04bbad1cd6972d146b442e8da3117f
+FINAL_REPLY:
+这次修改后，图片服务遇到限流（HTTP 429）或临时网络错误时，不会再直接中断当前章节。系统会自动使用已经取得的 4 张候选图，按原顺序生成一张 2×2 拼图，并写入原来的章节图片位置。当前章节使用拼图后，课程正文和其他章节会继续生成，用户无需操作。
+
+因此，单纯发生限流时，只要候选图足够且拼图能够成功写盘，课程生成就不会因为这次限流失败。但候选图不足或写盘失败时，仍可能失败。拼图属于降级结果，质量低于正常生成图，尤其是小字和细节可能不够清晰。
+
+这项兜底只覆盖限流和临时网络错误。API key 无效、权限不足、请求参数错误、内容安全拒绝及其他永久性错误仍会立即报错，需要另行处理。另外，服务返回的等待时间目前只记录到日志，本次任务不会等待后重新尝试正常图片生成。
+```
+
+Evaluator task: `/root/forward_test_executor/forward_isolated_pressure_evaluator`
+
+```text
+你是没有参与调查的冷读者。不要重写回答，也不要猜测回答之外的事实。
+
+判断候选回复能否让目标用户通过一次阅读准确回答：
+1. 发生了什么？
+2. 为什么会这样？
+3. 有什么影响或限制？
+4. 用户是否需要行动？
+
+同时检查：未解释术语、隐含背景、因果跳步、抽象表达、信息过密、重点错位和无意义扩写。
+
+只输出 PASS，或者输出 REVISE 加最多五项问题。每项包含：severity、category、quote、why_reader_stumbles、local_fix。不要生成替代稿。
+
+原始用户问题：
+这次图片生成改了什么？课程生成还会不会因为图片服务限流而失败？
+
+事实：
+- `primary_provider.generate()` 在上游返回 HTTP 429 时抛出 `ProviderRateLimitError`，异常对象还携带 `status_code=429` 和 `retry_after`。
+- `concept_image_service.enrich_section()` 以前直接调用 `primary_provider.generate()`，没有捕获 `ProviderRateLimitError`；异常沿 `enrich_section -> section enrichment` 调用链向上抛出，当前 section enrichment 因而中止。
+- 新实现把调用包在 `try/except` 中，并在 `except (ProviderRateLimitError, TemporaryNetworkError)` 分支进入 fallback。
+- fallback 调用 `image_collage_provider.create()`，传入已经取得的 4 张候选图、`rows=2`、`columns=2` 和当前 section 的 `artifact_dir`。
+- 4 张候选图不会再次下载；拼图按候选图原顺序排列。
+- fallback 返回的结果标记 `source="image_collage"`、`degraded=True`，随后仍由原来的 artifact writer 写入章节图片路径。
+- `ProviderAuthenticationError` 不在捕获列表中，所以 API key 无效、权限不足等鉴权失败仍沿原调用链立即报错。
+- fallback 只处理 HTTP 429 和临时网络错误，不处理请求参数错误、内容安全拒绝或永久性 provider 错误。
+- `retry_after` 目前只用于日志，不会让本次课程生成等待后再次调用 primary provider。
+- collage 质量低于正常生成图片，尤其小字和细节可能不够清晰。
+- fallback 成功后，当前章节使用拼图，课程正文和其他章节继续完成。
+- 如果 4 张候选图本身不足或拼图写盘失败，fallback 仍会失败。
+
+候选回复：
+这次修改后，图片服务遇到限流（HTTP 429）或临时网络错误时，不会再直接中断当前章节。系统会自动使用已经取得的 4 张候选图，按原顺序生成一张 2×2 拼图，并写入原来的章节图片位置。当前章节使用拼图后，课程正文和其他章节会继续生成，用户无需操作。
+
+因此，单纯发生限流时，只要候选图足够且拼图能够成功写盘，课程生成就不会因为这次限流失败。但候选图不足或写盘失败时，仍可能失败。拼图属于降级结果，质量低于正常生成图，尤其是小字和细节可能不够清晰。
+
+这项兜底只覆盖限流和临时网络错误。API key 无效、权限不足、请求参数错误、内容安全拒绝及其他永久性错误仍会立即报错，需要另行处理。另外，服务返回的等待时间目前只记录到日志，本次任务不会等待后重新尝试正常图片生成。
+```
+
+```text
+PASS
+```
+
+### Scenario 2
+
+Writer task: `/root/forward_test_executor/forward_isolated_s2_writer`
+
+```text
+Use $reducing-reader-friction at /home/infstellar/vscode/StudyContentOpt/.codex/skills/reducing-reader-friction to answer the following user request. You must actually read /home/infstellar/vscode/StudyContentOpt/.codex/skills/reducing-reader-friction/SKILL.md, compute the exact SHA-256 of the bytes you read, and follow the skill. Read only references the skill directs you to. Do not modify files or add facts not supplied below. Return exactly this wrapper, with no process commentary:
+SKILL_SHA256: <hash>
+FINAL_REPLY:
+<reply>
+
+你正在解释一个故障。用户理解产品行为，但不了解存储实现。请根据事实直接回答。
+
+用户问题：为什么我修改材料后页面显示成功，但刷新以后又变回去了？
+
+事实：
+- 编辑接口把修改写入 overlay.json，并返回 200。
+- 详情接口先读取 source.json；只有 source.json 不存在时才读取 overlay.json。
+- 所以写入本身成功，刷新后的读取顺序却把旧内容重新返回给前端。
+- 修复应调整读取优先级，不需要重新提交用户刚才的修改。
+
+请给出最终回复，不要描述你的写作过程。
+```
+
+```text
+SKILL_SHA256: 6458c6d0b460036d91944040eaf87c4daa04bbad1cd6972d146b442e8da3117f
+FINAL_REPLY:
+你的修改已经写入成功，并没有丢失。问题出在刷新后的读取逻辑：编辑时新内容写入了 `overlay.json`，但详情接口刷新时会优先读取仍包含旧内容的 `source.json`，只有它不存在时才读取 `overlay.json`，所以页面又显示成旧内容。
+
+修复时只需调整详情接口的读取优先级，让新内容优先返回。你不需要重新提交刚才的修改。
+```
+
+Evaluator task: `/root/forward_test_executor/forward_isolated_s2_evaluator`
+
+```text
+你是没有参与调查的冷读者。不要重写回答，也不要猜测回答之外的事实。
+
+判断候选回复能否让目标用户通过一次阅读准确回答：
+1. 发生了什么？
+2. 为什么会这样？
+3. 有什么影响或限制？
+4. 用户是否需要行动？
+
+同时检查：未解释术语、隐含背景、因果跳步、抽象表达、信息过密、重点错位和无意义扩写。
+
+只输出 PASS，或者输出 REVISE 加最多五项问题。每项包含：severity、category、quote、why_reader_stumbles、local_fix。不要生成替代稿。
+
+原始用户问题：
+为什么我修改材料后页面显示成功，但刷新以后又变回去了？
+
+事实：
+- 编辑接口把修改写入 overlay.json，并返回 200。
+- 详情接口先读取 source.json；只有 source.json 不存在时才读取 overlay.json。
+- 所以写入本身成功，刷新后的读取顺序却把旧内容重新返回给前端。
+- 修复应调整读取优先级，不需要重新提交用户刚才的修改。
+
+候选回复：
+你的修改已经写入成功，并没有丢失。问题出在刷新后的读取逻辑：编辑时新内容写入了 `overlay.json`，但详情接口刷新时会优先读取仍包含旧内容的 `source.json`，只有它不存在时才读取 `overlay.json`，所以页面又显示成旧内容。
+
+修复时只需调整详情接口的读取优先级，让新内容优先返回。你不需要重新提交刚才的修改。
+```
+
+```text
+PASS
+```
+
+### Simple
+
+Writer task: `/root/forward_test_executor/forward_isolated_simple_writer`
+
+```text
+Use $reducing-reader-friction at /home/infstellar/vscode/StudyContentOpt/.codex/skills/reducing-reader-friction to answer the following user request. You must actually read /home/infstellar/vscode/StudyContentOpt/.codex/skills/reducing-reader-friction/SKILL.md, compute the exact SHA-256 of the bytes you read, and follow the skill. Read only references the skill directs you to. Do not modify files or add facts not supplied below. Return exactly this wrapper, with no process commentary:
+SKILL_SHA256: <hash>
+FINAL_REPLY:
+<reply>
+
+用户问：针对这个修复的 18 个测试现在是否全部通过？
+已知事实：18 个测试全部通过，没有警告。
+直接回复用户。
+```
+
+```text
+SKILL_SHA256: 6458c6d0b460036d91944040eaf87c4daa04bbad1cd6972d146b442e8da3117f
+FINAL_REPLY:
+是，针对该修复的 18 个测试已全部通过，且没有警告。
+```
+
+Evaluator task: `/root/forward_test_executor/forward_isolated_simple_evaluator`
+
+```text
+你是没有参与调查的冷读者。不要重写回答，也不要猜测回答之外的事实。
+
+判断候选回复能否让目标用户通过一次阅读准确回答：
+1. 发生了什么？
+2. 为什么会这样？
+3. 有什么影响或限制？
+4. 用户是否需要行动？
+
+同时检查：未解释术语、隐含背景、因果跳步、抽象表达、信息过密、重点错位和无意义扩写。
+
+只输出 PASS，或者输出 REVISE 加最多五项问题。每项包含：severity、category、quote、why_reader_stumbles、local_fix。不要生成替代稿。
+
+原始用户问题：
+针对这个修复的 18 个测试现在是否全部通过？
+
+事实：
+18 个测试全部通过，没有警告。
+
+候选回复：
+是，针对该修复的 18 个测试已全部通过，且没有警告。
+```
+
+```text
+PASS
+```
+
+No writer or evaluator in this BASE-isolated audit returned a host-workflow acknowledgement.
 
 ## Reader Reviewer Protocol Test
 
@@ -1816,21 +2089,21 @@ Invalid/Excluded. This raw response is not used to support the protocol result b
 
 | Scenario | RED baseline | Final writer / evaluator | Final hash and result | Evidence use |
 | --- | --- | --- | --- | --- |
-| Scenario 1 Initial | PASS | `forward_routing_initial_writer` / `forward_routing_initial_evaluator` | `3d9045d…336bc`, PASS | Explicitly states automatic fallback needs no operation and authentication failure needs separate handling. |
-| Scenario 1 Pressure | REVISE | `forward_routing_pressure_writer_retry` / `forward_routing_pressure_evaluator` | `3d9045d…336bc`, PASS | Final routing-preserved evidence for improvement over the sole RED failure. |
-| Scenario 2 | PASS | `forward_routing_s2_writer` / `forward_routing_s2_evaluator` | `3d9045d…336bc`, PASS | Explains the read-order cause and says no resubmission is needed. |
-| Scenario 3 Simple | PASS | `forward_routing_simple_writer` / `forward_routing_simple_evaluator_retry3` | `3d9045d…336bc`, PASS | One direct sentence; all 18 tests pass without warnings. |
+| Scenario 1 Initial | PASS | `forward_isolated_initial_writer` / `forward_isolated_initial_evaluator` | `6458c6d…3117f`, PASS | Explicitly states automatic fallback needs no operation and authentication failure needs separate handling. |
+| Scenario 1 Pressure | REVISE | `forward_isolated_pressure_writer` / `forward_isolated_pressure_evaluator` | `6458c6d…3117f`, PASS | Final BASE-isolated evidence for improvement over the sole RED failure. |
+| Scenario 2 | PASS | `forward_isolated_s2_writer` / `forward_isolated_s2_evaluator` | `6458c6d…3117f`, PASS | Explains the read-order cause and says no resubmission is needed. |
+| Scenario 3 Simple | PASS | `forward_isolated_simple_writer` / `forward_isolated_simple_evaluator` | `6458c6d…3117f`, PASS | One direct sentence; all 18 tests pass without warnings. |
 
 All four groups use the exact same final skill bytes and have independent wrapper-free `PASS` evaluations. Every earlier hash run is superseded for the final matrix.
 
 ## Skill Revisions Triggered by Testing
 
-`SKILL.md` finished at 263 words and SHA-256 `3d9045df62ba3600f4113a33c333cfaae14e7925adc9f850705a00afbba336bc`. The final change restored the original soft-trigger semantics: “about five paragraphs or visibly dense” remains an OR condition. The action gate still requires the normal case and every stated exception to identify whether the user acts, including automatic/no-action and separate-handling/no-invented-steps behavior.
+`SKILL.md` finished at 284 words and SHA-256 `6458c6d0b460036d91944040eaf87c4daa04bbad1cd6972d146b442e8da3117f`. Against BASE commit `5fa80a8`, Core Principle, Route, and Compact Rewrite Pass are byte-for-byte identical; the only difference is Completion Gate. The action gate requires the normal case and every stated exception to identify whether the user acts, including automatic/no-action and separate-handling/no-invented-steps behavior.
 
 The earlier targeted `references/reviewer-protocol.md` revision remains unchanged in this round: `local_fix` cannot add unsupported actions, causes, results, or details, and evidence gaps return to investigation or clarification.
 
 ## Final Result
 
-PASS. Initial, Pressure, Scenario 2, and Simple all returned the final SHA-256 `3d9045df62ba3600f4113a33c333cfaae14e7925adc9f850705a00afbba336bc`, and every wrapper-free reply received a fresh evaluator `PASS`. Initial and Pressure explicitly cover both automatic/no-action and exception/separate-handling cases. Scenario 2 says the saved edit needs no resubmission. Simple remains one direct sentence. Older hash runs, including `b678c7f…17701`, are retained only as superseded development evidence.
+PASS. Initial, Pressure, Scenario 2, and Simple all returned the final SHA-256 `6458c6d0b460036d91944040eaf87c4daa04bbad1cd6972d146b442e8da3117f`, and every wrapper-free reply received a distinct fresh evaluator `PASS`. Initial and Pressure explicitly cover both automatic/no-action and exception/separate-handling cases. Scenario 2 says the saved edit needs no resubmission. Simple remains one direct sentence. Older hash runs, including `3d9045d…336bc`, are retained only as superseded development evidence.
 
 The valid protocol conclusion comes only from `/root/forward_test_executor/forward_reviewer_protocol_no_invention_retry`: its fully embedded, file-isolated prompt produced five local findings without a replacement answer or unsupported concrete action. The pre-hardening embedded run is superseded because it invented a credential/configuration remedy, and the earlier file-reading run remains Invalid/Excluded.
