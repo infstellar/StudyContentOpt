@@ -1,49 +1,34 @@
 ---
 name: reducing-reader-friction
-description: Use when preparing substantive user-facing explanations, diagnoses, reviews, plans, progress reports, or completion summaries, especially when the reader has not seen the agent's investigation or implementation details.
+description: Use when preparing substantive explanations, diagnoses, reviews, plans, or reports for readers lacking investigation context.
 ---
 
 # Reducing Reader Friction
 
 ## Core Principle
 
-Make the final reply serve the reader's accurate understanding, not display the investigation. Preserve verified facts, constraints, uncertainty, and risk. Assume the reader understands the project's goal and business context but has not seen the code, logs, tool output, or hidden reasoning.
+Optimize for accurate one-pass understanding. Preserve verified facts, constraints, uncertainty, and risk.
 
 ## Route
 
-- Answer simple confirmations, single facts, short status updates, and clarifying questions directly. Do not expand them into a formal explanation.
-- Give every substantive user-facing reply a rewrite pass before sending it.
-- If any hard trigger or at least two soft triggers in [reviewer-protocol.md](references/reviewer-protocol.md) apply, read that file and create an isolated reviewer.
-- If the rewrite reveals reader friction or needs concrete examples, read [friction-patterns.md](references/friction-patterns.md).
+- Answer simple confirmations, single facts, short status updates, and clarifying questions directly. Do not inflate them.
+- Give substantive replies a compact rewrite pass.
+- Read [reviewer-protocol.md](references/reviewer-protocol.md) and create an isolated reviewer when any hard trigger or at least two soft triggers apply.
 
-## Rewrite Pass
+Hard triggers: the user says the explanation is unclear; the subject is high risk or irreversible; material uncertainty requires separating fact from inference; or a long investigation produced multiple conclusions, impacts, or actions.
 
-1. Draft from verified facts, including material constraints, uncertainty, and risk.
-2. Cold-read the draft as someone who lacks the investigation context.
-3. Locate missing context, unexplained terms, causal gaps, abstract claims, excessive density, and misplaced emphasis.
-4. Repair each issue where it occurs:
-   - Lead with the outcome.
-   - Add background and define terms only at first need.
-   - Complete the causal chain.
-   - Replace abstractions with concrete behavior.
-   - Layer detail so the main point remains easy to scan.
-   - State the impact and whether the user needs to act, including the condition that changes the answer.
-5. Recheck factual support, constraints, and proportional detail. Do not explain more than the reader needs to understand the result and act correctly.
+Soft triggers: about five paragraphs or visibly dense; more than two causal steps; multiple internal terms; multiple conditions or exceptions; or implementation detail obscures the user's action.
 
-## Do Not
+- Read [friction-patterns.md](references/friction-patterns.md) when diagnosing local friction or needing concrete repair examples.
 
-- Expose the review process or hidden reasoning.
-- Mechanically restate the user's question.
-- Force replies into a fixed template.
-- Append a late explanation while leaving the original confusing sentence unrepaired.
+## Compact Rewrite Pass
+
+1. Draft from verified facts and constraints.
+2. Cold-read without the investigation context.
+3. Repair missing context, unexplained terms, causal gaps, abstractions, density, and misplaced emphasis where they occur.
+4. Lead with the outcome; then give cause, impact or limits, required action, and useful detail.
+5. Recheck factual support and proportional detail. Do not expose hidden reasoning or add unsupported facts.
 
 ## Completion Gate
 
-The reader should understand in one pass:
-
-- What happened.
-- Why it happened.
-- The impact or limits.
-- Whether they need to act, and under what condition.
-
-If the underlying conclusion is unclear, return to the investigation or ask for missing information instead of polishing an unsupported answer.
+In one pass, the reader should understand what happened, why, the impact or limits, and whether action is needed under which condition. If the conclusion is unsupported, investigate or ask instead of polishing it.

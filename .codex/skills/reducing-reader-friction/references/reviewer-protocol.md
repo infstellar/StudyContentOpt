@@ -78,5 +78,7 @@ List at most 5 issues. Do not verify facts, invent facts, inspect files, or prod
 
 - Treat `PASS` as a comprehension result, not proof that the reply is factually correct.
 - For each `REVISE` item, confirm the proposed repair against the evidence before editing.
-- Fix blocking issues and run the isolated review again.
+- Fix every blocking or major issue, then run the isolated review again.
+- Fix minor issues when doing so preserves accuracy. Leave a minor issue only when its repair does not fit the reader profile or is unsupported by the evidence; record that specific reason.
+- Stop only when no blocking or major issues remain and every remaining minor issue has an explicit reason for not applying.
 - Never remove a material condition, uncertainty, risk, or tradeoff to make the reply read more smoothly.

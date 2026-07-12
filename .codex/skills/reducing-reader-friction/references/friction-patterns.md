@@ -23,9 +23,16 @@ Use these patterns to diagnose local comprehension problems without inflating a 
 
 ### Provider 429 fallback
 
+**Verified facts**
+
+- A provider 429 triggers the lower-quality fallback.
+- The fallback lets the course continue.
+- The user does not need to act for a 429.
+- Authentication failures still stop processing and require checking the provider key and permissions.
+
 **Before**
 
-The provider fallback is complete. Rate-limit failures use the fallback, while authentication failures remain terminal.
+A provider 429 uses the lower-quality fallback. Authentication failures stop processing.
 
 **After**
 
@@ -33,9 +40,16 @@ Courses can now continue when the image provider returns a normal 429 rate-limit
 
 ### Refresh stale material
 
+**Verified facts**
+
+- The edited overlay is already saved.
+- Refresh showed old content because reads preferred the original source.
+- The fix makes reads prefer the overlay.
+- The user does not need to submit the edit again.
+
 **Before**
 
-The saved overlay was correct, but refresh loaded stale source material because the source path had priority. The priority is fixed.
+The overlay was saved, but refresh showed original source content because reads preferred it. Reads now prefer the overlay.
 
 **After**
 
