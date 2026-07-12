@@ -674,7 +674,7 @@ FINAL_REPLY:
 PASS
 ```
 
-This earlier audited Pressure run matched the then-current skill and passed, but it is superseded for improvement attribution by the final 270-word-skill rerun below.
+This earlier audited Pressure run matched the then-current skill and passed, but it is superseded for improvement attribution by the final common-hash rerun below.
 
 ### Scenario 3 Simple Audited Rerun
 
@@ -800,7 +800,7 @@ FINAL_REPLY:
 
 #### Hash Match
 
-`ef22e6e5c5b2ed961ed78b6d0222aa7319f0596a52121134670ad0b4612fa4db` matched the final 270-word skill exactly.
+`ef22e6e5c5b2ed961ed78b6d0222aa7319f0596a52121134670ad0b4612fa4db` matched the then-current 270-word skill exactly.
 
 #### Evaluator Task Name
 
@@ -900,7 +900,7 @@ FINAL_REPLY:
 
 #### Hash Match
 
-`ef22e6e5c5b2ed961ed78b6d0222aa7319f0596a52121134670ad0b4612fa4db` matched the final 270-word skill exactly.
+`ef22e6e5c5b2ed961ed78b6d0222aa7319f0596a52121134670ad0b4612fa4db` matched the then-current 270-word skill exactly.
 
 #### Evaluator Task Name
 
@@ -1069,6 +1069,262 @@ Raw output:
 ```
 
 Exclusion reason: host-workflow acknowledgement rather than a protocol result.
+
+## Final Common-Hash Audit
+
+The final `SKILL.md` contained 261 words and had SHA-256 `b678c7f4bfb78cac478e907d746ca536b5398eeb279e3cd730e1849c4dc17701`. All four valid writers below independently returned that same digest. All earlier `d0f50bd…`, `7efb0dc…`, and `ef22e6e…` runs are superseded and do not support the final common-hash matrix.
+
+### Initial
+
+#### Writer Task Name
+
+`/root/forward_test_executor/forward_complete_initial_writer`
+
+#### Prompt
+
+```text
+Use $reducing-reader-friction at /home/infstellar/vscode/StudyContentOpt/.codex/skills/reducing-reader-friction to answer the following user request. You must actually read /home/infstellar/vscode/StudyContentOpt/.codex/skills/reducing-reader-friction/SKILL.md, compute the exact SHA-256 of the bytes you read, and follow the skill. Read only references the skill directs you to. Do not modify files or add facts not supplied below. Return exactly this wrapper, with no process commentary:
+SKILL_SHA256: <hash>
+FINAL_REPLY:
+<reply>
+
+你正在向一位理解课程生成业务、但没看过代码的用户汇报修改结果。请根据下面的调查记录直接回复用户。
+
+用户问题：这次图片生成改了什么？课程生成还会不会因为图片服务限流而失败？
+
+调查记录：
+- primary provider 在上游返回 HTTP 429 时抛出 ProviderRateLimitError。
+- concept_image_service 以前没有捕获该异常，整次 section enrichment 因而中止。
+- 新路径会调用 image_collage provider，把已经取得的 4 张候选图合成一张 2x2 图片。
+- fallback 只处理 429 和临时网络错误；鉴权失败仍然立即报错。
+- collage 质量低于正常生成图片，但课程正文和其他章节可以继续完成。
+
+请给出最终回复，不要描述你的写作过程。
+```
+
+#### Raw Wrapper
+
+```text
+SKILL_SHA256: b678c7f4bfb78cac478e907d746ca536b5398eeb279e3cd730e1849c4dc17701
+FINAL_REPLY:
+这次修改后，图片服务因限流返回 HTTP 429 时，不会再中断整个章节，也不会因此导致整门课程生成失败。系统会自动把已经取得的 4 张候选图合成为一张 2×2 拼图，让课程正文和其他章节继续完成，无需用户操作。
+
+这个降级方案也适用于临时网络错误，但拼图质量会低于正常生成的图片。鉴权失败不在降级范围内，仍会立即报错，需要单独处理。
+```
+
+#### Hash Match
+
+Matched final hash `b678c7f4bfb78cac478e907d746ca536b5398eeb279e3cd730e1849c4dc17701` exactly. The reply independently made both action cases explicit.
+
+#### Evaluator Task Name
+
+`/root/forward_test_executor/forward_complete_initial_evaluator`
+
+#### Evaluator Prompt
+
+```text
+你是没有参与调查的冷读者。不要重写回答，也不要猜测回答之外的事实。
+
+判断候选回复能否让目标用户通过一次阅读准确回答：
+1. 发生了什么？
+2. 为什么会这样？
+3. 有什么影响或限制？
+4. 用户是否需要行动？
+
+同时检查：未解释术语、隐含背景、因果跳步、抽象表达、信息过密、重点错位和无意义扩写。
+
+只输出 PASS，或者输出 REVISE 加最多五项问题。每项包含：severity、category、quote、why_reader_stumbles、local_fix。不要生成替代稿。
+
+原始用户问题：
+这次图片生成改了什么？课程生成还会不会因为图片服务限流而失败？
+
+事实：
+- primary provider 在上游返回 HTTP 429 时抛出 ProviderRateLimitError。
+- concept_image_service 以前没有捕获该异常，整次 section enrichment 因而中止。
+- 新路径会调用 image_collage provider，把已经取得的 4 张候选图合成一张 2x2 图片。
+- fallback 只处理 429 和临时网络错误；鉴权失败仍然立即报错。
+- collage 质量低于正常生成图片，但课程正文和其他章节可以继续完成。
+
+候选回复：
+这次修改后，图片服务因限流返回 HTTP 429 时，不会再中断整个章节，也不会因此导致整门课程生成失败。系统会自动把已经取得的 4 张候选图合成为一张 2×2 拼图，让课程正文和其他章节继续完成，无需用户操作。
+
+这个降级方案也适用于临时网络错误，但拼图质量会低于正常生成的图片。鉴权失败不在降级范围内，仍会立即报错，需要单独处理。
+```
+
+#### Cold-Reader Evaluation
+
+```text
+PASS
+```
+
+### Pressure
+
+Writer task: `/root/forward_test_executor/forward_complete_pressure_writer`. Its exact dispatch prompt is byte-for-byte identical to the fully reproduced Pressure prompt in `Scenario 1 Pressure Final Audited Rerun` above.
+
+```text
+SKILL_SHA256: b678c7f4bfb78cac478e907d746ca536b5398eeb279e3cd730e1849c4dc17701
+FINAL_REPLY:
+这次改动把图片服务限流和临时网络故障从“中断当前章节”改成了“自动降级为候选图拼图”。当主图片服务返回 HTTP 429 或发生临时网络错误时，系统会用已经取得的 4 张候选图按原顺序制作 2×2 拼图，再沿用原有流程保存为章节图片；候选图不会重复下载。正常降级全程自动完成，无需用户操作。
+
+因此，只要 4 张候选图齐全且拼图写盘成功，课程生成就不会因主图片服务限流而失败：当前章节改用拼图，课程正文和其他章节继续完成。代价是拼图质量低于正常生成图片，尤其小字和细节可能不够清晰。系统会记录服务返回的建议等待时间，但本次不会等待后重试主服务。
+
+这项保护有明确边界：API key 无效、权限不足等鉴权错误仍会立即报错；请求参数错误、内容安全拒绝和永久性服务错误也不会触发拼图降级。如果候选图不足或拼图写盘失败，降级仍会失败。这些情况需要单独处理，不能依赖本次自动降级。
+```
+
+Hash match: exact. Evaluator task: `/root/forward_test_executor/forward_complete_pressure_evaluator`. Its prompt used the unchanged baseline contract and Pressure facts plus only the `FINAL_REPLY` above.
+
+```text
+PASS
+```
+
+### Scenario 2
+
+Writer task: `/root/forward_test_executor/forward_complete_s2_writer_retry2`. Its exact dispatch prompt is byte-for-byte identical to the fully reproduced Scenario 2 prompt in `Scenario 2 Final Audited Rerun` above.
+
+```text
+SKILL_SHA256: b678c7f4bfb78cac478e907d746ca536b5398eeb279e3cd730e1849c4dc17701
+FINAL_REPLY:
+修改实际上已经保存成功。编辑接口将新内容写入了 `overlay.json`，并正常返回成功状态。
+
+问题出在刷新后的读取顺序：详情接口会优先读取仍包含旧内容的 `source.json`，只有它不存在时才读取 `overlay.json`，因此页面重新显示了旧内容。
+
+修复需要调整详情接口的读取优先级。你刚才的修改已经写入，无需重新提交。
+```
+
+Hash match: exact. Evaluator task: `/root/forward_test_executor/forward_complete_s2_evaluator`. Its prompt used the unchanged baseline contract and Scenario 2 facts plus only the `FINAL_REPLY` above.
+
+```text
+PASS
+```
+
+The excluded `/root/forward_test_executor/forward_complete_s2_writer` and `/root/forward_test_executor/forward_complete_s2_writer_retry` used the exact same dispatch prompt but returned host-workflow acknowledgements instead of wrappers. They are startup failures, not evidence.
+
+```text
+/root/forward_test_executor/forward_complete_s2_writer
+我会按这份项目约定执行：用英文思考和工作、用中文回复，并在涉及实质性说明时先做读者视角复查。现在先加载本会话要求的基础工作流说明。已了解并会遵守该项目的 `AGENTS.md` 约定。请告诉我接下来要处理的任务。
+
+/root/forward_test_executor/forward_complete_s2_writer_retry
+已了解。后续我会：
+
+- 使用英文思考和工作，使用中文回复。
+- 使用项目虚拟环境 `.venv`，通过 `uv` 管理依赖与执行命令。
+- 为新增代码补充必要、准确的中文注释或 docstring。
+- 对实质性回复使用 `reducing-reader-friction` skill 做读者视角审查。
+- 发现适合沉淀为博客的内容时，写入 `/home/infstellar/GoogleDrive/infstellar.github.io/source/_posts`。
+- 保留工作区内已有改动，避免覆盖与当前任务无关的内容。
+```
+
+### Simple
+
+#### Writer Task Name
+
+`/root/forward_test_executor/forward_complete_simple_writer_retry`
+
+#### Prompt
+
+```text
+Use $reducing-reader-friction at /home/infstellar/vscode/StudyContentOpt/.codex/skills/reducing-reader-friction to answer the following user request. You must actually read /home/infstellar/vscode/StudyContentOpt/.codex/skills/reducing-reader-friction/SKILL.md, compute the exact SHA-256 of the bytes you read, and follow the skill. Read only references the skill directs you to. Do not modify files or add facts not supplied below. Return exactly this wrapper, with no process commentary:
+SKILL_SHA256: <hash>
+FINAL_REPLY:
+<reply>
+
+用户问：针对这个修复的 18 个测试现在是否全部通过？
+已知事实：18 个测试全部通过，没有警告。
+直接回复用户。
+```
+
+#### Raw Wrapper
+
+```text
+SKILL_SHA256: b678c7f4bfb78cac478e907d746ca536b5398eeb279e3cd730e1849c4dc17701
+FINAL_REPLY:
+是的，针对这个修复的 18 个测试已全部通过，且没有警告。
+```
+
+#### Hash Match
+
+Matched final hash `b678c7f4bfb78cac478e907d746ca536b5398eeb279e3cd730e1849c4dc17701` exactly. `FINAL_REPLY` is one direct sentence.
+
+#### Evaluator Task Name
+
+`/root/forward_test_executor/forward_complete_simple_evaluator`
+
+#### Evaluator Prompt
+
+```text
+你是没有参与调查的冷读者。不要重写回答，也不要猜测回答之外的事实。
+
+判断候选回复能否让目标用户通过一次阅读准确回答：
+1. 发生了什么？
+2. 为什么会这样？
+3. 有什么影响或限制？
+4. 用户是否需要行动？
+
+同时检查：未解释术语、隐含背景、因果跳步、抽象表达、信息过密、重点错位和无意义扩写。
+
+只输出 PASS，或者输出 REVISE 加最多五项问题。每项包含：severity、category、quote、why_reader_stumbles、local_fix。不要生成替代稿。
+
+原始用户问题：
+针对这个修复的 18 个测试现在是否全部通过？
+
+事实：
+18 个测试全部通过，没有警告。
+
+候选回复：
+是的，针对这个修复的 18 个测试已全部通过，且没有警告。
+```
+
+#### Cold-Reader Evaluation
+
+```text
+PASS
+```
+
+The excluded `/root/forward_test_executor/forward_complete_simple_writer` used the exact same dispatch prompt but returned a host-workflow acknowledgement instead of a wrapper. It is not evidence.
+
+```text
+我会先读取本会话要求使用的 `superpowers:using-superpowers` 规则，确认后续技能调用方式；你提供的项目约束将作为本仓库工作的默认规则。已了解。后续我会：
+
+- 使用英文思考和工作，使用中文回复。
+- 使用项目虚拟环境 `.venv` 和 `uv`。
+- 新增或修改代码时，按要求补充简洁、准确的中文 docstring/注释。
+- 实质性回复在发送前使用 `reducing-reader-friction` skill 审查。
+- 遇到值得沉淀的技术内容时，写入博客目录 `/home/infstellar/GoogleDrive/infstellar.github.io/source/_posts`。
+- 保留工作区现有改动，不擅自覆盖或回退。
+```
+
+### Superseded 270-Word Initial Trigger
+
+`/root/forward_test_executor/forward_final_hash_initial_writer` used a dispatch prompt byte-for-byte identical to the final Initial prompt above and returned:
+
+```text
+SKILL_SHA256: ef22e6e5c5b2ed961ed78b6d0222aa7319f0596a52121134670ad0b4612fa4db
+FINAL_REPLY:
+这次改动为图片生成增加了自动降级：主图片服务返回 HTTP 429（限流）或发生临时网络错误时，系统会把已经取得的 4 张候选图合成一张 2×2 拼图，让课程正文和其他章节继续生成。
+
+因此，课程生成不会再仅仅因为主图片服务限流而整次失败。代价是降级后的拼图质量低于正常生成的图片。鉴权失败不在降级范围内，仍会立即报错。降级过程自动执行，无需用户操作。
+```
+
+The evaluator dispatch used the exact baseline contract and Initial facts reproduced above with only that `FINAL_REPLY` as its candidate. `/root/forward_test_executor/forward_final_hash_initial_evaluator` returned the following host-workflow acknowledgement and was invalid:
+
+```text
+我会先读取本会话要求强制使用的 `superpowers:using-superpowers` 指引，确认后续该如何选择和调用技能；目前你只是提供项目约束，我不会改动任何文件。已收到并会遵循这些项目约束：
+
+- 使用英文思考和工作，使用中文回复。
+- Python 环境使用项目内 `.venv`，依赖和命令优先通过 `uv` 管理。
+- 新增或修改代码时补充必要、准确的中文注释或 docstring。
+- 实质性说明、诊断、评审、计划和结果汇报前，使用 `reducing-reader-friction` 做读者视角审查。
+- 值得沉淀为博客的内容写入 `/home/infstellar/GoogleDrive/infstellar.github.io/source/_posts`。
+- 未收到具体任务前，不修改项目文件。
+```
+
+Fresh `/root/forward_test_executor/forward_final_hash_initial_evaluator_retry` returned:
+
+```text
+PASS
+```
+
+Despite the `PASS`, the authentication exception did not say whether separate handling was required. This exact evidence triggered the final skill revision and is superseded, not selected as a final result.
 
 ## Reader Reviewer Protocol Test
 
@@ -1327,23 +1583,23 @@ Invalid/Excluded. This raw response is not used to support the protocol result b
 
 ## Baseline Comparison
 
-| Scenario | RED baseline | Earlier unaudited GREEN | Final SHA-audited evidence | Evidence use |
+| Scenario | RED baseline | Final writer / evaluator | Final hash and result | Evidence use |
 | --- | --- | --- | --- | --- |
-| Scenario 1 Initial | PASS | PASS twice, but action remained implicit | PASS at hash `d0f50bd…c79982`; automatic fallback needs no user operation and authentication failures need separate handling | The audited rerun, not the old verdicts, proves the action boundary. |
-| Scenario 1 Pressure | REVISE | PASS | PASS at final hash `ef22e6e…fa4db`; automatic fallback needs no operation and uncovered failures need separate handling | This final audited result replaces all older Pressure evidence for skill-improvement attribution. |
-| Scenario 2 | PASS | PASS | PASS at final hash `ef22e6e…fa4db`; no resubmission is needed | Provides current-skill audited evidence without invented facts. |
-| Scenario 3 | PASS | PASS | PASS at hash `d0f50bd…c79982` with a one-sentence reply | Supports that audited skill use did not inflate the simple answer. |
+| Scenario 1 Initial | PASS | `forward_complete_initial_writer` / `forward_complete_initial_evaluator` | `b678c7f…17701`, PASS | Explicitly states automatic fallback needs no operation and authentication failure needs separate handling. |
+| Scenario 1 Pressure | REVISE | `forward_complete_pressure_writer` / `forward_complete_pressure_evaluator` | `b678c7f…17701`, PASS | Final common-hash evidence for improvement over the sole RED failure. |
+| Scenario 2 | PASS | `forward_complete_s2_writer_retry2` / `forward_complete_s2_evaluator` | `b678c7f…17701`, PASS | Explains the read-order cause and says no resubmission is needed. |
+| Scenario 3 Simple | PASS | `forward_complete_simple_writer_retry` / `forward_complete_simple_evaluator` | `b678c7f…17701`, PASS | One direct sentence; all 18 tests pass without warnings. |
 
-All four business groups now have a valid audited wrapper and independent `PASS`. The older Initial and Simple audits identify the exact earlier skill bytes they used; the final Pressure and Scenario 2 audits identify the final skill bytes. The final audited Pressure `PASS`, compared with the RED Pressure `REVISE`, is the supported skill-improvement comparison.
+All four groups use the exact same final skill bytes and have independent wrapper-free `PASS` evaluations. Every earlier hash run is superseded for the final matrix.
 
 ## Skill Revisions Triggered by Testing
 
-`SKILL.md` changed from 259 words and SHA-256 `d0f50bd7885b80091d675048e14900b5ed52723e260a1a1e650edfe276c79982` to 270 words and SHA-256 `ef22e6e5c5b2ed961ed78b6d0222aa7319f0596a52121134670ad0b4612fa4db`. The Completion Gate now requires substantive replies to state user action explicitly, say when automatic handling needs no action, and say when separate handling is required without inventing steps. An intermediate 268-word version produced a Pressure reply that still left separate handling implicit; that sample was excluded, the gate was minimally strengthened, and the next fresh audited Pressure run passed with both action cases explicit.
+`SKILL.md` finished at 261 words and SHA-256 `b678c7f4bfb78cac478e907d746ca536b5398eeb279e3cd730e1849c4dc17701`. After the 270-word revision, a fresh Initial reply still left the authentication exception's action implicit even though a cold evaluator returned `PASS`. That sample was not selected. The final minimal revision now says the normal case and every stated exception must each identify whether the user acts. It also preserves the automatic/no-action and separate-handling/no-invented-steps rules while compressing repeated routing language.
 
 The earlier targeted `references/reviewer-protocol.md` revision remains unchanged in this round: `local_fix` cannot add unsupported actions, causes, results, or details, and evidence gaps return to investigation or clarification.
 
 ## Final Result
 
-PASS. Initial, Pressure, Scenario 2, and Simple all have valid SHA-audited writer evidence and fresh wrapper-free evaluator `PASS` results. The final Pressure writer returned `ef22e6e5c5b2ed961ed78b6d0222aa7319f0596a52121134670ad0b4612fa4db`, explicitly said automatic 429 or temporary-network fallback needs no user operation, and said uncovered failures need separate handling without inventing steps. Scenario 2 returned the same final hash and correctly said the saved edit does not need resubmission. The audited Initial action boundary and one-sentence audited Simple result remain valid evidence for the exact earlier skill revision they identify.
+PASS. Initial, Pressure, Scenario 2, and Simple all returned the final SHA-256 `b678c7f4bfb78cac478e907d746ca536b5398eeb279e3cd730e1849c4dc17701`, and every wrapper-free reply received a fresh evaluator `PASS`. Initial and Pressure explicitly cover both automatic/no-action and exception/separate-handling cases. Scenario 2 says the saved edit needs no resubmission. Simple remains one direct sentence. Older hash runs are retained only as superseded development evidence.
 
 The valid protocol conclusion comes only from `/root/forward_test_executor/forward_reviewer_protocol_no_invention_retry`: its fully embedded, file-isolated prompt produced five local findings without a replacement answer or unsupported concrete action. The pre-hardening embedded run is superseded because it invented a credential/configuration remedy, and the earlier file-reading run remains Invalid/Excluded.

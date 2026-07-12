@@ -11,13 +11,13 @@ Optimize for accurate one-pass understanding. Preserve verified facts, constrain
 
 ## Route
 
-- Answer simple confirmations, single facts, short status updates, and clarifying questions directly. Do not inflate them.
+- Answer confirmations, single facts, short statuses, and clarifications directly.
 - Give substantive replies a compact rewrite pass.
 - Read [reviewer-protocol.md](references/reviewer-protocol.md) and create an isolated reviewer when any hard trigger or at least two soft triggers apply.
 
 Hard triggers: unclear explanation; high-risk or irreversible subject; material fact/inference uncertainty; or a long investigation with multiple conclusions, impacts, or actions.
 
-Soft triggers: about five paragraphs or visibly dense; more than two causal steps; multiple internal terms; multiple conditions or exceptions; or implementation detail obscures the user's action.
+Soft triggers: about five dense paragraphs; over two causal steps; multiple internal terms; multiple conditions or exceptions; or implementation detail obscuring user action.
 
 - Read [friction-patterns.md](references/friction-patterns.md) when diagnosing local friction or needing concrete repair examples.
 
@@ -31,4 +31,4 @@ Soft triggers: about five paragraphs or visibly dense; more than two causal step
 
 ## Completion Gate
 
-For substantive replies, state whether the user must act; never leave action implicit. If handling is automatic, say no user action is needed. If it is not automatic, say separate handling is required without inventing steps. State conditions that change this answer. Also clarify what happened, why, and the impact or limits. Investigate unsupported conclusions or ask.
+For substantive replies, never leave action implicit. For the normal case and every stated exception, say whether the user must act. If handling is automatic, say no action is needed; otherwise say separate handling is required without inventing steps. State conditions changing this answer. Also clarify what happened, why, and the impact or limits. Investigate unsupported conclusions or ask.
