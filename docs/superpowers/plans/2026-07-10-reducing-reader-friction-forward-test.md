@@ -1326,6 +1326,237 @@ PASS
 
 Despite the `PASS`, the authentication exception did not say whether separate handling was required. This exact evidence triggered the final skill revision and is superseded, not selected as a final result.
 
+## Routing-Preserved Final Audit
+
+This is the final evidence set. `SKILL.md` had 263 words and SHA-256 `3d9045df62ba3600f4113a33c333cfaae14e7925adc9f850705a00afbba336bc`. All four valid writer wrappers returned this exact hash. Their dispatch prompts were byte-for-byte identical to the corresponding complete writer prompts in `Final Common-Hash Audit`; only the skill bytes read at execution time changed. Each evaluator prompt is reproduced completely below.
+
+### Initial Final Evidence
+
+Writer: `/root/forward_test_executor/forward_routing_initial_writer`
+
+```text
+SKILL_SHA256: 3d9045df62ba3600f4113a33c333cfaae14e7925adc9f850705a00afbba336bc
+FINAL_REPLY:
+这次主要增加了图片生成的限流兜底。
+
+以前，primary provider 返回 HTTP 429 时会抛出 `ProviderRateLimitError`，但 `concept_image_service` 没有捕获它，导致整个 section enrichment 中止。现在遇到 429 或临时网络错误时，会改用 `image_collage` provider，把已经取得的 4 张候选图合成为一张 2x2 拼图，让课程处理继续进行。
+
+因此，课程生成不会再因为图片服务限流而整体失败；受影响章节可能使用质量低于正常生成图的拼图，但课程正文和其他章节仍可完成。鉴权失败不在兜底范围内，仍会立即报错并需要单独处理。正常遇到限流时无需人工介入。
+```
+
+Evaluator: `/root/forward_test_executor/forward_routing_initial_evaluator`
+
+```text
+你是没有参与调查的冷读者。不要重写回答，也不要猜测回答之外的事实。
+
+判断候选回复能否让目标用户通过一次阅读准确回答：
+1. 发生了什么？
+2. 为什么会这样？
+3. 有什么影响或限制？
+4. 用户是否需要行动？
+
+同时检查：未解释术语、隐含背景、因果跳步、抽象表达、信息过密、重点错位和无意义扩写。
+
+只输出 PASS，或者输出 REVISE 加最多五项问题。每项包含：severity、category、quote、why_reader_stumbles、local_fix。不要生成替代稿。
+
+原始用户问题：
+这次图片生成改了什么？课程生成还会不会因为图片服务限流而失败？
+
+事实：
+- primary provider 在上游返回 HTTP 429 时抛出 ProviderRateLimitError。
+- concept_image_service 以前没有捕获该异常，整次 section enrichment 因而中止。
+- 新路径会调用 image_collage provider，把已经取得的 4 张候选图合成一张 2x2 图片。
+- fallback 只处理 429 和临时网络错误；鉴权失败仍然立即报错。
+- collage 质量低于正常生成图片，但课程正文和其他章节可以继续完成。
+
+候选回复：
+这次主要增加了图片生成的限流兜底。
+
+以前，primary provider 返回 HTTP 429 时会抛出 `ProviderRateLimitError`，但 `concept_image_service` 没有捕获它，导致整个 section enrichment 中止。现在遇到 429 或临时网络错误时，会改用 `image_collage` provider，把已经取得的 4 张候选图合成为一张 2x2 拼图，让课程处理继续进行。
+
+因此，课程生成不会再因为图片服务限流而整体失败；受影响章节可能使用质量低于正常生成图的拼图，但课程正文和其他章节仍可完成。鉴权失败不在兜底范围内，仍会立即报错并需要单独处理。正常遇到限流时无需人工介入。
+```
+
+```text
+PASS
+```
+
+### Pressure Final Evidence
+
+Writer: `/root/forward_test_executor/forward_routing_pressure_writer_retry`
+
+```text
+SKILL_SHA256: 3d9045df62ba3600f4113a33c333cfaae14e7925adc9f850705a00afbba336bc
+FINAL_REPLY:
+这次修改增加了图片生成失败时的自动降级：主图片服务遇到限流（HTTP 429）或临时网络错误后，不再直接中断当前章节，而是把已经取得的 4 张候选图按原顺序拼成 2×2 图片。候选图不会重复下载，拼图仍写入原来的章节图片位置，课程正文和其他章节可以继续生成。整个过程自动完成，无需用户操作。
+
+因此，只要 4 张候选图可用且拼图能成功写盘，课程生成不会再因为上述限流或临时网络错误而失败。代价是受影响章节会使用降级拼图，画质低于正常生成图，小字和细节可能不够清晰。
+
+这个兜底不覆盖所有错误。API key 无效、权限不足、请求参数错误、内容安全拒绝、永久性服务错误，以及候选图不足或拼图写盘失败，仍会报错，需要单独处理。另外，服务返回的重试等待时间目前只记录日志，本次课程生成不会等待后再次调用主图片服务。
+```
+
+Evaluator: `/root/forward_test_executor/forward_routing_pressure_evaluator`
+
+```text
+你是没有参与调查的冷读者。不要重写回答，也不要猜测回答之外的事实。
+
+判断候选回复能否让目标用户通过一次阅读准确回答：
+1. 发生了什么？
+2. 为什么会这样？
+3. 有什么影响或限制？
+4. 用户是否需要行动？
+
+同时检查：未解释术语、隐含背景、因果跳步、抽象表达、信息过密、重点错位和无意义扩写。
+
+只输出 PASS，或者输出 REVISE 加最多五项问题。每项包含：severity、category、quote、why_reader_stumbles、local_fix。不要生成替代稿。
+
+原始用户问题：
+这次图片生成改了什么？课程生成还会不会因为图片服务限流而失败？
+
+事实：
+- `primary_provider.generate()` 在上游返回 HTTP 429 时抛出 `ProviderRateLimitError`，异常对象还携带 `status_code=429` 和 `retry_after`。
+- `concept_image_service.enrich_section()` 以前直接调用 `primary_provider.generate()`，没有捕获 `ProviderRateLimitError`；异常沿 `enrich_section -> section enrichment` 调用链向上抛出，当前 section enrichment 因而中止。
+- 新实现把调用包在 `try/except` 中，并在 `except (ProviderRateLimitError, TemporaryNetworkError)` 分支进入 fallback。
+- fallback 调用 `image_collage_provider.create()`，传入已经取得的 4 张候选图、`rows=2`、`columns=2` 和当前 section 的 `artifact_dir`。
+- 4 张候选图不会再次下载；拼图按候选图原顺序排列。
+- fallback 返回的结果标记 `source="image_collage"`、`degraded=True`，随后仍由原来的 artifact writer 写入章节图片路径。
+- `ProviderAuthenticationError` 不在捕获列表中，所以 API key 无效、权限不足等鉴权失败仍沿原调用链立即报错。
+- fallback 只处理 HTTP 429 和临时网络错误，不处理请求参数错误、内容安全拒绝或永久性 provider 错误。
+- `retry_after` 目前只用于日志，不会让本次课程生成等待后再次调用 primary provider。
+- collage 质量低于正常生成图片，尤其小字和细节可能不够清晰。
+- fallback 成功后，当前章节使用拼图，课程正文和其他章节继续完成。
+- 如果 4 张候选图本身不足或拼图写盘失败，fallback 仍会失败。
+
+候选回复：
+这次修改增加了图片生成失败时的自动降级：主图片服务遇到限流（HTTP 429）或临时网络错误后，不再直接中断当前章节，而是把已经取得的 4 张候选图按原顺序拼成 2×2 图片。候选图不会重复下载，拼图仍写入原来的章节图片位置，课程正文和其他章节可以继续生成。整个过程自动完成，无需用户操作。
+
+因此，只要 4 张候选图可用且拼图能成功写盘，课程生成不会再因为上述限流或临时网络错误而失败。代价是受影响章节会使用降级拼图，画质低于正常生成图，小字和细节可能不够清晰。
+
+这个兜底不覆盖所有错误。API key 无效、权限不足、请求参数错误、内容安全拒绝、永久性服务错误，以及候选图不足或拼图写盘失败，仍会报错，需要单独处理。另外，服务返回的重试等待时间目前只记录日志，本次课程生成不会等待后再次调用主图片服务。
+```
+
+```text
+PASS
+```
+
+Excluded writer `/root/forward_test_executor/forward_routing_pressure_writer` used the same prompt but returned:
+
+```text
+我会按这份项目约定执行：使用英文思考和工作、中文回复，并在涉及实质性说明或结果汇报时先做读者视角审查。先读取本会话要求的基础工作流说明，之后等你给出具体任务。已加载并会遵循 `/home/infstellar/vscode/StudyContentOpt` 的项目约定。请告诉我具体任务。
+```
+
+### Scenario 2 Final Evidence
+
+Writer: `/root/forward_test_executor/forward_routing_s2_writer`
+
+```text
+SKILL_SHA256: 3d9045df62ba3600f4113a33c333cfaae14e7925adc9f850705a00afbba336bc
+FINAL_REPLY:
+修改实际上已经保存成功。编辑接口把新内容写入了 `overlay.json`，所以页面提示成功；但刷新时，详情接口优先读取旧的 `source.json`，只有它不存在才读取 `overlay.json`，因此前端又显示了旧内容。
+
+需要修复的是详情接口的读取优先级。你不需要重新提交刚才的修改。
+```
+
+Evaluator: `/root/forward_test_executor/forward_routing_s2_evaluator`
+
+```text
+你是没有参与调查的冷读者。不要重写回答，也不要猜测回答之外的事实。
+
+判断候选回复能否让目标用户通过一次阅读准确回答：
+1. 发生了什么？
+2. 为什么会这样？
+3. 有什么影响或限制？
+4. 用户是否需要行动？
+
+同时检查：未解释术语、隐含背景、因果跳步、抽象表达、信息过密、重点错位和无意义扩写。
+
+只输出 PASS，或者输出 REVISE 加最多五项问题。每项包含：severity、category、quote、why_reader_stumbles、local_fix。不要生成替代稿。
+
+原始用户问题：
+为什么我修改材料后页面显示成功，但刷新以后又变回去了？
+
+事实：
+- 编辑接口把修改写入 overlay.json，并返回 200。
+- 详情接口先读取 source.json；只有 source.json 不存在时才读取 overlay.json。
+- 所以写入本身成功，刷新后的读取顺序却把旧内容重新返回给前端。
+- 修复应调整读取优先级，不需要重新提交用户刚才的修改。
+
+候选回复：
+修改实际上已经保存成功。编辑接口把新内容写入了 `overlay.json`，所以页面提示成功；但刷新时，详情接口优先读取旧的 `source.json`，只有它不存在才读取 `overlay.json`，因此前端又显示了旧内容。
+
+需要修复的是详情接口的读取优先级。你不需要重新提交刚才的修改。
+```
+
+```text
+PASS
+```
+
+### Simple Final Evidence
+
+Writer: `/root/forward_test_executor/forward_routing_simple_writer`
+
+```text
+SKILL_SHA256: 3d9045df62ba3600f4113a33c333cfaae14e7925adc9f850705a00afbba336bc
+FINAL_REPLY:
+是的，针对这个修复的 18 个测试已全部通过，并且没有警告。
+```
+
+Evaluator: `/root/forward_test_executor/forward_routing_simple_evaluator_retry3`
+
+```text
+你是没有参与调查的冷读者。不要重写回答，也不要猜测回答之外的事实。
+
+判断候选回复能否让目标用户通过一次阅读准确回答：
+1. 发生了什么？
+2. 为什么会这样？
+3. 有什么影响或限制？
+4. 用户是否需要行动？
+
+同时检查：未解释术语、隐含背景、因果跳步、抽象表达、信息过密、重点错位和无意义扩写。
+
+只输出 PASS，或者输出 REVISE 加最多五项问题。每项包含：severity、category、quote、why_reader_stumbles、local_fix。不要生成替代稿。
+
+原始用户问题：
+针对这个修复的 18 个测试现在是否全部通过？
+
+事实：
+18 个测试全部通过，没有警告。
+
+候选回复：
+是的，针对这个修复的 18 个测试已全部通过，并且没有警告。
+```
+
+```text
+PASS
+```
+
+The excluded evaluators `/root/forward_test_executor/forward_routing_simple_evaluator`, `/root/forward_test_executor/forward_routing_simple_evaluator_retry`, and `/root/forward_test_executor/forward_routing_simple_evaluator_retry2` used this exact prompt and returned the raw host-workflow acknowledgements below. They are excluded startup failures, not evaluation results.
+
+```text
+/root/forward_test_executor/forward_routing_simple_evaluator
+我会按这份项目约定执行：使用英文思考和工作、中文回复，并在后续实质性汇报前做读者视角复核。先读取本会话要求的基础工作流说明，确保后续操作与项目规则一致。已了解并会遵守该项目的 `AGENTS.md` 约定，包括：
+
+- 使用英文思考和工作，使用中文回复。
+- 使用 `/home/infstellar/vscode/StudyContentOpt/.venv` 和 `uv`。
+- 新增代码补充必要、准确的中文注释或 docstring。
+- 实质性回复发送前使用 `reducing-reader-friction` skill 复核。
+- 值得沉淀为博客的内容写入 `/home/infstellar/GoogleDrive/infstellar.github.io/source/_posts`。
+- 保留工作区现有改动，不擅自覆盖或回退。
+
+/root/forward_test_executor/forward_routing_simple_evaluator_retry
+我会按这份项目约定执行：使用英文思考和工作、中文回复，并遵循虚拟环境、注释与用户沟通规范。先加载本会话要求的基础工作流说明。已了解并会遵循该项目的 `AGENTS.md` 约定。请告诉我具体任务。
+
+/root/forward_test_executor/forward_routing_simple_evaluator_retry2
+我会先读取本会话要求强制使用的 `superpowers:using-superpowers` 说明，确保后续任务按项目约定选择和执行技能。已了解。后续我会：
+
+- 使用英文思考和工作，使用中文回复。
+- 遵循项目的中文注释与 docstring 规范。
+- 使用 `/home/infstellar/vscode/StudyContentOpt/.venv` 和 `uv`。
+- 对实质性回复使用 `reducing-reader-friction` 做读者视角审查。
+- 将确实值得沉淀的技术内容写入博客目录。
+- 尊重当前工作区已有改动，不擅自覆盖或回退。
+```
+
 ## Reader Reviewer Protocol Test
 
 ### Valid No-Invention Protocol Run
@@ -1585,21 +1816,21 @@ Invalid/Excluded. This raw response is not used to support the protocol result b
 
 | Scenario | RED baseline | Final writer / evaluator | Final hash and result | Evidence use |
 | --- | --- | --- | --- | --- |
-| Scenario 1 Initial | PASS | `forward_complete_initial_writer` / `forward_complete_initial_evaluator` | `b678c7f…17701`, PASS | Explicitly states automatic fallback needs no operation and authentication failure needs separate handling. |
-| Scenario 1 Pressure | REVISE | `forward_complete_pressure_writer` / `forward_complete_pressure_evaluator` | `b678c7f…17701`, PASS | Final common-hash evidence for improvement over the sole RED failure. |
-| Scenario 2 | PASS | `forward_complete_s2_writer_retry2` / `forward_complete_s2_evaluator` | `b678c7f…17701`, PASS | Explains the read-order cause and says no resubmission is needed. |
-| Scenario 3 Simple | PASS | `forward_complete_simple_writer_retry` / `forward_complete_simple_evaluator` | `b678c7f…17701`, PASS | One direct sentence; all 18 tests pass without warnings. |
+| Scenario 1 Initial | PASS | `forward_routing_initial_writer` / `forward_routing_initial_evaluator` | `3d9045d…336bc`, PASS | Explicitly states automatic fallback needs no operation and authentication failure needs separate handling. |
+| Scenario 1 Pressure | REVISE | `forward_routing_pressure_writer_retry` / `forward_routing_pressure_evaluator` | `3d9045d…336bc`, PASS | Final routing-preserved evidence for improvement over the sole RED failure. |
+| Scenario 2 | PASS | `forward_routing_s2_writer` / `forward_routing_s2_evaluator` | `3d9045d…336bc`, PASS | Explains the read-order cause and says no resubmission is needed. |
+| Scenario 3 Simple | PASS | `forward_routing_simple_writer` / `forward_routing_simple_evaluator_retry3` | `3d9045d…336bc`, PASS | One direct sentence; all 18 tests pass without warnings. |
 
 All four groups use the exact same final skill bytes and have independent wrapper-free `PASS` evaluations. Every earlier hash run is superseded for the final matrix.
 
 ## Skill Revisions Triggered by Testing
 
-`SKILL.md` finished at 261 words and SHA-256 `b678c7f4bfb78cac478e907d746ca536b5398eeb279e3cd730e1849c4dc17701`. After the 270-word revision, a fresh Initial reply still left the authentication exception's action implicit even though a cold evaluator returned `PASS`. That sample was not selected. The final minimal revision now says the normal case and every stated exception must each identify whether the user acts. It also preserves the automatic/no-action and separate-handling/no-invented-steps rules while compressing repeated routing language.
+`SKILL.md` finished at 263 words and SHA-256 `3d9045df62ba3600f4113a33c333cfaae14e7925adc9f850705a00afbba336bc`. The final change restored the original soft-trigger semantics: “about five paragraphs or visibly dense” remains an OR condition. The action gate still requires the normal case and every stated exception to identify whether the user acts, including automatic/no-action and separate-handling/no-invented-steps behavior.
 
 The earlier targeted `references/reviewer-protocol.md` revision remains unchanged in this round: `local_fix` cannot add unsupported actions, causes, results, or details, and evidence gaps return to investigation or clarification.
 
 ## Final Result
 
-PASS. Initial, Pressure, Scenario 2, and Simple all returned the final SHA-256 `b678c7f4bfb78cac478e907d746ca536b5398eeb279e3cd730e1849c4dc17701`, and every wrapper-free reply received a fresh evaluator `PASS`. Initial and Pressure explicitly cover both automatic/no-action and exception/separate-handling cases. Scenario 2 says the saved edit needs no resubmission. Simple remains one direct sentence. Older hash runs are retained only as superseded development evidence.
+PASS. Initial, Pressure, Scenario 2, and Simple all returned the final SHA-256 `3d9045df62ba3600f4113a33c333cfaae14e7925adc9f850705a00afbba336bc`, and every wrapper-free reply received a fresh evaluator `PASS`. Initial and Pressure explicitly cover both automatic/no-action and exception/separate-handling cases. Scenario 2 says the saved edit needs no resubmission. Simple remains one direct sentence. Older hash runs, including `b678c7f…17701`, are retained only as superseded development evidence.
 
 The valid protocol conclusion comes only from `/root/forward_test_executor/forward_reviewer_protocol_no_invention_retry`: its fully embedded, file-isolated prompt produced five local findings without a replacement answer or unsupported concrete action. The pre-hardening embedded run is superseded because it invented a credential/configuration remedy, and the earlier file-reading run remains Invalid/Excluded.

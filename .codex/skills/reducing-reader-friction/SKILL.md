@@ -17,7 +17,7 @@ Optimize for accurate one-pass understanding. Preserve verified facts, constrain
 
 Hard triggers: unclear explanation; high-risk or irreversible subject; material fact/inference uncertainty; or a long investigation with multiple conclusions, impacts, or actions.
 
-Soft triggers: about five dense paragraphs; over two causal steps; multiple internal terms; multiple conditions or exceptions; or implementation detail obscuring user action.
+Soft triggers: about five paragraphs or visibly dense; over two causal steps; multiple internal terms; multiple conditions or exceptions; or implementation detail obscuring user action.
 
 - Read [friction-patterns.md](references/friction-patterns.md) when diagnosing local friction or needing concrete repair examples.
 
