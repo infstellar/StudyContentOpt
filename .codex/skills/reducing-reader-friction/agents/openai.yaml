@@ -1,0 +1,4 @@
+interface:
+  display_name: "Reducing Reader Friction"
+  short_description: "Make substantive Agent replies easier to understand"
+  default_prompt: "Use $reducing-reader-friction to revise this explanation for one-pass understanding."
