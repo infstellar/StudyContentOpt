@@ -26,6 +26,19 @@
 - **THEN** 文件 MUST 写入 `artifacts/system_b/<course_id>/<sub_id>/`
 - **AND** 生成图片 MUST 写入同一材料级目录下的 `generated_images/`
 
+### Requirement: Material-level System B path MUST reuse stable System A material identity
+System B material-level overlay path MUST be derived from the same stable material identity used by System A. CLI 输入的 `course_id` 和 `lesson_id` MUST 先解析为 canonical lesson id、material_key 和 artifact_path，再定位 System B material-level path。
+
+#### Scenario: Legacy lesson order maps to stable sub id
+- **WHEN** 调用方使用旧课次 order 触发 System B enrichment
+- **THEN** 系统 MUST 复用 System A 课程身份解析逻辑得到 stable sub id
+- **AND** overlay MUST 写入 stable sub id 对应的 `artifacts/system_b/<course_id>/<sub_id>/`
+
+#### Scenario: Material key determines overlay identity
+- **WHEN** System B enrichment 已解析出 material_key
+- **THEN** material-level overlay path MUST 从该 material 的 registry/identity 信息派生
+- **AND** 系统 MUST NOT 仅根据原始 lesson_id 字符串拼接 overlay 目录
+
 ### Requirement: Overlay JSON MUST contain only dynamic increments and provenance
 System B overlay JSON MUST 只保存动态增量和追踪信息。它 MUST NOT 复制完整 `LearningMaterial` 的 periods、sections、fragments 或 content core。
 
@@ -54,6 +67,19 @@ viewer/BFF MUST 在读取材料时合并 System A 稳定 patches 和 System B ov
 - **WHEN** viewer 应用 System B overlay patches
 - **THEN** `learning_material.json` 文件内容 MUST 保持不变
 
+### Requirement: Effective material projection MUST have a shared loader
+系统 MUST 提供统一的 effective material/projection 读取入口，用于拼接 stable `learning_material.json` 和 System B overlay。viewer、System B planner 和测试 MUST 复用该入口，而不是各自手写拼接逻辑。
+
+#### Scenario: Viewer and planner use same effective projection
+- **WHEN** viewer 展示材料且 System B planner 准备生成增强计划
+- **THEN** 二者 MUST 使用同一套 effective projection 构造逻辑
+- **AND** planner 看到的正文 MUST 与 viewer 当前可见正文一致
+
+#### Scenario: Agent sees all existing patches
+- **WHEN** System B planner 构造 period 输入
+- **THEN** 输入 MUST 来自 System A base patches 与已有 System B overlay patches 全部叠加后的 latest projection
+- **AND** planner MUST 能看到已有 PPT、已有概念图和其他已成功写入的 patch 内容
+
 ### Requirement: Overlay writes MUST validate base material fingerprint
 System B overlay MUST 记录生成时对应的 base material fingerprint。写入新的 overlay patches 前，系统 MUST 校验当前 `learning_material.json` fingerprint 与 overlay 记录一致。
 
@@ -65,6 +91,37 @@ System B overlay MUST 记录生成时对应的 base material fingerprint。写�
 - **WHEN** 当前 base material fingerprint 与 overlay 的 `base_material_fingerprint` 不一致
 - **THEN** 系统 MUST 拒绝追加新的 overlay patches
 - **AND** 系统 MUST 记录可诊断 stale overlay 错误
+
+#### Scenario: First version rejects stale overlay append
+- **WHEN** overlay stale 且调用方请求运行 System B enrichment
+- **THEN** 系统 MUST NOT 自动迁移或重建 overlay
+- **AND** 系统 MUST 返回失败或可诊断跳过状态
+
+#### Scenario: Viewer ignores stale overlay
+- **WHEN** viewer 读取 material 时发现 overlay 的 `base_material_fingerprint` 与当前 base 不一致
+- **THEN** viewer MUST NOT 应用该 stale overlay 的 line patches
+- **AND** viewer MUST 回退到 stable `learning_material.json` 或其他有效 overlay-free projection
+- **AND** 系统 MUST 记录可诊断 stale overlay 信息
+
+### Requirement: System B overlay patches MUST use a source namespace
+System B overlay 生成的 patch batch id 和 patch id MUST 使用来源命名空间，避免与 System A patches 混淆或碰撞。
+
+#### Scenario: System B patch ids carry sysb prefix
+- **WHEN** System B executor 生成 overlay line patch
+- **THEN** `batch_id` 或 `patch_id` MUST 包含 `sysb` 来源前缀或等价命名空间
+- **AND** tool run MUST 记录关联的 patch ids
+
+### Requirement: Overlay writes MUST be atomic and conflict-aware
+System B overlay JSON 写入 MUST 使用原子写入，并在写入前检测并发修改。若读取 overlay 后另一个进程已更新同一文件，本次写入 MUST 拒绝或要求重试。
+
+#### Scenario: Overlay write succeeds without concurrent modification
+- **WHEN** overlay 在读取和写回之间未发生变化
+- **THEN** 系统 MUST 通过临时文件和原子 rename 写入更新后的 overlay JSON
+
+#### Scenario: Concurrent overlay update is detected
+- **WHEN** overlay 在本次读取后被其他进程更新
+- **THEN** 系统 MUST 拒绝覆盖该文件
+- **AND** 系统 MUST 返回可诊断并发冲突错误
 
 ### Requirement: System B concept image planner MUST produce restricted non-destructive draw plans
 System B MUST 提供 concept image enrichment planner。planner MUST 基于 effective projection 输出受限绘图计划，第一版工具白名单 MUST 只包含 `draw_concept_image`，且该工具 MUST 只支持 `insert_before` 和 `insert_after`。
@@ -83,6 +140,26 @@ System B MUST 提供 concept image enrichment planner。planner MUST 基于 effe
 - **WHEN** planner 输出替换、删除或跨行修改动作
 - **THEN** 系统 MUST 拒绝该 action
 - **AND** 不得生成对应 overlay patch
+
+### Requirement: Automatic concept image enrichment MUST enforce image budgets
+System B 自动概念图增强 MUST 限制生成数量。第一版每个 period SHOULD 生成 1-2 张自动概念图，并且 MUST NOT 超过 3 张自动概念图。
+
+#### Scenario: Period budget is enforced
+- **WHEN** planner 为同一个 period 输出超过 3 个有效 `draw_concept_image` actions
+- **THEN** executor MUST 只保留不超过 3 个 action
+- **AND** 被截断的 action MUST 记录 diagnostics
+
+### Requirement: Concept image actions MUST be idempotent by action hash
+System B 自动概念图增强 MUST 使用稳定 action hash 避免重复生成。若同一 base fingerprint、target、prompt、caption 和模型信息对应的 action hash 已成功执行，系统 MUST 跳过重复 action。
+
+#### Scenario: Existing action hash is skipped
+- **WHEN** overlay 中已存在同一 action hash 的成功 tool run 或 generated asset
+- **THEN** 系统 MUST NOT 再次调用图片生成 provider
+- **AND** 系统 MUST NOT 追加重复 line patch
+
+#### Scenario: New action hash can generate image
+- **WHEN** action hash 不存在成功记录且预算允许
+- **THEN** 系统 MAY 调用图片生成 provider 并追加新的 overlay patch
 
 ### Requirement: System B enrichment MUST be triggered by an external orchestrator
 System B material enrichment MUST NOT be triggered from the System A graph. 第一版 MUST 提供独立 CLI/service 入口，并由 `run_course_in_tmux.sh` 在 System A CLI 成功后触发。
@@ -106,6 +183,10 @@ System B material enrichment MUST NOT be triggered from the System A graph. 第�
 - **WHEN** System A 成功但 System B enrichment CLI 失败
 - **THEN** wrapper MUST 以失败状态结束本次尝试
 - **AND** 现有 tmux retry 和通知机制 MUST 能感知该失败
+
+#### Scenario: Tmux launcher triggers enrichment by default
+- **WHEN** `run_course_in_tmux.sh` 启动课程任务且未显式关闭 enrichment
+- **THEN** wrapper MUST 在 System A 成功后默认触发 System B enrichment CLI
 
 ### Requirement: Tool actions MUST be anchored to effective latest projection
 系统 MUST 校验每个绘图 action 的 period、section、line range 和 match text。第一版每个 action MUST 只锚定单行，且 target MUST 来自 base + overlay 的 effective latest projection。
@@ -143,6 +224,19 @@ System B material enrichment MUST NOT be triggered from the System A graph. 第�
 - **THEN** 系统 MUST 跳过该 draw action
 - **AND** 系统 MUST 记录 diagnostics
 - **AND** 其他可执行工具 action MAY 继续处理
+
+### Requirement: Automatic concept image assets MUST be separated from manual drawing explanation assets
+System B 自动概念图增强生成的图片 MUST 与手动 `drawing_explanation` 生成的图片使用不同 artifact 路径。自动概念图 MUST 位于材料级 overlay assets 目录下。
+
+#### Scenario: Automatic concept image uses enrichment asset directory
+- **WHEN** `draw_concept_image` executor 成功生成图片
+- **THEN** 图片 MUST 写入 `artifacts/system_b/<course_id>/<sub_id>/generated_images/`
+- **AND** overlay generated asset metadata MUST 指向该路径
+
+#### Scenario: Manual drawing explanation path remains separate
+- **WHEN** 用户手动触发 `drawing_explanation`
+- **THEN** 手动图片 MUST NOT 写入材料级自动概念图 `generated_images/` 目录
+- **AND** 自动 overlay 清理或重跑 MUST NOT 删除手动绘图结果
 
 ### Requirement: Planner and executor MUST avoid local path leakage
 系统 MUST 防止 planner 或 executor 将本地绝对路径写入 Markdown、图片 URL 或 overlay patch payload。所有正文图片 MUST 使用 viewer 可访问的资源 URL。

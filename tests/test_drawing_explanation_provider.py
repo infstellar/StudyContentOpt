@@ -201,3 +201,300 @@ def test_generate_drawing_explanation_image_retries_transient_gateway_error(
 
     assert attempts["count"] == 3
     assert result.artifact_path.read_bytes() == b"retry-success-bytes"
+
+
+def test_generate_drawing_explanation_image_hits_provider_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """相同 prompt、模型、尺寸和质量应命中 provider cache，避免重复调用图片端点。"""
+
+    settings = _build_settings(tmp_path, image_model="gpt-image-2-packy-cache")
+    calls = {"count": 0}
+
+    class _FakeImagesClient:
+        """记录图片端点调用次数的客户端桩。"""
+
+        def generate(self, **kwargs):
+            calls["count"] += 1
+            return SimpleNamespace(
+                data=[
+                    SimpleNamespace(
+                        b64_json=base64.b64encode(
+                            f"cached-image-{calls['count']}".encode("ascii")
+                        ).decode("ascii")
+                    )
+                ]
+            )
+
+    monkeypatch.setattr(
+        "study_content_opt.providers.image_generation.build_openai_client",
+        lambda settings, operation_name=None, route_override=None: SimpleNamespace(
+            images=_FakeImagesClient()
+        ),
+    )
+
+    first = generate_drawing_explanation_image(
+        settings=settings,
+        prompt="画一张自由度概念图。",
+        output_dir=tmp_path / "artifacts" / "first",
+        output_stem="image_a",
+        asset_url_builder=lambda path: f"/assets/{path.name}",
+    )
+    second = generate_drawing_explanation_image(
+        settings=settings,
+        prompt="画一张自由度概念图。",
+        output_dir=tmp_path / "artifacts" / "second",
+        output_stem="image_b",
+        asset_url_builder=lambda path: f"/other/{path.name}",
+    )
+
+    assert calls["count"] == 1
+    assert first.cache_hit is False
+    assert second.cache_hit is True
+    assert first.artifact_path.read_bytes() == b"cached-image-1"
+    assert second.artifact_path.read_bytes() == b"cached-image-1"
+    assert first.image_url == "/assets/image_a.png"
+    assert second.image_url == "/other/image_b.png"
+
+
+@pytest.mark.parametrize(
+    ("first_kwargs", "second_kwargs"),
+    [
+        ({"prompt": "画图 A"}, {"prompt": "画图 B"}),
+        ({"image_model": "image-model-a"}, {"image_model": "image-model-b"}),
+        ({"size": "1024x1024"}, {"size": "1536x1024"}),
+        ({"quality": "high"}, {"quality": "medium"}),
+    ],
+)
+def test_generate_drawing_explanation_image_cache_misses_for_identity_changes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    first_kwargs: dict[str, str],
+    second_kwargs: dict[str, str],
+) -> None:
+    """prompt、模型、尺寸或质量变化时应视为不同 provider cache identity。"""
+
+    calls = {"count": 0}
+
+    class _FakeImagesClient:
+        """为每次真实生成返回不同字节，便于确认 miss。"""
+
+        def generate(self, **kwargs):
+            calls["count"] += 1
+            return SimpleNamespace(
+                data=[
+                    SimpleNamespace(
+                        b64_json=base64.b64encode(
+                            f"generated-{calls['count']}".encode("ascii")
+                        ).decode("ascii")
+                    )
+                ]
+            )
+
+    monkeypatch.setattr(
+        "study_content_opt.providers.image_generation.build_openai_client",
+        lambda settings, operation_name=None, route_override=None: SimpleNamespace(
+            images=_FakeImagesClient()
+        ),
+    )
+
+    first_settings = _build_settings(
+        tmp_path,
+        image_model=first_kwargs.get("image_model", "image-model-shared"),
+    )
+    second_settings = _build_settings(
+        tmp_path,
+        image_model=second_kwargs.get("image_model", "image-model-shared"),
+    )
+    first = generate_drawing_explanation_image(
+        settings=first_settings,
+        prompt=first_kwargs.get("prompt", "相同 prompt"),
+        output_dir=tmp_path / "artifacts" / "first",
+        output_stem="first",
+        asset_url_builder=lambda path: f"/assets/{path.name}",
+        size=first_kwargs.get("size", "1024x1024"),
+        quality=first_kwargs.get("quality", "high"),
+    )
+    second = generate_drawing_explanation_image(
+        settings=second_settings,
+        prompt=second_kwargs.get("prompt", "相同 prompt"),
+        output_dir=tmp_path / "artifacts" / "second",
+        output_stem="second",
+        asset_url_builder=lambda path: f"/assets/{path.name}",
+        size=second_kwargs.get("size", "1024x1024"),
+        quality=second_kwargs.get("quality", "high"),
+    )
+
+    assert calls["count"] == 2
+    assert first.cache_hit is False
+    assert second.cache_hit is False
+    assert first.artifact_path.read_bytes() == b"generated-1"
+    assert second.artifact_path.read_bytes() == b"generated-2"
+
+
+def test_generate_drawing_explanation_image_does_not_cache_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """远端错误不能写入 provider cache，后续成功请求应真实调用图片端点。"""
+
+    settings = _build_settings(tmp_path)
+    calls = {"count": 0}
+
+    class _TransientGatewayError(RuntimeError):
+        """模拟不可缓存的最终上游错误。"""
+
+        status_code = 500
+
+    class _FakeImagesClient:
+        """第一次调用失败，第二次调用成功。"""
+
+        def generate(self, **kwargs):
+            calls["count"] += 1
+            if calls["count"] <= 3:
+                raise _TransientGatewayError("temporary upstream error")
+            return SimpleNamespace(
+                data=[
+                    SimpleNamespace(
+                        b64_json=base64.b64encode(b"after-error-success").decode("ascii")
+                    )
+                ]
+            )
+
+    monkeypatch.setattr(
+        "study_content_opt.providers.image_generation.build_openai_client",
+        lambda settings, operation_name=None, route_override=None: SimpleNamespace(
+            images=_FakeImagesClient()
+        ),
+    )
+    monkeypatch.setattr(
+        "study_content_opt.providers.image_generation.time.sleep",
+        lambda seconds: None,
+    )
+
+    with pytest.raises(ImageGenerationProviderError):
+        generate_drawing_explanation_image(
+            settings=settings,
+            prompt="错误后重试的图",
+            output_dir=tmp_path / "artifacts" / "failed",
+            output_stem="failed",
+            asset_url_builder=lambda path: f"/assets/{path.name}",
+        )
+
+    result = generate_drawing_explanation_image(
+        settings=settings,
+        prompt="错误后重试的图",
+        output_dir=tmp_path / "artifacts" / "succeeded",
+        output_stem="succeeded",
+        asset_url_builder=lambda path: f"/assets/{path.name}",
+    )
+
+    assert calls["count"] == 4
+    assert result.cache_hit is False
+    assert result.artifact_path.read_bytes() == b"after-error-success"
+
+
+def test_generate_drawing_explanation_image_does_not_cache_unsupported_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """不支持的上游 payload 不能写入 provider cache。"""
+
+    settings = _build_settings(tmp_path)
+    calls = {"count": 0}
+
+    class _FakeImagesClient:
+        """第一次返回不支持 payload，第二次返回合法图片。"""
+
+        def generate(self, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return SimpleNamespace(data=[SimpleNamespace()])
+            return SimpleNamespace(
+                data=[
+                    SimpleNamespace(
+                        b64_json=base64.b64encode(b"valid-after-payload-error").decode("ascii")
+                    )
+                ]
+            )
+
+    monkeypatch.setattr(
+        "study_content_opt.providers.image_generation.build_openai_client",
+        lambda settings, operation_name=None, route_override=None: SimpleNamespace(
+            images=_FakeImagesClient()
+        ),
+    )
+
+    with pytest.raises(ImageGenerationProviderError):
+        generate_drawing_explanation_image(
+            settings=settings,
+            prompt="payload 错误后重试的图",
+            output_dir=tmp_path / "artifacts" / "failed_payload",
+            output_stem="failed_payload",
+            asset_url_builder=lambda path: f"/assets/{path.name}",
+        )
+
+    result = generate_drawing_explanation_image(
+        settings=settings,
+        prompt="payload 错误后重试的图",
+        output_dir=tmp_path / "artifacts" / "succeeded_payload",
+        output_stem="succeeded_payload",
+        asset_url_builder=lambda path: f"/assets/{path.name}",
+    )
+
+    assert calls["count"] == 2
+    assert result.cache_hit is False
+    assert result.artifact_path.read_bytes() == b"valid-after-payload-error"
+
+
+def test_generate_drawing_explanation_image_ignores_corrupted_provider_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """cache metadata 存在但图片缺失时，应旁路损坏缓存并重新生成。"""
+
+    settings = _build_settings(tmp_path)
+    calls = {"count": 0}
+
+    class _FakeImagesClient:
+        """返回可用于重建 cache 的图片客户端桩。"""
+
+        def generate(self, **kwargs):
+            calls["count"] += 1
+            return SimpleNamespace(
+                data=[
+                    SimpleNamespace(
+                        b64_json=base64.b64encode(b"rebuilt-cache").decode("ascii")
+                    )
+                ]
+            )
+
+    monkeypatch.setattr(
+        "study_content_opt.providers.image_generation.build_openai_client",
+        lambda settings, operation_name=None, route_override=None: SimpleNamespace(
+            images=_FakeImagesClient()
+        ),
+    )
+
+    first = generate_drawing_explanation_image(
+        settings=settings,
+        prompt="会被破坏 cache 的图",
+        output_dir=tmp_path / "artifacts" / "first",
+        output_stem="first",
+        asset_url_builder=lambda path: f"/assets/{path.name}",
+    )
+    for cached_image_path in (tmp_path / ".cache" / "image_generation").glob("*.png"):
+        cached_image_path.unlink()
+    second = generate_drawing_explanation_image(
+        settings=settings,
+        prompt="会被破坏 cache 的图",
+        output_dir=tmp_path / "artifacts" / "second",
+        output_stem="second",
+        asset_url_builder=lambda path: f"/assets/{path.name}",
+    )
+
+    assert calls["count"] == 2
+    assert first.cache_hit is False
+    assert second.cache_hit is False
+    assert second.artifact_path.read_bytes() == b"rebuilt-cache"

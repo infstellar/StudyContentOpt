@@ -14,7 +14,7 @@ import json
 from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Any
+from typing import Any, Callable
 
 from study_content_opt.material_editing.line_snapshot import (
     build_line_snapshots,
@@ -31,6 +31,27 @@ from study_content_opt.material_editing.models import (
     MaterialLineProjection,
     ProjectedSection,
 )
+
+
+def match_text_is_unique_in_target(
+    *,
+    expected_text: str,
+    current_text: str,
+) -> bool:
+    """校验匹配文本能在目标范围内唯一定位。
+
+    作用：
+        兼容 LLM 只复制目标行中的关键片段，同时保留对模糊重复片段的拒绝能力。
+
+    关键输入输出：
+        输入为 patch 提供的 match.text 和目标范围当前文本；输出表示该片段是否
+        在目标范围内恰好出现一次。
+
+    调用场景：
+        共享 patch 服务和需要提前校验 line patch 锚点的上层 adapter 调用。
+    """
+
+    return current_text.count(expected_text) == 1
 
 
 class MaterialLinePatchError(RuntimeError):
@@ -193,6 +214,62 @@ class MaterialLinePatchService:
         self._latest_projection_cache[material.material_id] = projection
         return projection
 
+    def rebuild_latest_projection_from_section_texts(
+        self,
+        material: Any,
+        section_texts: dict[str, str],
+        *,
+        match_normalizer: Callable[[str], str] | None = None,
+    ) -> MaterialLineProjection:
+        """使用统一 patch 逻辑从替代 section 文本重建投影。
+
+        作用：
+            在不复制 patch 应用流程的前提下，让 viewer 可以把同一批
+            `line_patches` 应用到 `content_with_cite` 这类派生正文上。
+
+        关键输入输出：
+            输入为学习材料、`section_id -> 文本` 的替代正文映射和可选匹配归一化函数；
+            输出为使用同一批次、版本和包含匹配规则重建出的投影。
+
+        调用场景：
+            viewer 构造带 cite 正文时调用，避免在 webapp 层私自实现 patch replay。
+        """
+
+        sections = [
+            self._build_working_section_from_content(
+                section,
+                section_texts.get(section.section_id, section.content),
+            )
+            for section in material.sections
+        ]
+        if not material.line_patches:
+            version = self._build_base_version(material)
+            return self._build_projection(material.material_id, version, sections, [])
+
+        batches = self._group_patch_records_by_batch(material.line_patches)
+        current_version = self._build_base_version(material)
+        applied_batch_ids: list[str] = []
+        for batch in batches:
+            if batch.base_version != current_version:
+                raise MaterialLinePatchConflictError(
+                    f"Batch '{batch.batch_id}' expects base_version '{batch.base_version}', "
+                    f"but current version is '{current_version}'."
+                )
+            sections = self._apply_patch_batch_to_working_sections(
+                sections,
+                batch,
+                match_normalizer=match_normalizer,
+            )
+            current_version = batch.result_version
+            applied_batch_ids.append(batch.batch_id)
+
+        return self._build_projection(
+            material.material_id,
+            current_version,
+            sections,
+            applied_batch_ids,
+        )
+
     def build_patch_batch(
         self,
         *,
@@ -294,11 +371,20 @@ class MaterialLinePatchService:
     def _build_working_section(self, section: Any) -> _SectionWorkingState:
         """把 section 转为可编辑工作区状态。"""
 
+        return self._build_working_section_from_content(section, section.content)
+
+    def _build_working_section_from_content(
+        self,
+        section: Any,
+        content: str,
+    ) -> _SectionWorkingState:
+        """把指定正文转换为可编辑工作区状态。"""
+
         return _SectionWorkingState(
             period_id=section.period_id or "",
             section_id=section.section_id,
             order=section.order,
-            lines=split_lines_preserving_empty(section.content),
+            lines=split_lines_preserving_empty(content),
             applied_patch_ids=[],
         )
 
@@ -357,6 +443,8 @@ class MaterialLinePatchService:
         self,
         sections: list[_SectionWorkingState],
         batch: LinePatchBatch,
+        *,
+        match_normalizer: Callable[[str], str] | None = None,
     ) -> list[_SectionWorkingState]:
         """把一批 patch 基于同一 base snapshot 原子应用到工作区 section。"""
 
@@ -365,6 +453,7 @@ class MaterialLinePatchService:
         validated_by_section = self._validate_patch_batch_against_base_snapshot(
             section_lookup,
             batch,
+            match_normalizer=match_normalizer,
         )
         return [
             self._materialize_section_batch(section, validated_by_section.get(section.section_id))
@@ -375,6 +464,8 @@ class MaterialLinePatchService:
         self,
         section_lookup: dict[str, _SectionWorkingState],
         batch: LinePatchBatch,
+        *,
+        match_normalizer: Callable[[str], str] | None = None,
     ) -> dict[str, _ValidatedSectionBatch]:
         """在 base snapshot 上统一校验 batch 内所有 patch。
 
@@ -407,7 +498,7 @@ class MaterialLinePatchService:
                 )
             start_idx, end_idx = self._base_target_indexes(section, record, batch)
             current_range = section.lines[start_idx : end_idx + 1]
-            self._assert_match(record.match, current_range, record)
+            self._assert_match(record.match, current_range, record, normalizer=match_normalizer)
             records_by_section.setdefault(section.section_id, []).append(record)
 
             if record.op in {"replace_line", "replace_range", "delete_range"}:
@@ -579,16 +670,22 @@ class MaterialLinePatchService:
         match: LinePatchMatch,
         current_range: list[str],
         record: LinePatchRecord,
+        *,
+        normalizer: Callable[[str], str] | None = None,
     ) -> None:
         """校验 patch 目标是否仍然匹配预期内容。"""
 
         current_text = render_lines(current_range)
-        if match.text is not None and current_text != match.text:
+        comparable_text = normalizer(current_text) if normalizer is not None else current_text
+        if match.text is not None and not match_text_is_unique_in_target(
+            expected_text=match.text,
+            current_text=comparable_text,
+        ):
             raise MaterialLinePatchConflictError(
                 f"Batch '{record.batch_id}' patch '{record.patch_id}' text mismatch "
                 f"in section '{record.target.section_id}'."
             )
-        if match.content_hash is not None and fingerprint_text(current_text) != match.content_hash:
+        if match.content_hash is not None and fingerprint_text(comparable_text) != match.content_hash:
             raise MaterialLinePatchConflictError(
                 f"Batch '{record.batch_id}' patch '{record.patch_id}' hash mismatch "
                 f"in section '{record.target.section_id}'."

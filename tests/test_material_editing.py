@@ -180,6 +180,55 @@ def test_patch_conflict_rejects_entire_batch() -> None:
     assert service.build_latest_projection(material).sections[0].content == "A\nB"
 
 
+def test_patch_match_accepts_unique_fragment_in_target_line() -> None:
+    """目标行内唯一片段应可作为 match.text，降低 LLM 锚点复制整行的脆弱性。"""
+
+    service = MaterialLinePatchService()
+    material = _build_material("开头。关键句。后续解释很长。")
+    batch = service.build_patch_batch(
+        material=material,
+        requests=[
+            _request(
+                op="insert_after",
+                start_line=1,
+                end_line=1,
+                match_text="关键句。",
+                content="插入内容",
+            )
+        ],
+    )
+
+    _updated_material, projection = service.apply_patch_batch(material, batch)
+
+    assert projection.sections[0].content == "开头。关键句。后续解释很长。\n插入内容"
+
+
+def test_patch_match_rejects_ambiguous_fragment_in_target_range() -> None:
+    """目标范围内重复出现的片段应保持冲突，避免模糊锚点误通过。"""
+
+    service = MaterialLinePatchService()
+    material = _build_material("重复片段，然后再次出现重复片段。")
+    batch = service.build_patch_batch(
+        material=material,
+        requests=[
+            _request(
+                op="insert_after",
+                start_line=1,
+                end_line=1,
+                match_text="重复片段",
+                content="插入内容",
+            )
+        ],
+    )
+
+    with pytest.raises(MaterialLinePatchConflictError):
+        service.apply_patch_batch(material, batch)
+
+    assert service.build_latest_projection(material).sections[0].content == (
+        "重复片段，然后再次出现重复片段。"
+    )
+
+
 def test_patch_batch_rejects_overlapping_destructive_ranges() -> None:
     """同一批次内重叠的替换或删除区间应整批拒绝。"""
 

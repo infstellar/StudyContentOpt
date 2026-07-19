@@ -9,8 +9,10 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+from io import BytesIO
 from pathlib import Path
 
 import httpx
@@ -19,6 +21,7 @@ from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import HumanMessage
 from loguru import logger
 from openai import APITimeoutError, InternalServerError, RateLimitError
+from PIL import Image
 
 from study_content_opt.config import AppSettings
 from study_content_opt.domain.models import (
@@ -317,6 +320,62 @@ def _build_openai_rate_limit_error() -> RateLimitError:
             "param": "",
         },
     )
+
+
+def _make_test_image_data_url(index: int) -> str:
+    """构造可被 provider 拼图逻辑解码的测试图片 data URL。
+
+    作用：
+        避免在 llm_cache 集成测试中使用不可解码的占位 base64。
+
+    关键输入输出：
+        输入为图片序号；输出为 PNG data URL。
+
+    调用场景：
+        多图拼图压缩和失败后重试测试构造 `HumanMessage` 时调用。
+    """
+
+    image = Image.new("RGBA", (24, 16), (index % 255, 80, 120, 255))
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
+def _build_vision_invoke_input(image_count: int) -> list[HumanMessage]:
+    """构造包含指定数量内联图片的视觉调用输入。"""
+
+    return [
+        HumanMessage(
+            content=[
+                {"type": "text", "text": "请根据这些图片生成策略 fragment。"},
+                *[
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": _make_test_image_data_url(index)},
+                    }
+                    for index in range(image_count)
+                ],
+            ]
+        )
+    ]
+
+
+def _count_image_parts_in_message_input(invoke_input: object) -> int:
+    """统计测试收到的多模态输入中图片 part 数量。"""
+
+    messages = invoke_input if isinstance(invoke_input, list) else [invoke_input]
+    count = 0
+    for message in messages:
+        content = getattr(message, "content", None)
+        if not isinstance(content, list):
+            continue
+        count += sum(
+            1
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "image_url"
+        )
+    return count
 
 
 def _build_openai_proxy_read_timeout_error() -> InternalServerError:
@@ -907,6 +966,363 @@ def test_incomplete_chunked_read_is_recoverable_upstream_error() -> None:
     assert _is_recoverable_upstream_error(error) is True
 
 
+def test_new_api_gateway_image_convert_failure_is_recoverable_upstream_error() -> None:
+    """Gemini 网关图片转换失败时，应视为可切换 fallback 的上游兼容故障。"""
+
+    error = RuntimeError(
+        "500 None. {'error': {'message': \"get file data from "
+        "'base64:data:image/jpeg;base64,_9j_...' failed: failed to decode base64 "
+        "data: illegal base64 data at input byte 0\", 'type': 'new_api_error', "
+        "'param': '', 'code': 'convert_request_failed'}}"
+    )
+
+    assert _is_recoverable_upstream_error(error) is True
+
+
+def test_new_api_gateway_no_available_channel_is_recoverable_upstream_error() -> None:
+    """Gemini 网关无可用模型通道时，应允许切换到配置的 fallback 路由。"""
+
+    error = RuntimeError(
+        "503 None. {'error': {'message': 'No available channel for model "
+        "gemini-3.1-pro. Please try switching to another model or contact support "
+        "for assistance', 'type': 'new_api_error', 'param': '', "
+        "'code': 'model_not_found'}}"
+    )
+
+    assert _is_recoverable_upstream_error(error) is True
+
+
+def test_large_image_payload_uses_collage_before_first_provider_call(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """payload 超过阈值时，首次真实调用应直接使用拼图压缩请求。"""
+
+    class _RecordingVisionModel:
+        """记录真实 provider 收到的输入。"""
+
+        def __init__(self) -> None:
+            """初始化调用记录。"""
+
+            self.invoke_inputs: list[object] = []
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, messages) -> LLMStrategyFragmentResponse:
+            """记录输入并返回固定结构化结果。"""
+
+            self.invoke_inputs.append(messages)
+            return LLMStrategyFragmentResponse(
+                fragments=[{"content_type": "讲解", "content": "拼图压缩成功。"}]
+            )
+
+    monkeypatch.setattr(
+        "study_content_opt.providers.llm_cache.IMAGE_COLLAGE_DIRECT_PAYLOAD_THRESHOLD_BYTES",
+        1,
+    )
+    model = _RecordingVisionModel()
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        llm_cache_enabled=False,
+        _env_file=None,
+    )
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: model,
+        invoke_input=_build_vision_invoke_input(11),
+        operation_name="strategy_execution_vision_statement",
+        model_role="vision",
+        cache_input_payload={"prompt": "请根据这些图片生成策略 fragment。"},
+    )
+
+    assert result.fragments[0].content == "拼图压缩成功。"
+    assert len(model.invoke_inputs) == 1
+    assert _count_image_parts_in_message_input(model.invoke_inputs[0]) == 3
+    first_message = model.invoke_inputs[0][0]
+    assert "image_001" in first_message.content[0]["text"]
+
+    trace_files = _list_debug_trace_files(settings, "strategy_execution_vision_statement")
+    assert len(trace_files) == 1
+    trace_payload = _read_debug_trace(trace_files[0])
+    assert trace_payload["metadata"]["image_transform"]["trigger_reason"] == "payload_threshold"
+    assert trace_payload["events"][0]["image_transform"]["collage_image_count"] == 3
+
+
+def test_google_genai_collage_request_uses_media_blocks_without_data_url_prefix(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """Gemini 原生路由发送拼图时不应把 data URL 原样交给上游网关。"""
+
+    class _RecordingVisionModel:
+        """记录 google_genai 路由真实收到的多模态输入。"""
+
+        def __init__(self) -> None:
+            """初始化调用记录。"""
+
+            self.invoke_inputs: list[object] = []
+
+        def with_structured_output(self, schema, **kwargs):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, messages) -> LLMStrategyFragmentResponse:
+            """记录输入并返回固定结构化结果。"""
+
+            self.invoke_inputs.append(messages)
+            return LLMStrategyFragmentResponse(
+                fragments=[{"content_type": "讲解", "content": "Gemini 拼图输入成功。"}]
+            )
+
+    monkeypatch.setattr(
+        "study_content_opt.providers.llm_cache.IMAGE_COLLAGE_DIRECT_PAYLOAD_THRESHOLD_BYTES",
+        1,
+    )
+    model = _RecordingVisionModel()
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="default-text-model",
+        cache_dir=tmp_path / ".cache",
+        llm_cache_enabled=False,
+        llm_operation_route_chains={
+            "strategy_execution_vision_statement": [
+                {
+                    "provider": "google_genai",
+                    "model": "gemini-3.1-pro",
+                    "base_url": "https://gemini-proxy.example/v1beta",
+                }
+            ]
+        },
+        _env_file=None,
+    )
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: model,
+        invoke_input=_build_vision_invoke_input(11),
+        operation_name="strategy_execution_vision_statement",
+        model_role="vision",
+        cache_input_payload={"prompt": "请根据这些图片生成策略 fragment。"},
+    )
+
+    assert result.fragments[0].content == "Gemini 拼图输入成功。"
+    assert len(model.invoke_inputs) == 1
+    first_message = model.invoke_inputs[0][0]
+    content = first_message.content
+    assert isinstance(content, list)
+    media_parts = [part for part in content if part.get("type") == "media"]
+    image_url_parts = [part for part in content if part.get("type") == "image_url"]
+    assert len(media_parts) == 3
+    assert image_url_parts == []
+    assert all(part["mime_type"] == "image/jpeg" for part in media_parts)
+    assert all(not part["data"].startswith("data:") for part in media_parts)
+
+
+def test_collage_transformed_request_uses_distinct_cache_bucket(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """拼图压缩请求和原始请求必须进入不同缓存 bucket。"""
+
+    class _RecordingVisionModel:
+        """返回固定结果并统计真实调用次数。"""
+
+        def __init__(self, content: str) -> None:
+            """保存返回正文。"""
+
+            self.content = content
+            self.invoke_calls = 0
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, messages) -> LLMStrategyFragmentResponse:
+            """返回固定结构化结果。"""
+
+            self.invoke_calls += 1
+            return LLMStrategyFragmentResponse(
+                fragments=[{"content_type": "讲解", "content": self.content}]
+            )
+
+    monkeypatch.setattr(
+        "study_content_opt.providers.llm_cache.IMAGE_COLLAGE_DIRECT_PAYLOAD_THRESHOLD_BYTES",
+        1,
+    )
+    transformed_model = _RecordingVisionModel("拼图缓存结果。")
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        _env_file=None,
+    )
+    invoke_input = _build_vision_invoke_input(11)
+    cache_payload = {"prompt": "请根据这些图片生成策略 fragment。"}
+
+    first = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: (
+            transformed_model
+        ),
+        invoke_input=invoke_input,
+        operation_name="strategy_execution_vision_statement",
+        model_role="vision",
+        cache_input_payload=cache_payload,
+    )
+
+    monkeypatch.setattr(
+        "study_content_opt.providers.llm_cache.IMAGE_COLLAGE_DIRECT_PAYLOAD_THRESHOLD_BYTES",
+        10**9,
+    )
+    original_model = _RecordingVisionModel("原图缓存结果。")
+    second = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: original_model,
+        invoke_input=invoke_input,
+        operation_name="strategy_execution_vision_statement",
+        model_role="vision",
+        cache_input_payload=cache_payload,
+    )
+
+    assert first.fragments[0].content == "拼图缓存结果。"
+    assert second.fragments[0].content == "原图缓存结果。"
+    assert transformed_model.invoke_calls == 1
+    assert original_model.invoke_calls == 1
+    cache_files = sorted(
+        (
+            settings.cache_dir
+            / settings.llm_cache_subdir
+            / "strategy_execution_vision_statement"
+        ).rglob("*.json")
+    )
+    assert len(cache_files) == 2
+
+
+def test_multi_image_route_failure_retries_same_route_with_collage(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """超过 10 张图片的上游失败，应在同一路由用拼图请求重试一次。"""
+
+    class _FailThenSucceedVisionModel:
+        """第一次调用失败，第二次调用成功，并记录两次输入。"""
+
+        def __init__(self) -> None:
+            """初始化调用记录。"""
+
+            self.invoke_inputs: list[object] = []
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, messages) -> LLMStrategyFragmentResponse:
+            """第一次抛出 5xx，第二次返回成功结果。"""
+
+            self.invoke_inputs.append(messages)
+            if len(self.invoke_inputs) == 1:
+                raise _build_openai_internal_server_error()
+            return LLMStrategyFragmentResponse(
+                fragments=[{"content_type": "讲解", "content": "拼图 retry 成功。"}]
+            )
+
+    monkeypatch.setattr(
+        "study_content_opt.providers.llm_cache.IMAGE_COLLAGE_DIRECT_PAYLOAD_THRESHOLD_BYTES",
+        10**9,
+    )
+    model = _FailThenSucceedVisionModel()
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        llm_cache_enabled=False,
+        _env_file=None,
+    )
+
+    result = invoke_structured_output_with_cache(
+        settings=settings,
+        schema=LLMStrategyFragmentResponse,
+        model_factory=lambda settings, operation_name=None, route_override=None: model,
+        invoke_input=_build_vision_invoke_input(11),
+        operation_name="strategy_execution_vision_statement",
+        model_role="vision",
+        cache_input_payload={"prompt": "请根据这些图片生成策略 fragment。"},
+    )
+
+    assert result.fragments[0].content == "拼图 retry 成功。"
+    assert len(model.invoke_inputs) == 2
+    assert _count_image_parts_in_message_input(model.invoke_inputs[0]) == 11
+    assert _count_image_parts_in_message_input(model.invoke_inputs[1]) == 3
+
+    trace_files = _list_debug_trace_files(settings, "strategy_execution_vision_statement")
+    trace_payload = _read_debug_trace(trace_files[0])
+    assert [event["stage"] for event in trace_payload["events"]] == [
+        "structured_invoke",
+        "image_collage_retry",
+    ]
+    assert trace_payload["events"][1]["image_transform"]["trigger_reason"] == (
+        "retry_after_route_failure"
+    )
+
+
+def test_small_image_route_failure_does_not_retry_with_collage(tmp_path: Path) -> None:
+    """图片数量不超过 10 张时，上游失败不应触发拼图 retry。"""
+
+    class _FailingVisionModel:
+        """始终抛出上游 5xx。"""
+
+        def __init__(self) -> None:
+            """初始化调用计数。"""
+
+            self.invoke_calls = 0
+
+        def with_structured_output(self, schema):
+            """保持与 LangChain 接口一致并返回自身。"""
+
+            return self
+
+        def invoke(self, messages):
+            """抛出 5xx 错误。"""
+
+            self.invoke_calls += 1
+            raise _build_openai_internal_server_error()
+
+    model = _FailingVisionModel()
+    settings = AppSettings(
+        llm_provider="openai",
+        llm_model="gpt-5.4",
+        cache_dir=tmp_path / ".cache",
+        llm_cache_enabled=False,
+        _env_file=None,
+    )
+
+    with pytest.raises(InternalServerError):
+        invoke_structured_output_with_cache(
+            settings=settings,
+            schema=LLMStrategyFragmentResponse,
+            model_factory=lambda settings, operation_name=None, route_override=None: model,
+            invoke_input=_build_vision_invoke_input(10),
+            operation_name="strategy_execution_vision_statement",
+            model_role="vision",
+            cache_input_payload={"prompt": "请根据这些图片生成策略 fragment。"},
+        )
+
+    assert model.invoke_calls == 1
+
+
 def test_openai_streaming_fallback_retries_524_proxy_timeout(
     monkeypatch,
     tmp_path: Path,
@@ -945,7 +1361,10 @@ def test_openai_streaming_fallback_retries_524_proxy_timeout(
             return [
                 _FakeEvent(
                     "response.output_text.delta",
-                    delta='{"fragments":[{"content":"524 fallback 恢复的结果。","content_type":"总结"}]}',
+                    delta=(
+                        '{"fragments":[{"content":"524 fallback 恢复的结果。",'
+                        '"content_type":"总结"}]}'
+                    ),
                 ),
             ]
 
@@ -1995,7 +2414,10 @@ def test_openai_streaming_fallback_carries_reasoning_payload_for_alias(
             return [
                 _FakeEvent(
                     "response.output_text.delta",
-                    delta='{"fragments":[{"content":"alias fallback 结果。","content_type":"总结"}]}',
+                    delta=(
+                        '{"fragments":[{"content":"alias fallback 结果。",'
+                        '"content_type":"总结"}]}'
+                    ),
                 ),
             ]
 

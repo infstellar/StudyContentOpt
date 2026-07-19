@@ -23,10 +23,9 @@ from study_content_opt.course_registry import (
     CourseRegistryError,
     load_project_course_registry,
 )
-from study_content_opt.material_editing import MaterialLinePatchService
-from study_content_opt.material_editing.line_snapshot import (
-    render_lines,
-    split_lines_preserving_empty,
+from study_content_opt.material_editing import (
+    MaterialLinePatchConflictError,
+    MaterialLinePatchService,
 )
 from study_content_opt.system_a.graphs.assembly.markdown_normalization import (
     sanitize_markdown_text,
@@ -39,6 +38,11 @@ from study_content_opt.system_a.graphs.assembly.models import (
     StrategyFragment,
 )
 from study_content_opt.system_b.service import compute_material_fingerprint
+from study_content_opt.system_b.material_enrichment import (
+    EffectiveLearningMaterial,
+    load_effective_learning_material,
+)
+from study_content_opt.system_b.storage import SystemBFileStorage
 from study_content_opt.webapp.models import (
     InteractionContext,
     ViewerAdaptivePeriodBlock,
@@ -148,9 +152,11 @@ class ArtifactMaterialService:
         self.artifacts_dir = artifacts_dir.resolve()
         self.project_root = project_root.resolve()
         self.settings = settings
+        self._cache_dir = self._resolve_project_relative_path(settings.cache_dir)
         self._course_registry_path = self.project_root / "courses" / "course_registry.json"
         self._course_registry_mtime_ns = self._course_registry_path.stat().st_mtime_ns
         self.course_registry = load_project_course_registry(self.project_root)
+        self.system_b_overlay_storage = self._build_system_b_overlay_storage()
 
     def list_materials(self) -> list[ViewerMaterialSummary]:
         """扫描可用学习材料列表。
@@ -300,7 +306,12 @@ class ArtifactMaterialService:
         """
 
         material_path = self._resolve_material_json_path(material_key)
-        learning_material = self._load_learning_material(material_path)
+        effective_material = self._load_effective_material(
+            material_key=material_key,
+            material_path=material_path,
+        )
+        learning_material = effective_material.base_material
+        projected_learning_material = effective_material.material
         raw_material = json.loads(material_path.read_text(encoding="utf-8"))
         course_scope = self._resolve_artifact_course_scope(
             material_key=material_key,
@@ -315,10 +326,11 @@ class ArtifactMaterialService:
         explanation_lookup = self._build_raw_material_explanation_lookup(learning_material)
         slide_image_lookup = self._build_citation_slide_image_lookup(learning_material)
         projected_content_lookup = self._build_projected_section_content_lookup(
-            learning_material
+            projected_learning_material,
+            effective_material=effective_material,
         )
         projected_content_with_cite_lookup = (
-            self._build_projected_section_content_with_cite_lookup(learning_material)
+            self._build_projected_section_content_with_cite_lookup(projected_learning_material)
         )
         sections_by_period_id = self._group_sections_by_period(learning_material)
         section_plan_lookup = self._build_section_plan_lookup(learning_material)
@@ -455,7 +467,8 @@ class ArtifactMaterialService:
         """把资源路径字符串解析为仓库内安全文件路径。
 
         作用：
-            支持前端通过相对路径访问图片或源文件，同时阻止越界访问仓库外路径。
+            支持前端通过相对路径访问图片或源文件；当 `.cache` 是符号链接时，
+            允许访问配置缓存目录内的真实文件，同时阻止路径穿越。
 
         关键输入输出：
             输入为资源路径字符串；输出为经过校验的绝对路径。
@@ -464,10 +477,15 @@ class ArtifactMaterialService:
             资源文件接口调用。
         """
 
-        candidate = Path(asset_path)
+        candidate = Path(asset_path.strip())
+        if not candidate.is_absolute() and ".." in candidate.parts:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Asset path must stay within the project root.",
+            )
         resolved = candidate if candidate.is_absolute() else (self.project_root / candidate)
         resolved = resolved.resolve()
-        if not resolved.is_relative_to(self.project_root):
+        if not self._is_allowed_asset_file_path(resolved):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Asset path must stay within the project root.",
@@ -478,6 +496,41 @@ class ArtifactMaterialService:
                 detail="Asset file not found.",
             )
         return resolved
+
+    def _resolve_project_relative_path(self, path_value: Path) -> Path:
+        """把配置路径解析为绝对路径。
+
+        作用：
+            将相对配置路径按当前项目根目录解析，避免测试或不同启动目录下
+            `.cache` 指向不一致。
+
+        关键输入输出：
+            输入为配置路径；输出为解析后的绝对路径。
+
+        调用场景：
+            初始化资源访问白名单时调用。
+        """
+
+        if path_value.is_absolute():
+            return path_value.resolve()
+        return (self.project_root / path_value).resolve()
+
+    def _is_allowed_asset_file_path(self, resolved_path: Path) -> bool:
+        """判断真实资源路径是否落在允许访问的文件根目录内。
+
+        作用：
+            同时允许项目根目录和配置缓存目录，兼容 `.cache` 为外部符号链接的布局。
+
+        关键输入输出：
+            输入为已解析的真实文件路径；输出是否允许通过资源接口访问。
+
+        调用场景：
+            `/api/assets` 路由解析文件路径时调用。
+        """
+
+        return resolved_path.is_relative_to(self.project_root) or resolved_path.is_relative_to(
+            self._cache_dir
+        )
 
     def _resolve_material_json_path(self, material_key: str) -> Path:
         """把材料 key 解析为 JSON 文件路径。"""
@@ -527,11 +580,34 @@ class ArtifactMaterialService:
             return
         self.course_registry = load_project_course_registry(self.project_root)
         self._course_registry_mtime_ns = current_mtime_ns
+        self.system_b_overlay_storage = self._build_system_b_overlay_storage()
 
     def _load_learning_material(self, material_path: Path) -> LearningMaterial:
         """读取并校验单个学习材料文件。"""
 
         return LearningMaterial.model_validate_json(material_path.read_text(encoding="utf-8"))
+
+    def _load_effective_material(
+        self,
+        *,
+        material_key: str,
+        material_path: Path,
+    ) -> EffectiveLearningMaterial:
+        """按统一世界模型读取 stable material 与 System B overlay。"""
+
+        return load_effective_learning_material(
+            material_key=material_key,
+            material_path=material_path,
+            storage=self.system_b_overlay_storage,
+        )
+
+    def _build_system_b_overlay_storage(self) -> SystemBFileStorage:
+        """构造只负责材料级 overlay 的 System B storage。"""
+
+        return SystemBFileStorage(
+            self.artifacts_dir / "system_b",
+            system_b_material_path_resolver=self.course_registry.resolve_system_b_material_path,
+        )
 
     def _resolve_artifact_course_scope(
         self,
@@ -583,6 +659,8 @@ class ArtifactMaterialService:
     def _build_projected_section_content_lookup(
         self,
         learning_material: LearningMaterial,
+        *,
+        effective_material: EffectiveLearningMaterial | None = None,
     ) -> dict[str, str]:
         """构造应用 line patches 后的 section 正文查找表。
 
@@ -597,6 +675,13 @@ class ArtifactMaterialService:
             `load_viewer_material()` 构造 section DTO 前调用。
         """
 
+        if effective_material is not None:
+            if not effective_material.material.line_patches:
+                return {}
+            return {
+                section.section_id: section.content
+                for section in effective_material.projection.sections
+            }
         if not learning_material.line_patches:
             return {}
         projection = MaterialLinePatchService().rebuild_latest_projection(learning_material)
@@ -629,37 +714,18 @@ class ArtifactMaterialService:
         if not content_with_cite_by_section_id:
             return {}
 
-        working_lines_by_section_id = {
-            section_id: split_lines_preserving_empty(content)
-            for section_id, content in content_with_cite_by_section_id.items()
-        }
-        patched_section_ids: set[str] = set()
-        for patch in sorted(
-            learning_material.line_patches,
-            key=lambda item: (item.batch_sequence, item.patch_sequence),
-        ):
-            if patch.op not in {"insert_before", "insert_after"}:
-                continue
-            lines = working_lines_by_section_id.get(patch.target.section_id)
-            if lines is None:
-                continue
-            start_idx = patch.target.start_line - 1
-            end_idx = patch.target.end_line - 1
-            if start_idx >= len(lines) or end_idx >= len(lines):
-                continue
-            current_text = render_lines(lines[start_idx : end_idx + 1])
-            if _strip_trailing_cite_marker(current_text) != (patch.match.text or ""):
-                continue
-            payload_lines = split_lines_preserving_empty(patch.payload.content or "")
-            if patch.op == "insert_before":
-                lines[start_idx:start_idx] = payload_lines
-            else:
-                lines[end_idx + 1 : end_idx + 1] = payload_lines
-            patched_section_ids.add(patch.target.section_id)
+        try:
+            projection = MaterialLinePatchService().rebuild_latest_projection_from_section_texts(
+                learning_material,
+                content_with_cite_by_section_id,
+                match_normalizer=_strip_trailing_cite_marker,
+            )
+        except MaterialLinePatchConflictError:
+            return {}
         return {
-            section_id: render_lines(lines)
-            for section_id, lines in working_lines_by_section_id.items()
-            if section_id in patched_section_ids
+            section.section_id: section.content
+            for section in projection.sections
+            if section.section_id in content_with_cite_by_section_id
         }
 
     def _build_section_plan_lookup(

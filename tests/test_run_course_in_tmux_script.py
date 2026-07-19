@@ -149,6 +149,7 @@ def test_course_tmux_launcher_can_register_missing_material_before_run(
     } in materials
     assert "course_tmux_wrappers" in tmux_calls
     assert "--course-id \"${SCO_COURSE_TMUX_COURSE_ID}\"" in wrapper
+    assert "uv run study-content-opt enrich-material" in wrapper
     assert "SCO_COURSE_TMUX_COURSE_ID=71998" in wrapper
     assert "SCO_COURSE_TMUX_LESSON_ID=524638" in wrapper
 
@@ -200,6 +201,43 @@ def test_course_tmux_launcher_registers_stable_sub_id_for_legacy_order(
     assert "course_tmux_wrappers" in tmux_calls
     assert "SCO_COURSE_TMUX_COURSE_ID=71998" in wrapper
     assert "SCO_COURSE_TMUX_LESSON_ID=524638" in wrapper
+
+
+def test_course_tmux_launcher_wrapper_runs_system_b_after_system_a_success(
+    tmp_path: Path,
+) -> None:
+    """wrapper 应先跑 System A，成功后默认触发独立 System B enrichment。"""
+
+    project_copy, env, _tmux_log = _prepare_tmux_launcher_project(tmp_path)
+
+    result = _run_launcher(project_copy, env, "--register-missing", "71998", "524638")
+
+    wrapper = _read_generated_wrapper(project_copy)
+
+    assert result.returncode == 0, result.stderr
+    system_a = "uv run study-content-opt run"
+    system_b = "uv run study-content-opt enrich-material"
+    assert system_a in wrapper
+    assert system_b in wrapper
+    assert wrapper.index(system_a) < wrapper.index(system_b)
+    assert "if [[ \"${status}\" -eq 0 ]]; then" in wrapper
+    assert "System A 成功，开始执行 System B enrichment" in wrapper
+
+
+def test_course_tmux_launcher_wrapper_propagates_system_b_failure(
+    tmp_path: Path,
+) -> None:
+    """System B enrichment 失败时 wrapper 应返回失败状态供 retry 感知。"""
+
+    project_copy, env, _tmux_log = _prepare_tmux_launcher_project(tmp_path)
+
+    result = _run_launcher(project_copy, env, "--register-missing", "71998", "524638")
+
+    wrapper = _read_generated_wrapper(project_copy)
+
+    assert result.returncode == 0, result.stderr
+    assert "System B enrichment 失败，退出码" in wrapper
+    assert "exit \"${status}\"" in wrapper
 
 
 def test_course_tmux_launcher_injects_default_retry_wrapper(tmp_path: Path) -> None:

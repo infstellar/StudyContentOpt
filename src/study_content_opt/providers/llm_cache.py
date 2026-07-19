@@ -30,12 +30,20 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, Stream
 from pydantic import BaseModel, ValidationError
 
 from study_content_opt.config import AppSettings
+from study_content_opt.providers.image_collage import (
+    ImageCollageTransformError,
+    ImageCollageTransformResult,
+    transform_invoke_input_to_image_collages,
+)
 from study_content_opt.providers.llm import (
     ResolvedModelRoute,
     _build_openai_request_kwargs_for_route,
     build_openai_client,
     resolve_model_routes,
 )
+
+IMAGE_COLLAGE_DIRECT_PAYLOAD_THRESHOLD_BYTES = 25 * 1024 * 1024
+IMAGE_COLLAGE_RETRY_IMAGE_COUNT_THRESHOLD = 10
 
 
 def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
@@ -64,7 +72,6 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
         同时自动获得缓存和 OpenAI structured fallback 能力。
     """
 
-    normalized_request = _normalize_cache_value(cache_input_payload, settings)
     routes = resolve_model_routes(
         settings,
         model_role=model_role,
@@ -74,13 +81,75 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
     image_count = _count_images_in_invoke_input(invoke_input)
     request_payload_size_bytes = _estimate_request_payload_size_bytes(invoke_input)
     request_payload_size_mb = _format_size_mb(request_payload_size_bytes)
+    active_invoke_input = invoke_input
+    active_cache_input_payload = dict(cache_input_payload)
+    active_image_count = image_count
+    active_request_payload_size_bytes = request_payload_size_bytes
+    active_request_payload_size_mb = request_payload_size_mb
+    active_image_transform: dict[str, Any] | None = None
+    if _should_pretransform_image_request(
+        image_count=image_count,
+        request_payload_size_bytes=request_payload_size_bytes,
+    ):
+        try:
+            pretransform_result = transform_invoke_input_to_image_collages(
+                invoke_input,
+                trigger_reason="payload_threshold",
+            )
+            active_invoke_input = pretransform_result.invoke_input
+            active_cache_input_payload = _build_transformed_cache_input_payload(
+                cache_input_payload,
+                transform_result=pretransform_result,
+                transformed_invoke_input=active_invoke_input,
+            )
+            active_image_count = pretransform_result.collage_image_count
+            active_request_payload_size_bytes = _estimate_request_payload_size_bytes(
+                active_invoke_input
+            )
+            active_request_payload_size_mb = _format_size_mb(active_request_payload_size_bytes)
+            active_image_transform = {
+                **pretransform_result.metadata,
+                "original_request_payload_size_bytes": request_payload_size_bytes,
+                "original_request_payload_size_mb": request_payload_size_mb,
+                "transformed_request_payload_size_bytes": active_request_payload_size_bytes,
+                "transformed_request_payload_size_mb": active_request_payload_size_mb,
+            }
+            logger.info(
+                "Transformed oversized image request into compressed collages",
+                operation_name=operation_name,
+                model_role=model_role,
+                trigger_reason=active_image_transform["trigger_reason"],
+                original_image_count=image_count,
+                collage_image_count=active_image_count,
+                request_payload_size_bytes=request_payload_size_bytes,
+                request_payload_size_mb=request_payload_size_mb,
+                transformed_request_payload_size_bytes=active_request_payload_size_bytes,
+                transformed_request_payload_size_mb=active_request_payload_size_mb,
+            )
+        except ImageCollageTransformError as transform_error:
+            logger.warning(
+                "Image collage pretransform failed; continuing with original request",
+                operation_name=operation_name,
+                model_role=model_role,
+                image_count=image_count,
+                request_payload_size_bytes=request_payload_size_bytes,
+                request_payload_size_mb=request_payload_size_mb,
+                error_type=type(transform_error).__name__,
+                error_message=str(transform_error),
+            )
+    normalized_request = _normalize_cache_value(active_cache_input_payload, settings)
     trace_session = _start_debug_trace_session(
         settings=settings,
         operation_name=operation_name,
         model_role=model_role,
-        invoke_input=invoke_input,
-        cache_input_payload=cache_input_payload,
-        image_count=image_count,
+        invoke_input=active_invoke_input,
+        cache_input_payload=active_cache_input_payload,
+        image_count=active_image_count,
+        original_invoke_input=invoke_input if active_image_transform is not None else None,
+        original_cache_input_payload=(
+            cache_input_payload if active_image_transform is not None else None
+        ),
+        image_transform=active_image_transform,
     )
 
     for route_index, route in enumerate(routes, start=1):
@@ -126,13 +195,13 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                     cache_source_credential_source=cache_match.get("credential_source"),
                     cache_source_base_url=cache_match.get("base_url"),
                 )
-                if image_count > 0 and route.credential_source == "fallback":
+                if active_image_count > 0 and route.credential_source == "fallback":
                     logger.info(
                         "Vision image request reused fallback route cache",
                         operation_name=operation_name,
                         model_role=model_role,
                         model=route.model,
-                        image_count=image_count,
+                        image_count=active_image_count,
                         used_fallback=True,
                         provider=route.provider,
                         credential_source=route.credential_source,
@@ -155,7 +224,11 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
         structured_output_strategy = _resolve_openai_structured_output_strategy(
             settings=settings,
             route=route,
-            invoke_input=invoke_input,
+            invoke_input=active_invoke_input,
+        )
+        provider_invoke_input = _prepare_invoke_input_for_route(
+            active_invoke_input,
+            route=route,
         )
         logger.info(
             "Starting structured model provider request",
@@ -167,10 +240,11 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
             route_index=route_index,
             route_count=len(routes),
             is_fallback_route=route_index > 1,
-            image_count=image_count,
-            request_payload_size_bytes=request_payload_size_bytes,
-            request_payload_size_mb=request_payload_size_mb,
+            image_count=active_image_count,
+            request_payload_size_bytes=active_request_payload_size_bytes,
+            request_payload_size_mb=active_request_payload_size_mb,
             structured_output_strategy=structured_output_strategy,
+            image_transform=active_image_transform,
         )
         raw_model = None
         success_stage = "structured_invoke"
@@ -181,7 +255,7 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                 result, raw_response_payload = _invoke_openai_structured_output_via_stream(
                     settings=settings,
                     schema=schema,
-                    invoke_input=invoke_input,
+                    invoke_input=provider_invoke_input,
                     operation_name=operation_name,
                     route=route,
                 )
@@ -196,19 +270,20 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                     schema,
                     **_build_structured_output_kwargs_for_route(route),
                 )
-                raw_response_payload = model.invoke(invoke_input)
+                raw_response_payload = model.invoke(provider_invoke_input)
                 result = schema.model_validate(raw_response_payload)
             _append_debug_trace_event(
                 trace_session=trace_session,
                 stage=success_stage,
                 status="success",
-                request_payload=invoke_input,
+                request_payload=provider_invoke_input,
                 raw_response_payload=raw_response_payload,
                 route=route,
                 route_index=route_index,
                 route_count=len(routes),
                 duration_ms=round((perf_counter() - start_ts) * 1000, 2),
                 structured_output_strategy=structured_output_strategy,
+                image_transform=active_image_transform,
             )
         except Exception as error:
             duration_ms = round((perf_counter() - start_ts) * 1000, 2)
@@ -216,13 +291,14 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                 trace_session=trace_session,
                 stage=success_stage,
                 status="error",
-                request_payload=invoke_input,
+                request_payload=provider_invoke_input,
                 error=error,
                 route=route,
                 route_index=route_index,
                 route_count=len(routes),
                 duration_ms=duration_ms,
                 structured_output_strategy=structured_output_strategy,
+                image_transform=active_image_transform,
             )
             _write_debug_trace_snapshot(
                 trace_session=trace_session,
@@ -248,15 +324,35 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                 error_detail=error_log_fields.get("error_detail"),
                 duration_ms=duration_ms,
                 structured_output_strategy=structured_output_strategy,
-                image_count=image_count,
-                request_payload_size_bytes=request_payload_size_bytes,
-                request_payload_size_mb=request_payload_size_mb,
+                image_count=active_image_count,
+                request_payload_size_bytes=active_request_payload_size_bytes,
+                request_payload_size_mb=active_request_payload_size_mb,
                 debug_trace_path=_get_debug_trace_path(trace_session),
             )
+            retry_result = _try_image_collage_retry_after_route_failure(
+                settings=settings,
+                schema=schema,
+                model_factory=model_factory,
+                original_invoke_input=invoke_input,
+                original_cache_input_payload=cache_input_payload,
+                operation_name=operation_name,
+                model_role=model_role,
+                route=route,
+                route_index=route_index,
+                route_count=len(routes),
+                error=error,
+                response_validator=response_validator,
+                trace_session=trace_session,
+                original_image_count=image_count,
+                original_request_payload_size_bytes=request_payload_size_bytes,
+                original_request_payload_size_mb=request_payload_size_mb,
+            )
+            if retry_result is not None:
+                return retry_result
             fallback_result, fallback_trace_event = _try_openai_streaming_structured_fallback(
                 settings=settings,
                 schema=schema,
-                invoke_input=invoke_input,
+                invoke_input=provider_invoke_input,
                 operation_name=operation_name,
                 route=route,
                 error=error,
@@ -283,9 +379,9 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                     cache_enabled=settings.llm_cache_enabled,
                     duration_ms=duration_ms,
                     structured_output_strategy="streaming",
-                    image_count=image_count,
-                    request_payload_size_bytes=request_payload_size_bytes,
-                    request_payload_size_mb=request_payload_size_mb,
+                    image_count=active_image_count,
+                    request_payload_size_bytes=active_request_payload_size_bytes,
+                    request_payload_size_mb=active_request_payload_size_mb,
                 )
                 return _persist_successful_result(
                     settings=settings,
@@ -308,7 +404,7 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
             google_local_repair_result, google_local_trace_event = (
                 _try_google_genai_local_structured_repair(
                     schema=schema,
-                    invoke_input=invoke_input,
+                    invoke_input=provider_invoke_input,
                     operation_name=operation_name,
                     route=route,
                     error=error,
@@ -337,9 +433,9 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                     duration_ms=duration_ms,
                     structured_output_strategy=structured_output_strategy,
                     repair_strategy="google_local_json_repair",
-                    image_count=image_count,
-                    request_payload_size_bytes=request_payload_size_bytes,
-                    request_payload_size_mb=request_payload_size_mb,
+                    image_count=active_image_count,
+                    request_payload_size_bytes=active_request_payload_size_bytes,
+                    request_payload_size_mb=active_request_payload_size_mb,
                 )
                 return _persist_successful_result(
                     settings=settings,
@@ -364,7 +460,7 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                     settings=settings,
                     schema=schema,
                     model_factory=model_factory,
-                    invoke_input=invoke_input,
+                    invoke_input=provider_invoke_input,
                     operation_name=operation_name,
                     route=route,
                     route_index=route_index,
@@ -391,9 +487,9 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                     duration_ms=duration_ms,
                     structured_output_strategy=structured_output_strategy,
                     repair_strategy=google_retry_strategy,
-                    image_count=image_count,
-                    request_payload_size_bytes=request_payload_size_bytes,
-                    request_payload_size_mb=request_payload_size_mb,
+                    image_count=active_image_count,
+                    request_payload_size_bytes=active_request_payload_size_bytes,
+                    request_payload_size_mb=active_request_payload_size_mb,
                 )
                 return _persist_successful_result(
                     settings=settings,
@@ -416,19 +512,19 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
             last_error = google_retry_error or error
             next_route = routes[route_index] if route_index < len(routes) else None
             if next_route is not None and _should_continue_to_next_route(
-                invoke_input=invoke_input,
-                image_count=image_count,
+                invoke_input=active_invoke_input,
+                image_count=active_image_count,
                 error=last_error,
                 current_route=route,
                 next_route=next_route,
             ):
-                if image_count > 0 and next_route.credential_source == "fallback":
+                if active_image_count > 0 and next_route.credential_source == "fallback":
                     fallback_error_log_fields = _extract_error_log_fields(last_error)
                     logger.warning(
                         "VISION IMAGE ROUTE FALLBACK",
                         operation_name=operation_name,
                         model_role=model_role,
-                        image_count=image_count,
+                        image_count=active_image_count,
                         provider=route.provider,
                         model=route.model,
                         primary_base_url=route.base_url,
@@ -441,8 +537,8 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                         error_message=fallback_error_log_fields["error_message"],
                         error_detail=fallback_error_log_fields.get("error_detail"),
                         duration_ms=duration_ms,
-                        request_payload_size_bytes=request_payload_size_bytes,
-                        request_payload_size_mb=request_payload_size_mb,
+                        request_payload_size_bytes=active_request_payload_size_bytes,
+                        request_payload_size_mb=active_request_payload_size_mb,
                         debug_trace_path=_get_debug_trace_path(trace_session),
                     )
                 continue
@@ -469,11 +565,11 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
             cache_enabled=settings.llm_cache_enabled,
             duration_ms=duration_ms,
             structured_output_strategy=structured_output_strategy,
-            image_count=image_count,
-            request_payload_size_bytes=request_payload_size_bytes,
-            request_payload_size_mb=request_payload_size_mb,
+            image_count=active_image_count,
+            request_payload_size_bytes=active_request_payload_size_bytes,
+            request_payload_size_mb=active_request_payload_size_mb,
         )
-        if image_count > 0 and route.credential_source == "fallback":
+        if active_image_count > 0 and route.credential_source == "fallback":
             logger.info(
                 "Vision image fallback route succeeded",
                 operation_name=operation_name,
@@ -483,7 +579,7 @@ def invoke_structured_output_with_cache[StructuredResponseT: BaseModel](
                 credential_source=route.credential_source,
                 route_index=route_index,
                 route_count=len(routes),
-                image_count=image_count,
+                image_count=active_image_count,
                 used_fallback=True,
                 fallback_base_url=route.base_url,
                 duration_ms=duration_ms,
@@ -527,6 +623,9 @@ def _start_debug_trace_session(
     invoke_input: Any,
     cache_input_payload: dict[str, Any],
     image_count: int,
+    original_invoke_input: Any | None = None,
+    original_cache_input_payload: dict[str, Any] | None = None,
+    image_transform: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """初始化单次高层调用的调试 trace 会话。
 
@@ -547,7 +646,7 @@ def _start_debug_trace_session(
         operation_name=operation_name,
         invocation_id=invocation_id,
     )
-    return {
+    trace_session = {
         "trace_path": trace_path,
         "written": False,
         "metadata": {
@@ -565,6 +664,17 @@ def _start_debug_trace_session(
         "events": [],
         "final_outcome": None,
     }
+    if original_invoke_input is not None:
+        trace_session["metadata"]["original_invoke_input"] = _serialize_debug_payload(
+            original_invoke_input
+        )
+    if original_cache_input_payload is not None:
+        trace_session["metadata"]["original_cache_input_payload"] = _serialize_debug_payload(
+            original_cache_input_payload
+        )
+    if image_transform is not None:
+        trace_session["metadata"]["image_transform"] = _serialize_debug_payload(image_transform)
+    return trace_session
 
 
 def _build_debug_trace_path(
@@ -618,6 +728,7 @@ def _append_debug_trace_event(
     raw_response_payload: Any | None = None,
     error: Exception | None = None,
     repair_strategy: str | None = None,
+    image_transform: dict[str, Any] | None = None,
 ) -> None:
     """向当前 trace 会话追加一条标准化事件。"""
 
@@ -643,6 +754,8 @@ def _append_debug_trace_event(
         event["error_payload"] = _serialize_debug_payload(error)
     if repair_strategy is not None:
         event["repair_strategy"] = repair_strategy
+    if image_transform is not None:
+        event["image_transform"] = _serialize_debug_payload(image_transform)
     trace_session["events"].append(event)
 
 
@@ -1092,6 +1205,114 @@ def _build_model_for_operation(
     return model_factory(settings)
 
 
+def _prepare_invoke_input_for_route(invoke_input: Any, *, route: ResolvedModelRoute) -> Any:
+    """按 provider 协议规范化真实发送给模型的输入。
+
+    作用：
+        OpenAI 路由可以直接使用 Chat Completions 风格的 `image_url`；
+        Gemini 原生路由则把内联 data URL 图片转换为 `media` 数据块，避免兼容网关
+        把完整 data URL 当成待解码的 base64 文件引用。
+
+    关键输入输出：
+        输入为缓存层当前准备调用的通用 `invoke_input` 和解析后的路由；
+        输出为仅面向该路由真实发送的输入对象。
+
+    调用场景：
+        provider 层在执行 `with_structured_output().invoke()` 或 OpenAI streaming
+        fallback 之前调用。
+    """
+
+    if route.provider != "google_genai":
+        return invoke_input
+    return _convert_inline_data_urls_to_google_media_blocks(invoke_input)
+
+
+def _convert_inline_data_urls_to_google_media_blocks(value: Any) -> Any:
+    """把输入中的内联图片 data URL 转换为 Gemini media block。"""
+
+    if isinstance(value, list):
+        return [_convert_inline_data_urls_to_google_media_blocks(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_convert_inline_data_urls_to_google_media_blocks(item) for item in value)
+    if isinstance(value, HumanMessage):
+        return HumanMessage(
+            content=_convert_inline_data_urls_to_google_media_blocks(value.content),
+            additional_kwargs=value.additional_kwargs,
+            response_metadata=value.response_metadata,
+            name=value.name,
+            id=value.id,
+        )
+    if isinstance(value, SystemMessage):
+        return SystemMessage(
+            content=_convert_inline_data_urls_to_google_media_blocks(value.content),
+            additional_kwargs=value.additional_kwargs,
+            response_metadata=value.response_metadata,
+            name=value.name,
+            id=value.id,
+        )
+    if isinstance(value, AIMessage):
+        return AIMessage(
+            content=_convert_inline_data_urls_to_google_media_blocks(value.content),
+            additional_kwargs=value.additional_kwargs,
+            response_metadata=value.response_metadata,
+            name=value.name,
+            id=value.id,
+        )
+    if isinstance(value, BaseMessage):
+        return value.model_copy(
+            update={"content": _convert_inline_data_urls_to_google_media_blocks(value.content)}
+        )
+    if isinstance(value, dict):
+        media_part = _convert_image_part_to_google_media_block(value)
+        if media_part is not None:
+            return media_part
+        copied = dict(value)
+        if "content" in copied:
+            copied["content"] = _convert_inline_data_urls_to_google_media_blocks(
+                copied["content"]
+            )
+        return copied
+    return value
+
+
+def _convert_image_part_to_google_media_block(part: dict[str, Any]) -> dict[str, Any] | None:
+    """把单个内联图片 part 转换为 Gemini media block。"""
+
+    part_type = str(part.get("type", "")).strip().lower()
+    if part_type not in {"image_url", "input_image"}:
+        return None
+
+    image_url_value = part.get("image_url")
+    if isinstance(image_url_value, dict):
+        image_url_value = image_url_value.get("url")
+    if image_url_value is None:
+        image_url_value = part.get("url")
+    parsed_data_url = _parse_base64_data_url(str(image_url_value or ""))
+    if parsed_data_url is None:
+        return None
+
+    mime_type, encoded_data = parsed_data_url
+    media_part: dict[str, Any] = {
+        "type": "media",
+        "mime_type": mime_type,
+        "data": encoded_data,
+    }
+    if "media_resolution" in part:
+        media_part["media_resolution"] = part["media_resolution"]
+    if "extras" in part:
+        media_part["extras"] = part["extras"]
+    return media_part
+
+
+def _parse_base64_data_url(value: str) -> tuple[str, str] | None:
+    """解析 `data:<mime>;base64,<payload>` 形式的内联资源。"""
+
+    match = re.match(r"^data:([^;,]+);base64,(.*)$", value, flags=re.DOTALL)
+    if match is None:
+        return None
+    return match.group(1), match.group(2)
+
+
 def _build_schema_hash[StructuredResponseT: BaseModel](schema: type[StructuredResponseT]) -> str:
     """为结构化输出 schema 构造稳定指纹。"""
 
@@ -1243,6 +1464,313 @@ def _format_size_mb(size_bytes: int | None) -> float | None:
     return round(size_bytes / (1024 * 1024), 6)
 
 
+def _should_pretransform_image_request(
+    *,
+    image_count: int,
+    request_payload_size_bytes: int | None,
+) -> bool:
+    """判断是否应在首次 provider 调用前直接执行图片拼图压缩。
+
+    作用：
+        用 25MB 请求体阈值拦截明显过大的多图请求，避免先发一次高风险原始请求。
+
+    关键输入输出：
+        输入为图片数量和请求体估算字节数；输出为是否触发预调用压缩。
+
+    调用场景：
+        `invoke_structured_output_with_cache()` 在构造缓存身份和 trace 前调用。
+    """
+
+    return (
+        image_count > 0
+        and request_payload_size_bytes is not None
+        and request_payload_size_bytes > IMAGE_COLLAGE_DIRECT_PAYLOAD_THRESHOLD_BYTES
+    )
+
+
+def _should_retry_with_image_collage(
+    *,
+    image_count: int,
+    error: Exception,
+    already_transformed: bool,
+) -> bool:
+    """判断路由失败后是否应做一次同路由拼图压缩重试。
+
+    作用：
+        只对超过 10 张图片的原始请求、且失败属于可恢复上游故障时触发，
+        避免 schema/业务校验错误被误重试。
+
+    关键输入输出：
+        输入为原始图片数量、异常和是否已经拼图压缩；输出为是否允许 retry。
+
+    调用场景：
+        单条路由 structured 调用失败后，在 route fallback 前调用。
+    """
+
+    return (
+        not already_transformed
+        and image_count > IMAGE_COLLAGE_RETRY_IMAGE_COUNT_THRESHOLD
+        and _is_recoverable_upstream_error(error)
+    )
+
+
+def _build_transformed_cache_input_payload(
+    cache_input_payload: dict[str, Any],
+    *,
+    transform_result: ImageCollageTransformResult,
+    transformed_invoke_input: Any,
+) -> dict[str, Any]:
+    """构造拼图压缩请求专用缓存 payload。
+
+    作用：
+        在不改变业务调用方传入对象的前提下，把实际发送请求和变换元数据纳入缓存身份。
+
+    关键输入输出：
+        输入为原业务缓存 payload、变换结果和变换后调用输入；
+        输出为新增 `image_transform` 与 `transformed_invoke_input` 的 payload。
+
+    调用场景：
+        预调用压缩和失败后压缩 retry 构造缓存身份前调用。
+    """
+
+    return {
+        **cache_input_payload,
+        "image_transform": transform_result.metadata,
+        "transformed_invoke_input": transformed_invoke_input,
+    }
+
+
+def _build_image_transform_metadata(
+    *,
+    transform_result: ImageCollageTransformResult,
+    original_request_payload_size_bytes: int | None,
+    transformed_request_payload_size_bytes: int | None,
+) -> dict[str, Any]:
+    """构造可写入日志和 trace 的图片变换元数据。"""
+
+    return {
+        **transform_result.metadata,
+        "original_request_payload_size_bytes": original_request_payload_size_bytes,
+        "original_request_payload_size_mb": _format_size_mb(original_request_payload_size_bytes),
+        "transformed_request_payload_size_bytes": transformed_request_payload_size_bytes,
+        "transformed_request_payload_size_mb": _format_size_mb(
+            transformed_request_payload_size_bytes
+        ),
+    }
+
+
+def _try_image_collage_retry_after_route_failure[StructuredResponseT: BaseModel](
+    *,
+    settings: AppSettings,
+    schema: type[StructuredResponseT],
+    model_factory: Callable[..., Any],
+    original_invoke_input: Any,
+    original_cache_input_payload: dict[str, Any],
+    operation_name: str,
+    model_role: str,
+    route: ResolvedModelRoute,
+    route_index: int,
+    route_count: int,
+    error: Exception,
+    response_validator: Callable[[StructuredResponseT], None] | None,
+    trace_session: dict[str, Any] | None,
+    original_image_count: int,
+    original_request_payload_size_bytes: int | None,
+    original_request_payload_size_mb: float | None,
+) -> StructuredResponseT | None:
+    """在多图上游失败后执行一次同路由拼图压缩重试。
+
+    作用：
+        把超过 10 张图片的原始请求压缩成拼图请求，并在同一路由上再试一次。
+
+    关键输入输出：
+        输入为原始请求、当前路由、原始异常和 trace 会话；
+        成功时输出结构化响应，未触发或未恢复时返回 `None`。
+
+    调用场景：
+        单条 provider route 原始 structured 调用失败，且 route fallback 尚未发生前调用。
+    """
+
+    if not _should_retry_with_image_collage(
+        image_count=original_image_count,
+        error=error,
+        already_transformed=(
+            trace_session is not None
+            and trace_session.get("metadata", {}).get("image_transform") is not None
+        ),
+    ):
+        return None
+
+    try:
+        transform_result = transform_invoke_input_to_image_collages(
+            original_invoke_input,
+            trigger_reason="retry_after_route_failure",
+        )
+    except ImageCollageTransformError as transform_error:
+        logger.warning(
+            "Image collage retry preparation failed",
+            operation_name=operation_name,
+            model_role=model_role,
+            provider=route.provider,
+            model=route.model,
+            image_count=original_image_count,
+            error_type=type(transform_error).__name__,
+            error_message=str(transform_error),
+            debug_trace_path=_get_debug_trace_path(trace_session),
+        )
+        _append_prebuilt_debug_trace_event(
+            trace_session=trace_session,
+            event={
+                "stage": "image_collage_retry_prepare",
+                "status": "error",
+                "provider": route.provider,
+                "model": route.model,
+                "credential_source": route.credential_source,
+                "route_index": route_index,
+                "route_count": route_count,
+                "error_payload": _serialize_debug_payload(transform_error),
+                "repair_strategy": "image_collage_retry",
+            },
+        )
+        return None
+
+    transformed_invoke_input = transform_result.invoke_input
+    transformed_payload_size_bytes = _estimate_request_payload_size_bytes(transformed_invoke_input)
+    image_transform = _build_image_transform_metadata(
+        transform_result=transform_result,
+        original_request_payload_size_bytes=original_request_payload_size_bytes,
+        transformed_request_payload_size_bytes=transformed_payload_size_bytes,
+    )
+    transformed_cache_payload = _build_transformed_cache_input_payload(
+        original_cache_input_payload,
+        transform_result=transform_result,
+        transformed_invoke_input=transformed_invoke_input,
+    )
+    normalized_request = _normalize_cache_value(transformed_cache_payload, settings)
+    cache_identity = _build_cache_identity(
+        settings=settings,
+        schema=schema,
+        operation_name=operation_name,
+        model_role=model_role,
+        normalized_request=normalized_request,
+        route=route,
+    )
+    cache_key = _build_cache_key(cache_identity)
+    cache_path = _build_cache_path(settings, operation_name, cache_key)
+
+    logger.warning(
+        "Retrying structured model request with compressed image collages",
+        operation_name=operation_name,
+        model_role=model_role,
+        provider=route.provider,
+        model=route.model,
+        route_index=route_index,
+        route_count=route_count,
+        original_image_count=original_image_count,
+        collage_image_count=transform_result.collage_image_count,
+        request_payload_size_bytes=original_request_payload_size_bytes,
+        request_payload_size_mb=original_request_payload_size_mb,
+        transformed_request_payload_size_bytes=transformed_payload_size_bytes,
+        transformed_request_payload_size_mb=_format_size_mb(transformed_payload_size_bytes),
+        debug_trace_path=_get_debug_trace_path(trace_session),
+    )
+
+    start_ts = perf_counter()
+    retry_raw_model = _build_model_for_operation(
+        model_factory=model_factory,
+        settings=settings,
+        operation_name=operation_name,
+        route_override=route,
+    )
+    structured_output_strategy = _resolve_openai_structured_output_strategy(
+        settings=settings,
+        route=route,
+        invoke_input=transformed_invoke_input,
+    )
+    provider_invoke_input = _prepare_invoke_input_for_route(
+        transformed_invoke_input,
+        route=route,
+    )
+    try:
+        if structured_output_strategy == "streaming":
+            retry_result, raw_response_payload = _invoke_openai_structured_output_via_stream(
+                settings=settings,
+                schema=schema,
+                invoke_input=provider_invoke_input,
+                operation_name=operation_name,
+                route=route,
+            )
+        else:
+            retry_raw_response = retry_raw_model.with_structured_output(
+                schema,
+                **_build_structured_output_kwargs_for_route(route),
+            ).invoke(provider_invoke_input)
+            raw_response_payload = retry_raw_response
+            retry_result = schema.model_validate(retry_raw_response)
+    except Exception as retry_error:
+        _append_debug_trace_event(
+            trace_session=trace_session,
+            stage="image_collage_retry",
+            status="error",
+            request_payload=provider_invoke_input,
+            error=retry_error,
+            route=route,
+            route_index=route_index,
+            route_count=route_count,
+            duration_ms=round((perf_counter() - start_ts) * 1000, 2),
+            structured_output_strategy=structured_output_strategy,
+            repair_strategy="image_collage_retry",
+            image_transform=image_transform,
+        )
+        logger.warning(
+            "Image collage retry failed",
+            operation_name=operation_name,
+            model_role=model_role,
+            provider=route.provider,
+            model=route.model,
+            route_index=route_index,
+            route_count=route_count,
+            error_type=type(retry_error).__name__,
+            error_message=_extract_error_message(retry_error),
+            original_image_count=original_image_count,
+            collage_image_count=transform_result.collage_image_count,
+            debug_trace_path=_get_debug_trace_path(trace_session),
+        )
+        return None
+
+    _append_debug_trace_event(
+        trace_session=trace_session,
+        stage="image_collage_retry",
+        status="recovered",
+        request_payload=provider_invoke_input,
+        raw_response_payload=raw_response_payload,
+        route=route,
+        route_index=route_index,
+        route_count=route_count,
+        duration_ms=round((perf_counter() - start_ts) * 1000, 2),
+        structured_output_strategy=structured_output_strategy,
+        repair_strategy="image_collage_retry",
+        image_transform=image_transform,
+    )
+    return _persist_successful_result(
+        settings=settings,
+        result=retry_result,
+        operation_name=operation_name,
+        model_role=model_role,
+        schema=schema,
+        route=route,
+        route_index=route_index,
+        route_count=route_count,
+        cache_path=cache_path,
+        cache_key=cache_key,
+        cache_identity=cache_identity,
+        normalized_request=normalized_request,
+        response_validator=response_validator,
+        trace_session=trace_session,
+        repair_strategy="image_collage_retry",
+    )
+
+
 def _is_recoverable_upstream_error(error: Exception) -> bool:
     """判断异常是否属于允许进入 fallback 的上游故障。
 
@@ -1275,6 +1803,8 @@ def _is_recoverable_upstream_error(error: Exception) -> bool:
         "temporarily unavailable",
         "host error",
         "bad_response_status_code",
+        "convert_request_failed",
+        "no available channel",
         "upstream",
     )
     return any(fragment in error_text for fragment in recoverable_fragments)
@@ -2185,7 +2715,9 @@ def _invoke_openai_structured_output_via_stream[StructuredResponseT: BaseModel](
                 error_message=_extract_error_message(error),
             )
 
-    raise RuntimeError("OpenAI streaming structured output retry loop exited unexpectedly.") from last_error
+    raise RuntimeError(
+        "OpenAI streaming structured output retry loop exited unexpectedly."
+    ) from last_error
 
 
 def _build_openai_response_text_format[StructuredResponseT: BaseModel](

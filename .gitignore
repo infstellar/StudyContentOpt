@@ -26,3 +26,8 @@ config/llm_route_chains.yaml
 courses/course_registry.json
 viewer-course-material-grouping-after-click.png
 viewer-course-material-grouping.png
+openspec/.archive/reviews/
+openspec/reviews/
+.cache
+output/imagegen/
+scripts/update_new_api.sh

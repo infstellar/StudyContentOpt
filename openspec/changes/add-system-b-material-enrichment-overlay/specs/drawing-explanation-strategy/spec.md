@@ -17,3 +17,8 @@
 - **WHEN** 同一 section 既存在 System B 自动解释图增强，又被用户手动触发 `drawing_explanation`
 - **THEN** 两类请求 MUST 使用各自业务入口的缓存键
 - **AND** 手动策略不得误复用 enrichment planner 的 action 记录作为 API 响应
+
+#### Scenario: Artifact paths are separated
+- **WHEN** 自动解释图增强和手动 `drawing_explanation` 都生成图片
+- **THEN** 自动解释图 MUST 写入 material-level enrichment assets 目录
+- **AND** 手动 `drawing_explanation` MUST 继续写入手动策略自己的 artifact/cache 路径

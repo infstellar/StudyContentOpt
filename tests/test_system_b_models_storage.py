@@ -24,9 +24,23 @@ from study_content_opt.system_b.models import (
     QuestionContextSnapshot,
     QuestionRecord,
     SnapshotSection,
+    SystemBGeneratedAsset,
+    SystemBMaterialEnrichmentOverlay,
+    SystemBToolRun,
+    SystemBValidationIssue,
 )
-from study_content_opt.system_b.storage import SystemBFileStorage
-from study_content_opt.system_b.storage import SystemBStorageConflictError
+from study_content_opt.material_editing import (
+    LinePatchMatch,
+    LinePatchPayload,
+    LinePatchRecord,
+    LinePatchTarget,
+)
+from study_content_opt.system_b.storage import (
+    MaterialOverlayConflictError,
+    MaterialOverlayStaleError,
+    SystemBFileStorage,
+    SystemBStorageConflictError,
+)
 
 
 def _build_snapshot() -> QuestionContextSnapshot:
@@ -413,3 +427,192 @@ def test_file_storage_builds_implicit_legacy_section_conversation(tmp_path: Path
     assert detail.conversation == implicit_conversation
     assert [message.role for message in detail.messages] == ["user"]
     assert detail.messages[0].content == "旧问题还能看到吗？"
+
+
+def _build_overlay_patch() -> LinePatchRecord:
+    """构造测试用 System B overlay patch。"""
+
+    return LinePatchRecord(
+        patch_id="sysb_concept_image_patch_0001",
+        batch_id="sysb_concept_image_batch_0001",
+        batch_sequence=1,
+        patch_sequence=1,
+        base_version="base_001",
+        result_version="v_001",
+        op="insert_after",
+        target=LinePatchTarget(
+            period_id="period_001",
+            section_id="section_001",
+            start_line=1,
+            end_line=1,
+        ),
+        match=LinePatchMatch(text="正文内容。"),
+        payload=LinePatchPayload(
+            kind="markdown",
+            content="![概念图](/api/assets?path=artifacts/system_b/sample/lesson/generated_images/a.png)",
+            metadata={"source": "system_b_concept_image"},
+        ),
+    )
+
+
+def test_material_enrichment_overlay_model_contains_only_dynamic_increments() -> None:
+    """overlay 模型只应保存增量、工具记录、资源和诊断，不复制稳定正文。"""
+
+    overlay = SystemBMaterialEnrichmentOverlay(
+        material_key="sample_course",
+        material_id="material_test",
+        base_material_fingerprint="fingerprint_001",
+        line_patches=[_build_overlay_patch()],
+        tool_runs=[
+            SystemBToolRun(
+                tool_run_id="tool_run_001",
+                planner_operation="system_b_concept_image_enrichment_planner",
+                period_id="period_001",
+                action_hash="hash_001",
+                status="succeeded",
+                patch_ids=["sysb_concept_image_patch_0001"],
+                asset_ids=["asset_001"],
+                prompt_hash="prompt_001",
+            )
+        ],
+        generated_assets=[
+            SystemBGeneratedAsset(
+                asset_id="asset_001",
+                action_hash="hash_001",
+                period_id="period_001",
+                relative_path="sample/lesson/generated_images/a.png",
+                image_url="/api/assets?path=artifacts/system_b/sample/lesson/generated_images/a.png",
+                model_name="gpt-image-2",
+                prompt_hash="prompt_001",
+            )
+        ],
+        validation_issues=[
+            SystemBValidationIssue(
+                code="stale_base_fingerprint",
+                message="base fingerprint changed",
+                material_key="sample_course",
+                period_id="period_001",
+                tool_name="draw_concept_image",
+                action_hash="hash_001",
+            )
+        ],
+    )
+
+    payload = overlay.model_dump(mode="json")
+    assert payload["schema_version"] == "system_b_material_enrichment_v1"
+    assert payload["line_patches"][0]["patch_id"].startswith("sysb_")
+    assert payload["tool_runs"][0]["patch_ids"] == ["sysb_concept_image_patch_0001"]
+    assert "periods" not in payload
+    assert "sections" not in payload
+    assert "fragments" not in payload
+    assert "content_core" not in payload
+
+
+def test_file_storage_round_trips_material_enrichment_overlay_at_material_level(
+    tmp_path: Path,
+) -> None:
+    """material enrichment overlay 应写入材料级目录，不影响课程级画像目录。"""
+
+    storage = SystemBFileStorage(
+        tmp_path / "system_b",
+        system_b_path_resolver=lambda profile_scope_id: {"course_category:sample": "sample"}[
+            profile_scope_id
+        ],
+        system_b_material_path_resolver=lambda material_key: {
+            "sample_course": "sample/lesson_001"
+        }[material_key],
+    )
+    overlay = SystemBMaterialEnrichmentOverlay(
+        material_key="sample_course",
+        material_id="material_test",
+        base_material_fingerprint="fingerprint_001",
+        line_patches=[_build_overlay_patch()],
+    )
+    profile = LearnerProfile(
+        profile_id="p1",
+        profile_scope_id="course_category:sample",
+        course_category="sample",
+        summary="课程级画像仍保存在课程目录。",
+        evidence_question_ids=["q1"],
+    )
+
+    storage.save_profile(profile)
+    storage.save_material_enrichment_overlay(overlay)
+
+    assert (tmp_path / "system_b" / "sample" / "profiles.json").is_file()
+    overlay_path = tmp_path / "system_b" / "sample" / "lesson_001" / "material_enrichment.json"
+    assert overlay_path.is_file()
+    assert storage.get_material_enrichment_overlay("sample_course") == overlay
+    assert (
+        storage.resolve_material_generated_images_dir("sample_course")
+        == tmp_path / "system_b" / "sample" / "lesson_001" / "generated_images"
+    )
+
+
+def test_material_overlay_append_rejects_stale_base_fingerprint(tmp_path: Path) -> None:
+    """追加 overlay patch 前应校验 base fingerprint，不一致时拒绝写入。"""
+
+    storage = SystemBFileStorage(
+        tmp_path / "system_b",
+        system_b_material_path_resolver=lambda material_key: "sample/lesson_001",
+    )
+    overlay = SystemBMaterialEnrichmentOverlay(
+        material_key="sample_course",
+        material_id="material_test",
+        base_material_fingerprint="fingerprint_old",
+    )
+    storage.save_material_enrichment_overlay(overlay)
+
+    with pytest.raises(MaterialOverlayStaleError, match="fingerprint_new"):
+        storage.append_material_overlay_patch_records(
+            material_key="sample_course",
+            current_base_material_fingerprint="fingerprint_new",
+            patches=[_build_overlay_patch()],
+            tool_runs=[],
+            generated_assets=[],
+            validation_issues=[],
+        )
+
+    stored = storage.get_material_enrichment_overlay("sample_course")
+    assert stored is not None
+    assert stored.line_patches == []
+    assert [issue.code for issue in stored.validation_issues] == ["stale_base_fingerprint"]
+
+
+def test_material_overlay_append_detects_concurrent_update(tmp_path: Path) -> None:
+    """读取和写回之间 overlay 被修改时，应拒绝覆盖他人写入。"""
+
+    storage = SystemBFileStorage(
+        tmp_path / "system_b",
+        system_b_material_path_resolver=lambda material_key: "sample/lesson_001",
+    )
+    storage.save_material_enrichment_overlay(
+        SystemBMaterialEnrichmentOverlay(
+            material_key="sample_course",
+            material_id="material_test",
+            base_material_fingerprint="fingerprint_001",
+        )
+    )
+    read_state = storage.read_material_enrichment_overlay_for_update("sample_course")
+    storage.append_material_overlay_patch_records(
+        material_key="sample_course",
+        current_base_material_fingerprint="fingerprint_001",
+        patches=[_build_overlay_patch()],
+        tool_runs=[],
+        generated_assets=[],
+        validation_issues=[],
+    )
+
+    with pytest.raises(MaterialOverlayConflictError):
+        storage.write_material_enrichment_overlay_for_update(
+            expected_state=read_state,
+            overlay=read_state.overlay.model_copy(
+                update={"validation_issues": [SystemBValidationIssue(code="late", message="late")]}
+            ),
+        )
+
+    stored = storage.get_material_enrichment_overlay("sample_course")
+    assert stored is not None
+    assert [patch.patch_id for patch in stored.line_patches] == [
+        "sysb_concept_image_patch_0001"
+    ]

@@ -323,6 +323,101 @@ def test_run_maps_legacy_lesson_order_to_stable_sub_id(
     assert flush_calls == ["flushed"]
 
 
+def test_enrich_material_uses_canonical_course_identity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """System B enrichment CLI 应复用课程身份解析，旧序号映射到 stable sub_id。"""
+
+    course_root = tmp_path / "courses" / "71998"
+    course_dir = course_root / "524606"
+    course_dir.mkdir(parents=True)
+    (course_dir / "subtitle_ragflow.txt").write_text("demo transcript", encoding="utf-8")
+    (course_dir / "ppt_71998_524606.pdf").write_bytes(b"%PDF-1.4\n")
+    (course_root / ".course_materials_manifest.json").write_text(
+        json.dumps(
+            {
+                "course_id": "71998",
+                "lessons": [
+                    {
+                        "order": 1,
+                        "sub_id": "524606",
+                        "title": "2026-03-16第1-2节",
+                        "video_name": "第一课",
+                        "files": [],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "courses" / "course_registry.json").write_text(
+        json.dumps(
+            {
+                "categories": {
+                    "71998": {
+                        "name": "信号与系统",
+                        "system_b_path": "71998",
+                        "materials": [
+                            {
+                                "material_key": "courses_71998_524606",
+                                "artifact_path": "71998/courses_71998_524606",
+                            }
+                        ],
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    material_dir = tmp_path / "artifacts" / "71998" / "courses_71998_524606"
+    material_dir.mkdir(parents=True)
+    (material_dir / "learning_material.json").write_text("{}", encoding="utf-8")
+    captured: dict[str, object] = {}
+
+    class _FakeEnrichmentService:
+        """捕获 CLI 传给 System B enrichment service 的参数。"""
+
+        def __init__(self, **kwargs) -> None:
+            captured["init"] = kwargs
+
+        def enrich_material(self, *, material_key: str, material_path: Path):
+            captured["material_key"] = material_key
+            captured["material_path"] = material_path
+            return type(
+                "Result",
+                (),
+                {"added_patch_ids": [], "skipped_action_hashes": [], "validation_issues": []},
+            )()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SCO_LLM_MODEL", "test-model")
+    monkeypatch.setattr(
+        "study_content_opt.cli.SystemBConceptImageEnrichmentService",
+        _FakeEnrichmentService,
+    )
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "enrich-material",
+            "--course-id",
+            "71998",
+            "--lesson-id",
+            "1",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert captured["material_key"] == "courses_71998_524606"
+    assert captured["material_path"] == material_dir / "learning_material.json"
+    storage = captured["init"]["storage"]
+    assert storage._system_b_material_path_resolver("courses_71998_524606") == (
+        "71998/courses_71998_524606"
+    )
+
+
 def test_run_logs_final_artifacts_and_validation_issue_details(
     tmp_path: Path, monkeypatch
 ) -> None:

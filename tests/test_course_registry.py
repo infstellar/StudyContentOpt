@@ -226,3 +226,38 @@ def test_registry_accepts_explicit_debug_artifact_registration(tmp_path: Path) -
     )
     assert material.artifact_path == "debug/signal-test/run_001"
     assert material.system_b_path == "debug/signal-test"
+
+
+def test_registry_distinguishes_system_b_course_and_material_paths(tmp_path: Path) -> None:
+    """System B 课程级路径与材料级路径应来自同一份材料登记但语义分离。"""
+
+    registry_path = tmp_path / "course_registry.json"
+    _write_registry(
+        registry_path,
+        {
+            "categories": {
+                "71998": {
+                    "name": "信号与系统",
+                    "system_b_path": "71998",
+                    "materials": [
+                        {
+                            "material_key": "courses_71998_524638",
+                            "artifact_path": "71998/courses_71998_524638",
+                        }
+                    ],
+                }
+            }
+        },
+    )
+
+    registry = CourseRegistry.load(registry_path)
+
+    assert (
+        registry.resolve_system_b_path_for_scope("course_category:71998")
+        == "71998"
+    )
+    assert registry.resolve_system_b_path_for_material("courses_71998_524638") == "71998"
+    assert (
+        registry.resolve_system_b_material_path("courses_71998_524638")
+        == "71998/courses_71998_524638"
+    )

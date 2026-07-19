@@ -227,6 +227,26 @@ class CourseRegistry:
 
         return self.resolve_material(material_key).system_b_path
 
+    def resolve_system_b_material_path(self, material_key: str) -> str:
+        """按材料 key 解析 System B 材料级存储相对路径。
+
+        作用：
+            在不改变课程级 `system_b_path` 语义的前提下，从稳定 artifact 登记派生
+            `<course_id>/<sub_id>` 材料级目录。
+
+        关键输入输出：
+            输入为已登记 material_key；输出为 `artifacts/system_b` 下的安全相对路径。
+
+        调用场景：
+            System B material enrichment overlay 和自动概念图资源定位时调用。
+        """
+
+        registration = self.resolve_material(material_key)
+        artifact_path = PurePosixPath(registration.artifact_path)
+        if len(artifact_path.parts) < 2:
+            return f"{registration.system_b_path}/{artifact_path.name}"
+        return f"{registration.system_b_path}/{artifact_path.name}"
+
     def resolve_system_b_path_for_scope(self, profile_scope_id: str) -> str:
         """按画像作用域解析 System B 课程存储相对路径。"""
 

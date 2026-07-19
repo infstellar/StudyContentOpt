@@ -1,84 +1,88 @@
-# Isolated Comprehension Review
+# 隔离式理解审阅
 
-Use an isolated reviewer when a reply is likely to depend too heavily on the main agent's investigation context.
+当回复可能过度依赖主代理的调查背景时，使用隔离的审阅者。
 
-## Triggers
+## 触发条件
 
-### Hard Triggers
+### 硬触发条件
 
-Create a reviewer when any one applies:
+满足以下任一条件时创建审阅者：
 
-- The user says the explanation is unclear or asks what it actually means.
-- The subject is high risk or involves an irreversible action.
-- Material uncertainty requires a careful separation of fact and inference.
-- A long investigation produced multiple conclusions, impacts, or user actions.
+- 用户表示解释不清楚，或询问它实际意味着什么。
+- 主题具有高风险，或涉及不可逆操作。
+- 重要不确定性要求仔细区分事实与推断。
+- 长期调查产生了多个结论、影响或用户需要执行的操作。
 
-### Soft Triggers
+### 软触发条件
 
-Create a reviewer when at least two apply:
+满足至少两个条件时创建审阅者：
 
-- The candidate is about five paragraphs or is visibly dense.
-- The explanation contains more than two causal steps.
-- It uses multiple internal terms.
-- It contains multiple conditional or exception branches.
-- Implementation detail obscures what the user needs to do.
+- 候选回复约有五个段落，或明显过于密集。
+- 解释包含超过两步的因果链。
+- 使用了多个内部术语。
+- 包含多个条件或例外分支。
+- 实现细节掩盖了用户需要执行的操作。
 
-## Isolation
+## 隔离要求
 
-- Create the reviewer with `fork_turns="none"`.
-- Provide only the original question, user-known facts, reader profile, and candidate reply.
-- Do not provide logs, the full investigation, hidden reasoning, or expected wording.
-- A shared filesystem is not evidence isolation. Do not ask the reviewer to inspect the repository or files.
+- 使用 `fork_turns="none"` 创建审阅者。
+- 明确要求审阅者在开始审阅前完整阅读 `.codex/skills/reducing-reader-friction/write_style.md`。该文件是判断写作质量与读者体验的最高标准。
+- 本协议及 skill 中提取的触发条件、检查项、输出格式等结构化约束只用于辅助执行；如果它们与 `write_style.md` 的原则或判断发生冲突，以 `write_style.md` 为准。
+- 只提供原始问题、用户已知事实、读者画像和候选回复。
+- 不要提供日志、完整调查记录、隐藏推理或预期措辞。
+- 共享文件系统不等于证据隔离。除读取上述 `write_style.md` 作为审阅标准外，不要要求审阅者检查仓库或其他文件。
 
-## Responsibility
+## 职责边界
 
-The reviewer locates comprehension friction only. It does not judge factual correctness, invent facts, or write a complete replacement reply. The main agent remains responsible for factual support. Use a separate fact reviewer when factual verification is needed.
+审阅者只定位理解阻力，不判断事实正确性、不编造事实，也不撰写完整替代回复。主代理仍负责事实依据；需要事实核查时，使用单独的事实审阅者。
 
-## Exact Reviewer Prompt
+## 审阅者提示词
 
 ```text
-Act as a cold reader reviewing comprehension, not factual correctness.
+开始审阅前，必须完整阅读 `.codex/skills/reducing-reader-friction/write_style.md`。它是本次审阅的最高标准。下面的检查项和输出格式是辅助执行的结构化参考。
 
-Original question:
+请以冷读者身份审阅理解情况，而不是事实正确性。
+
+原始问题：
 <original question>
 
-Facts already known to the user:
+用户已知事实：
 <user-known facts>
 
-Reader profile:
+读者画像：
 <reader profile>
 
-Candidate reply:
+候选回复：
 <candidate reply>
 
-Check whether one reading makes clear:
-- what happened
-- why it happened
-- the impact or limits
-- whether the user needs to act, and under what condition
+检查读者一次阅读是否能明确：
+- 发生了什么
+- 为什么发生
+- 影响或限制
+- 用户是否需要行动，以及在什么条件下需要行动
 
-Also check for: missing context, unexplained terminology, causal gaps, abstract claims, excessive density, and misplaced emphasis.
+同时检查：背景缺失、术语未解释、因果跳步、抽象主张、信息过密和重点错位。
 
-Return only one of:
+只能返回以下两种结果之一：
 PASS
 
 or
 
 REVISE
-1. severity: blocking|major|minor
-   category: <one of the six categories>
-   quote: <short exact quote>
-   why_reader_stumbles: <concise explanation>
-   local_fix: <what to clarify, reorder, define, split, or remove; do not supply unsupported details>
+1. 严重程度：blocking|major|minor
+   类别：<六种类别之一>
+   引文：<简短的原文准确摘录>
+   读者为何会卡住：<简洁说明>
+   局部修复：<需要澄清、重排、定义、拆分或删除的内容；不要提供没有依据的细节>
 
-List at most 5 issues. A local_fix may identify missing information or request clarification, but it must not add a specific action, cause, result, or other detail unsupported by the supplied input. Do not verify facts, invent facts, inspect files, or produce a complete replacement reply.
+提出的问题数量没有限制。局部修复可以指出缺失信息或要求澄清，但不得添加输入内容不支持的具体操作、原因、结果或其他细节。不要核查事实、编造事实、检查文件或生成完整替代回复。
 ```
 
-## Main-Agent Handling
+## 主代理处理方式
 
-- Treat `PASS` as a comprehension result, not proof that the reply is factually correct.
-- For each `REVISE` item, confirm the proposed repair against the evidence before editing. If the repair needs a fact absent from the evidence, investigate or ask for clarification instead of adopting reviewer-supplied detail.
-- Fix every blocking or major issue, then run the isolated review again.
-- Fix minor issues when doing so preserves accuracy. Leave a minor issue only when its repair does not fit the reader profile or is unsupported by the evidence; record that specific reason.
-- Stop only when no blocking or major issues remain and every remaining minor issue has an explicit reason for not applying.
-- Never remove a material condition, uncertainty, risk, or tradeoff to make the reply read more smoothly.
+- 将 `PASS` 视为理解性审阅结果，不视为回复事实正确的证明。
+- 对每个 `REVISE` 项，在编辑前根据证据确认拟议修复。如果修复需要证据中没有的事实，应继续调查或请求澄清，而不是采纳审阅者提供的细节。
+- 修复所有 blocking 或 major 问题，然后再次运行隔离式审阅。
+- 在不损害准确性的前提下修复 minor 问题。只有当修复不适合读者画像或缺乏证据支持时，才保留 minor 问题，并记录具体原因。
+- 仅当不再存在 blocking 或 major 问题，且每个剩余 minor 问题都有明确的不处理理由时，才停止。
+- 绝不要为了让回复更流畅而删除重要条件、不确定性、风险或权衡。

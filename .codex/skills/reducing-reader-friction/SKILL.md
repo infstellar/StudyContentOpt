@@ -1,34 +1,33 @@
 ---
 name: reducing-reader-friction
-description: Use when preparing substantive explanations, diagnoses, reviews, plans, or reports for readers lacking investigation context.
+description: 在为缺少调查背景的读者准备实质性解释、诊断、评审、计划或报告时使用。
 ---
+# 降低读者理解阻力
 
-# Reducing Reader Friction
+## 核心原则
 
-## Core Principle
+以读者一次阅读即可准确理解为目标。保留已验证事实、约束、不确定性和风险。
 
-Optimize for accurate one-pass understanding. Preserve verified facts, constraints, uncertainty, and risk.
+## 使用路径
 
-## Route
+- 直接回答简单确认、单一事实、简短状态更新和澄清问题，不要人为扩充。
+- 对实质性回复进行一次紧凑的重写检查。
+- 当满足任一硬触发条件或至少两个软触发条件时，阅读 [reviewer-protocol.md](references/reviewer-protocol.md) 并创建隔离的审阅者。
 
-- Answer simple confirmations, single facts, short status updates, and clarifying questions directly. Do not inflate them.
-- Give substantive replies a compact rewrite pass.
-- Read [reviewer-protocol.md](references/reviewer-protocol.md) and create an isolated reviewer when any hard trigger or at least two soft triggers apply.
+硬触发条件：用户表示解释不清楚；主题具有高风险或不可逆；重要不确定性要求区分事实与推断；或长期调查产生了多个结论、影响或用户需要执行的操作。
 
-Hard triggers: the user says the explanation is unclear; the subject is high risk or irreversible; material uncertainty requires separating fact from inference; or a long investigation produced multiple conclusions, impacts, or actions.
+软触发条件：约五个段落或明显过于密集；因果链超过两步；包含多个内部术语；包含多个条件或例外分支；或实现细节掩盖了用户需要执行的操作。
 
-Soft triggers: about five paragraphs or visibly dense; more than two causal steps; multiple internal terms; multiple conditions or exceptions; or implementation detail obscures the user's action.
+- 在诊断局部理解阻力或需要具体修复示例时，阅读 [friction-patterns.md](references/friction-patterns.md)。
 
-- Read [friction-patterns.md](references/friction-patterns.md) when diagnosing local friction or needing concrete repair examples.
+## 紧凑重写检查
 
-## Compact Rewrite Pass
+1. 根据已验证事实和约束起草回复。
+2. 脱离调查背景，以冷读者视角通读。
+3. 在问题出现的位置修复背景缺失、术语未解释、因果跳步、抽象表述、信息过密和重点错位。
+4. 先给出结果，再说明原因、影响或限制、所需操作以及有用细节。
+5. 重新检查事实依据和细节比例。不要暴露隐藏推理，也不要添加没有依据的事实。
 
-1. Draft from verified facts and constraints.
-2. Cold-read without the investigation context.
-3. Repair missing context, unexplained terms, causal gaps, abstractions, density, and misplaced emphasis where they occur.
-4. Lead with the outcome; then give cause, impact or limits, required action, and useful detail.
-5. Recheck factual support and proportional detail. Do not expose hidden reasoning or add unsupported facts.
+## 完成门槛
 
-## Completion Gate
-
-For substantive replies, never leave action implicit. For the normal case and every stated exception, say whether the user must act. If handling is automatic, say no action is needed; otherwise say separate handling is required without inventing steps. State conditions changing this answer. Also clarify what happened, why, and the impact or limits. Investigate unsupported conclusions or ask.
+对于实质性回复，绝不能让用户需要执行的操作隐含不明。对正常情况和每个已说明的例外，都要明确用户是否需要行动。若系统会自动处理，要说明无需操作；否则要说明需要单独处理，但不要臆造具体步骤。说明会改变该结论的条件。同时澄清发生了什么、为什么发生，以及影响或限制。对缺乏依据的结论继续调查，或提出问题。

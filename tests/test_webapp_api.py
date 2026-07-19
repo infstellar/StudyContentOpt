@@ -27,7 +27,9 @@ from study_content_opt.system_b.models import (
     DrawingExplanationPayload,
     LearnerProfile,
     QuestionAnalysis,
+    SystemBMaterialEnrichmentOverlay,
 )
+from study_content_opt.system_b.material_enrichment import compute_base_material_fingerprint
 from study_content_opt.system_b.service import LearnerProfileService
 from study_content_opt.system_b.storage import SystemBFileStorage
 from study_content_opt.webapp.main import create_webapp
@@ -798,6 +800,182 @@ def test_get_viewer_material_applies_line_patches_to_section_content(
     assert "测试正文。[cite:F0001]" in section["content_with_cite"]
 
 
+def test_get_viewer_material_applies_system_b_overlay_patches(
+    tmp_path: Path,
+) -> None:
+    """viewer 应通过统一 effective loader 叠加 System B overlay patches。"""
+
+    _write_sample_material(tmp_path, include_line_patch=True)
+    material_path = tmp_path / "artifacts" / "sample" / "sample_course" / "learning_material.json"
+    base_material = LearningMaterial.model_validate_json(material_path.read_text(encoding="utf-8"))
+    overlay_batch = MaterialLinePatchService().build_patch_batch(
+        material=base_material,
+        batch_id="sysb_concept_image_batch_0001",
+        batch_sequence=2,
+        requests=[
+            LinePatchRequest(
+                op="insert_after",
+                target=LinePatchTarget(
+                    period_id="period_001",
+                    section_id="section_period_001_001",
+                    start_line=3,
+                    end_line=3,
+                ),
+                match=LinePatchMatch(text="测试正文。"),
+                payload=LinePatchPayload(
+                    kind="markdown",
+                    content=(
+                        "![概念图](/api/assets?path=artifacts/system_b/sample/sample_course/"
+                        "generated_images/concept.png)\n\n"
+                        "*自动解释图。*"
+                    ),
+                    metadata={"source": "system_b_concept_image"},
+                ),
+            )
+        ],
+    )
+    storage = SystemBFileStorage(
+        tmp_path / "artifacts" / "system_b",
+        system_b_material_path_resolver=lambda material_key: "sample/sample_course",
+    )
+    storage.save_material_enrichment_overlay(
+        SystemBMaterialEnrichmentOverlay(
+            material_key="sample_course",
+            material_id=base_material.material_id,
+            base_material_fingerprint=compute_base_material_fingerprint(base_material),
+            line_patches=list(overlay_batch.patches),
+        )
+    )
+    before_payload = json.loads(material_path.read_text(encoding="utf-8"))
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    section = response.json()["periods"][0]["sections"][0]
+    assert "![PPT 第 1 页](https://viewer.example.com/s1.png)" in section["content"]
+    assert "![概念图](/api/assets?path=artifacts/system_b/sample/sample_course/" in section[
+        "content"
+    ]
+    assert "![概念图](/api/assets?path=artifacts/system_b/sample/sample_course/" in section[
+        "content_with_cite"
+    ]
+    assert json.loads(material_path.read_text(encoding="utf-8")) == before_payload
+
+
+def test_get_viewer_material_uses_unified_patch_logic_for_content_with_cite(
+    tmp_path: Path,
+) -> None:
+    """content_with_cite 应复用统一 patch 服务的包含匹配语义。"""
+
+    _write_sample_material(tmp_path)
+    material_path = tmp_path / "artifacts" / "sample" / "sample_course" / "learning_material.json"
+    raw_payload = json.loads(material_path.read_text(encoding="utf-8"))
+    raw_payload["sections"][0]["content"] = "开头。\n锚点句。后续解释。"
+    raw_payload["sections"][0]["content_with_cite"] = "开头。\n锚点句。后续解释。[cite:F0001]"
+    material_path.write_text(json.dumps(raw_payload, ensure_ascii=False), encoding="utf-8")
+    base_material = LearningMaterial.model_validate(raw_payload)
+    overlay_batch = MaterialLinePatchService().build_patch_batch(
+        material=base_material,
+        batch_id="sysb_concept_image_batch_0001",
+        batch_sequence=1,
+        requests=[
+            LinePatchRequest(
+                op="insert_after",
+                target=LinePatchTarget(
+                    period_id="period_001",
+                    section_id="section_period_001_001",
+                    start_line=2,
+                    end_line=2,
+                ),
+                match=LinePatchMatch(text="锚点句。"),
+                payload=LinePatchPayload(
+                    kind="markdown",
+                    content=(
+                        "![概念图](/api/assets?path=artifacts/system_b/sample/sample_course/"
+                        "generated_images/concept.png)\n\n"
+                        "*自动解释图。*"
+                    ),
+                    metadata={"source": "system_b_concept_image"},
+                ),
+            )
+        ],
+    )
+    storage = SystemBFileStorage(
+        tmp_path / "artifacts" / "system_b",
+        system_b_material_path_resolver=lambda material_key: "sample/sample_course",
+    )
+    storage.save_material_enrichment_overlay(
+        SystemBMaterialEnrichmentOverlay(
+            material_key="sample_course",
+            material_id=base_material.material_id,
+            base_material_fingerprint=compute_base_material_fingerprint(base_material),
+            line_patches=list(overlay_batch.patches),
+        )
+    )
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    section = response.json()["periods"][0]["sections"][0]
+    assert "![概念图](/api/assets?path=artifacts/system_b/sample/sample_course/" in section[
+        "content"
+    ]
+    assert "![概念图](/api/assets?path=artifacts/system_b/sample/sample_course/" in section[
+        "content_with_cite"
+    ]
+    assert "锚点句。后续解释。[cite:F0001]" in section["content_with_cite"]
+
+
+def test_get_viewer_material_ignores_stale_system_b_overlay(
+    tmp_path: Path,
+) -> None:
+    """viewer 发现 stale overlay 时应回退到 stable projection。"""
+
+    _write_sample_material(tmp_path)
+    material_path = tmp_path / "artifacts" / "sample" / "sample_course" / "learning_material.json"
+    base_material = LearningMaterial.model_validate_json(material_path.read_text(encoding="utf-8"))
+    overlay_batch = MaterialLinePatchService().build_patch_batch(
+        material=base_material,
+        batch_id="sysb_concept_image_batch_0001",
+        batch_sequence=1,
+        requests=[
+            LinePatchRequest(
+                op="insert_after",
+                target=LinePatchTarget(
+                    period_id="period_001",
+                    section_id="section_period_001_001",
+                    start_line=3,
+                    end_line=3,
+                ),
+                match=LinePatchMatch(text="测试正文。"),
+                payload=LinePatchPayload(kind="markdown", content="stale concept image"),
+            )
+        ],
+    )
+    storage = SystemBFileStorage(
+        tmp_path / "artifacts" / "system_b",
+        system_b_material_path_resolver=lambda material_key: "sample/sample_course",
+    )
+    storage.save_material_enrichment_overlay(
+        SystemBMaterialEnrichmentOverlay(
+            material_key="sample_course",
+            material_id=base_material.material_id,
+            base_material_fingerprint="stale_fingerprint",
+            line_patches=list(overlay_batch.patches),
+        )
+    )
+    client = TestClient(create_webapp(artifacts_dir=tmp_path / "artifacts", project_root=tmp_path))
+
+    response = client.get("/api/materials/sample_course")
+
+    assert response.status_code == 200
+    section = response.json()["periods"][0]["sections"][0]
+    assert "stale concept image" not in section["content"]
+    assert section["content"].strip().endswith("测试正文。")
+
+
 def test_get_viewer_material_rejects_registered_material_without_course_scope(
     tmp_path: Path,
 ) -> None:
@@ -1184,6 +1362,54 @@ def test_get_asset_serves_project_file(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     assert response.content == b"fake-image"
+
+
+def test_get_asset_serves_cache_file_when_cache_dir_is_symlink(tmp_path: Path) -> None:
+    """资源接口应允许访问项目根目录下符号链接缓存目录里的文件。"""
+
+    external_cache_dir = tmp_path / "external-cache"
+    external_cache_dir.mkdir()
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    (project_root / ".cache").symlink_to(external_cache_dir, target_is_directory=True)
+    _write_sample_material(project_root, include_slide_image_asset=False)
+    image_path = external_cache_dir / "courses" / "demo" / "understanding" / "slide_0022.png"
+    image_path.parent.mkdir(parents=True)
+    image_path.write_bytes(b"fake-symlink-cache-image")
+    client = TestClient(
+        create_webapp(artifacts_dir=project_root / "artifacts", project_root=project_root)
+    )
+
+    response = client.get(
+        "/api/assets",
+        params={"path": ".cache/courses/demo/understanding/slide_0022.png"},
+    )
+
+    assert response.status_code == 200
+    assert response.content == b"fake-symlink-cache-image"
+
+
+def test_get_asset_rejects_path_traversal_through_symlink_cache_dir(tmp_path: Path) -> None:
+    """资源接口不应因为缓存目录是符号链接而允许路径穿越到任意文件。"""
+
+    external_cache_dir = tmp_path / "external-cache"
+    external_cache_dir.mkdir()
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    (project_root / ".cache").symlink_to(external_cache_dir, target_is_directory=True)
+    _write_sample_material(project_root, include_slide_image_asset=False)
+    outside_file = tmp_path / "secret.txt"
+    outside_file.write_text("secret", encoding="utf-8")
+    client = TestClient(
+        create_webapp(artifacts_dir=project_root / "artifacts", project_root=project_root)
+    )
+
+    response = client.get(
+        "/api/assets",
+        params={"path": ".cache/../secret.txt"},
+    )
+
+    assert response.status_code == 400
 
 
 def _build_question_service(tmp_path: Path) -> LearnerProfileService:

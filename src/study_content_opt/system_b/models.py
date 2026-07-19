@@ -10,16 +10,19 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from study_content_opt.material_editing.models import LinePatchRecord
+
 AnchorType = Literal["material", "section", "fragment", "cite", "slide", "interactive_block"]
 AnswerStatus = Literal["answered", "failed"]
 AnalysisStatus = Literal["pending", "completed", "failed"]
 ConversationMessageRole = Literal["user", "assistant"]
+SystemBToolRunStatus = Literal["planned", "skipped", "succeeded", "failed"]
 ManualStrategyErrorCode = Literal[
     "unsupported_strategy",
     "invalid_anchor",
@@ -40,6 +43,157 @@ def _new_id(prefix: str) -> str:
     """生成带业务前缀的短随机标识。"""
 
     return f"{prefix}_{uuid4().hex}"
+
+
+class SystemBValidationIssue(BaseModel):
+    """System B material overlay 诊断记录。
+
+    作用：
+        记录 overlay 读取、校验、工具执行或写入过程中的可诊断问题。
+
+    核心字段含义：
+        `code` 是稳定错误码；`message` 是面向日志的说明；
+        material/period/section/tool/action 字段用于定位问题发生位置。
+
+    调用场景：
+        stale fingerprint、并发冲突、工具参数非法或图片生成失败时写入 overlay。
+    """
+
+    code: str
+    message: str
+    material_key: str | None = None
+    period_id: str | None = None
+    section_id: str | None = None
+    tool_name: str | None = None
+    action_hash: str | None = None
+    created_at: str = Field(default_factory=_now_iso)
+
+
+class SystemBToolRun(BaseModel):
+    """System B overlay 工具运行记录。
+
+    作用：
+        保存 planner 输出 action 到 executor 执行结果之间的追踪信息。
+
+    核心字段含义：
+        `planner_operation` 标识发起 planner；`action_hash` 用于幂等；
+        `patch_ids` 与 `asset_ids` 记录本次工具运行产生或复用的结果。
+
+    调用场景：
+        自动概念图 enrichment 执行、重试跳过和 diagnostics 回读时使用。
+    """
+
+    tool_run_id: str = Field(default_factory=lambda: _new_id("sysb_tool_run"))
+    planner_operation: str
+    tool_name: str = "draw_concept_image"
+    period_id: str | None = None
+    section_id: str | None = None
+    action_hash: str
+    status: SystemBToolRunStatus
+    patch_ids: list[str] = Field(default_factory=list)
+    asset_ids: list[str] = Field(default_factory=list)
+    prompt_hash: str | None = None
+    error_message: str | None = None
+    action: dict[str, object] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=_now_iso)
+    updated_at: str = Field(default_factory=_now_iso)
+
+
+class SystemBGeneratedAsset(BaseModel):
+    """System B material overlay 生成资源记录。
+
+    作用：
+        记录自动概念图图片文件的材料级相对路径、可访问 URL 和生成来源。
+
+    核心字段含义：
+        `relative_path` 相对 `artifacts/system_b`；`image_url` 是 viewer 可访问 URL；
+        `action_hash` 和 `prompt_hash` 用于复用和排查。
+
+    调用场景：
+        `draw_concept_image` executor 成功落盘图片后写入 overlay。
+    """
+
+    asset_id: str = Field(default_factory=lambda: _new_id("sysb_asset"))
+    action_hash: str
+    period_id: str | None = None
+    section_id: str | None = None
+    relative_path: str
+    image_url: str
+    model_name: str
+    prompt_hash: str | None = None
+    created_at: str = Field(default_factory=_now_iso)
+
+    @field_validator("relative_path")
+    @classmethod
+    def validate_relative_path(cls, value: str) -> str:
+        """校验资源路径不能逃逸 System B 存储根目录。"""
+
+        stripped = value.strip().replace("\\", "/")
+        path = PurePosixPath(stripped)
+        if not stripped or path.is_absolute() or ".." in path.parts:
+            raise ValueError("generated asset relative_path must stay within system_b.")
+        return path.as_posix()
+
+    @field_validator("image_url")
+    @classmethod
+    def validate_asset_url(cls, value: str) -> str:
+        """校验正文可见图片 URL 不泄漏本地绝对路径。"""
+
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("generated asset image_url must not be blank.")
+        if stripped.startswith(("/home/", "/tmp/")) or ":\\" in stripped:
+            raise ValueError("generated asset image_url must not be a local path.")
+        return stripped
+
+
+class SystemBMaterialEnrichmentOverlay(BaseModel):
+    """System B 材料级动态增强 overlay。
+
+    作用：
+        保存单份学习材料在 System B 层产生的增量 patch、工具运行记录、
+        自动生成资源和 diagnostics，而不复制 System A 的稳定正文。
+
+    核心字段含义：
+        `material_key`/`material_id` 绑定稳定材料身份；
+        `base_material_fingerprint` 绑定对应的 System A 基线版本；
+        `line_patches` 只保存 System B 增量 patch。
+
+    调用场景：
+        System B enrichment 写入、viewer 构造 effective projection、重试幂等检查时使用。
+    """
+
+    schema_version: Literal["system_b_material_enrichment_v1"] = (
+        "system_b_material_enrichment_v1"
+    )
+    material_key: str
+    material_id: str
+    base_material_fingerprint: str
+    created_at: str = Field(default_factory=_now_iso)
+    updated_at: str = Field(default_factory=_now_iso)
+    line_patches: list[LinePatchRecord] = Field(default_factory=list)
+    tool_runs: list[SystemBToolRun] = Field(default_factory=list)
+    generated_assets: list[SystemBGeneratedAsset] = Field(default_factory=list)
+    validation_issues: list[SystemBValidationIssue] = Field(default_factory=list)
+
+    @field_validator("material_key", "material_id", "base_material_fingerprint")
+    @classmethod
+    def require_non_blank_overlay_identity(cls, value: str) -> str:
+        """校验 overlay 身份字段必须非空。"""
+
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("overlay identity field must not be blank.")
+        return stripped
+
+    @model_validator(mode="after")
+    def ensure_system_b_patch_namespace(self) -> SystemBMaterialEnrichmentOverlay:
+        """确保 System B overlay patch id 使用 sysb 来源命名空间。"""
+
+        for patch in self.line_patches:
+            if "sysb" not in patch.patch_id or "sysb" not in patch.batch_id:
+                raise ValueError("System B overlay patches must use sysb namespace.")
+        return self
 
 
 class QuestionAnchor(BaseModel):

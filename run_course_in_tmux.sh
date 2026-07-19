@@ -662,6 +662,16 @@ while true; do
     --course-id "${SCO_COURSE_TMUX_COURSE_ID}" \
     --lesson-id "${SCO_COURSE_TMUX_LESSON_ID}"
   status=$?
+  if [[ "${status}" -eq 0 ]]; then
+    echo "[study-content-opt] System A 成功，开始执行 System B enrichment"
+    uv run study-content-opt enrich-material \
+      --course-id "${SCO_COURSE_TMUX_COURSE_ID}" \
+      --lesson-id "${SCO_COURSE_TMUX_LESSON_ID}"
+    status=$?
+    if [[ "${status}" -ne 0 ]]; then
+      echo "[study-content-opt] System B enrichment 失败，退出码: ${status}"
+    fi
+  fi
   echo
   if [[ "${status}" -eq 0 ]]; then
     echo "[study-content-opt] 任务结束，退出码: ${status}"
@@ -758,14 +768,16 @@ usage() {
   2. 启动分析前，脚本会检查 courses/course_registry.json。
      缺少当前 material 时，交互式运行会询问是否新增；
      传 --register-missing 时自动新增，传 --no-register 时不修改注册表。
-  3. 脚本会在 tmux 会话中执行：
+  3. 脚本会在 tmux 会话中先执行 System A，再默认触发 System B enrichment：
      uv run study-content-opt run --course-id <course_id> --lesson-id <lesson_id>
+     uv run study-content-opt enrich-material --course-id <course_id> --lesson-id <lesson_id>
      输出目录由 courses/course_registry.json 中的 artifact_path 决定。
-  4. 课程命令失败时默认 60 秒后自动重试，最多重试 6 次；
+  4. System A 失败时不会触发 System B；System B enrichment 失败会让本次尝试失败。
+  5. 课程命令失败时默认 60 秒后自动重试，最多重试 6 次；
      可在 .env 中通过 SCO_COURSE_TMUX_RETRY_* 调整或关闭。
-  5. 每次重试前会按 .env 中的 SCO_COURSE_TMUX_SMTP_* 配置尝试发送 SMTP 邮件；
+  6. 每次重试前会按 .env 中的 SCO_COURSE_TMUX_SMTP_* 配置尝试发送 SMTP 邮件；
      SMTP 未配置或发送失败时只在 tmux 窗口提示，不阻断重试。
-  6. 执行后会自动切换当前终端到对应 tmux 会话。
+  7. 执行后会自动切换当前终端到对应 tmux 会话。
 
 示例:
   ./run_course_in_tmux.sh

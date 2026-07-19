@@ -17,6 +17,9 @@ import pytest
 from study_content_opt.config import AppSettings
 
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
 def _write_route_file(path: Path, content: str) -> Path:
     """写入临时路由链配置文件并返回路径。
 
@@ -252,4 +255,22 @@ def test_writing_style_prompt_file_errors_are_explicit(tmp_path: Path) -> None:
             llm_model="default-model",
             llm_writing_style_prompts_file=style_file,
             _env_file=None,
+        )
+
+
+def test_default_route_chain_files_register_system_b_concept_image_planner() -> None:
+    """默认路由文件应登记 System B 概念图 planner，且 PPT 插入仍保留独立 operation。"""
+
+    for route_file in [
+        PROJECT_ROOT / "config" / "llm_route_chains.yaml",
+        PROJECT_ROOT / "config" / "llm_route_chains.example.yaml",
+    ]:
+        settings = AppSettings(
+            llm_model="default-model",
+            llm_operation_route_chains_file=route_file,
+            _env_file=None,
+        )
+        assert "ppt_line_insertion" in settings.llm_operation_route_chains
+        assert "system_b_concept_image_enrichment_planner" in (
+            settings.llm_operation_route_chains
         )

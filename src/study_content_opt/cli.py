@@ -28,6 +28,11 @@ from study_content_opt.langfuse_tracing import (
 )
 from study_content_opt.logging import setup_logging, summarize_mapping_for_logging
 from study_content_opt.system_a.builder import build_graph
+from study_content_opt.course_registry import load_project_course_registry
+from study_content_opt.system_b.concept_image_service import (
+    SystemBConceptImageEnrichmentService,
+)
+from study_content_opt.system_b.storage import SystemBFileStorage
 from study_content_opt.webapp.main import create_webapp
 
 app = typer.Typer(add_completion=False)
@@ -184,6 +189,53 @@ def run(
         console.print("Validation issues:")
         for issue in state["validation_issues"]:
             console.print(f"- {issue}")
+
+
+@app.command("enrich-material")
+def enrich_material(
+    course_id: Annotated[str, typer.Option()],
+    lesson_id: Annotated[str, typer.Option()],
+) -> None:
+    """执行独立的 System B 材料级自动概念图增强。
+
+    作用：
+        复用课程身份解析定位 stable `learning_material.json`，然后只调用 System B
+        enrichment service 写入材料级 overlay，不触发 System A graph。
+
+    调用场景：
+        `run_course_in_tmux.sh` 在 System A `run` 成功后作为外部 orchestrator 调用。
+    """
+
+    try:
+        resolved_identity_inputs = resolve_course_identity_inputs(
+            project_root=Path.cwd(),
+            course_id=course_id,
+            lesson_id=lesson_id,
+        )
+    except CourseInputError as error:
+        raise typer.BadParameter(str(error)) from error
+    settings = AppSettings()
+    registry = load_project_course_registry(Path.cwd())
+    storage = SystemBFileStorage(
+        Path.cwd() / "artifacts" / "system_b",
+        system_b_material_path_resolver=registry.resolve_system_b_material_path,
+    )
+    service = SystemBConceptImageEnrichmentService(
+        storage=storage,
+        project_root=Path.cwd(),
+        settings=settings,
+    )
+    material_path = resolved_identity_inputs.output_dir / "learning_material.json"
+    result = service.enrich_material(
+        material_key=resolved_identity_inputs.material_key,
+        material_path=material_path,
+    )
+    console.print(
+        "System B material enrichment completed: "
+        f"added={len(result.added_patch_ids)}, "
+        f"skipped={len(result.skipped_action_hashes)}, "
+        f"diagnostics={len(result.validation_issues)}"
+    )
 
 
 @app.command()

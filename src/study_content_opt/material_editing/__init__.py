@@ -22,6 +22,7 @@ from study_content_opt.material_editing.service import (
     MaterialLinePatchConflictError,
     MaterialLinePatchError,
     MaterialLinePatchService,
+    match_text_is_unique_in_target,
 )
 
 __all__ = [
@@ -37,5 +38,5 @@ __all__ = [
     "MaterialLinePatchService",
     "MaterialLineProjection",
     "ProjectedSection",
+    "match_text_is_unique_in_target",
 ]
-

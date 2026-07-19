@@ -23,6 +23,7 @@ from study_content_opt.system_b.models import (
     QuestionAnalysis,
     QuestionAnchor,
     QuestionSubmissionRequest,
+    SystemBMaterialEnrichmentOverlay,
 )
 from study_content_opt.prompts.structured_output_examples import (
     STRUCTURED_OUTPUT_EXAMPLE_DISCLAIMER,
@@ -786,3 +787,64 @@ def test_invoke_manual_strategy_generates_and_caches_drawing_explanation(
     assert len(provider_prompts) == 1
     assert "自由度" in provider_prompts[0]
     assert "画成流程图" in provider_prompts[0]
+
+
+def test_manual_drawing_explanation_stays_separate_from_auto_overlay(
+    tmp_path: Path,
+) -> None:
+    """自动 overlay 存在时，手动绘图解释仍应使用自己的 typed payload 和缓存目录。"""
+
+    material_service = _MutableMaterialService()
+    storage = SystemBFileStorage(
+        tmp_path / "system_b",
+        system_b_material_path_resolver=lambda material_key: "sample/lesson_001",
+    )
+    storage.save_material_enrichment_overlay(
+        SystemBMaterialEnrichmentOverlay(
+            material_key="sample_course",
+            material_id="material_test",
+            base_material_fingerprint=compute_material_fingerprint(material_service.raw_material),
+        )
+    )
+    provider_calls: list[Path] = []
+
+    def _fake_drawing_provider(*, settings, prompt, output_dir, output_stem, asset_url_builder):
+        """模拟手动绘图解释 provider。"""
+
+        provider_calls.append(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        artifact_path = output_dir / f"{output_stem}.png"
+        artifact_path.write_bytes(b"manual-image")
+        return DrawingExplanationPayload.build_generated_artifact(
+            image_url=asset_url_builder(artifact_path),
+            artifact_path=artifact_path,
+            model_name="manual-image-model",
+        )
+
+    service = LearnerProfileService(
+        material_service=material_service,
+        storage=storage,
+        drawing_explanation_provider=_fake_drawing_provider,
+    )
+
+    result = service.invoke_manual_strategy(
+        ManualStrategyInvocationRequest(
+            material_key="sample_course",
+            material_fingerprint=compute_material_fingerprint(material_service.raw_material),
+            strategy_name="drawing_explanation",
+            anchor=QuestionAnchor(
+                anchor_type="section",
+                period_id="period_001",
+                section_id="section_001",
+            ),
+        )
+    )
+
+    assert result.status == "success"
+    assert result.result is not None
+    assert result.result.kind == "drawing_explanation"
+    assert result.result.artifact_path.parent.name == "drawing_explanations"
+    assert provider_calls == [tmp_path / "sample_course" / "drawing_explanations"]
+    assert not (
+        tmp_path / "system_b" / "sample" / "lesson_001" / "generated_images"
+    ).exists()

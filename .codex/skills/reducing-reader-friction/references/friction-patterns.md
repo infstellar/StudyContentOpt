@@ -1,64 +1,64 @@
-# Reader Friction Patterns
+# 读者理解阻力模式
 
-Use these patterns to diagnose local comprehension problems without inflating a reply.
+使用以下模式诊断局部理解问题，不要因此扩充回复。
 
-| Pattern | Detection signal | Repair |
+| 模式 | 检测信号 | 修复 |
 | --- | --- | --- |
-| Missing context | A statement depends on a file, state, prior decision, or system boundary the reader has not seen. | Add the smallest prerequisite fact immediately before the dependent statement. |
-| Unexplained terminology | An internal name, acronym, status, or component appears before its reader-relevant meaning is clear. | Define it at first use in plain language, or replace it with the behavior the reader cares about. |
-| Causal gap | The reply jumps from observation to conclusion, fix, or impact without the connecting mechanism. | Add the missing cause-and-effect link, keeping evidence distinct from inference. |
-| Abstract claim | Words such as "robust," "handled," "improved," or "works" do not reveal observable behavior. | State what the system now does, under which condition, and what the user will observe. |
-| Excessive density | A sentence or paragraph carries several facts, branches, caveats, and actions at once. | Separate the outcome, supporting cause, exceptions, and action into a progressive reading order. |
-| Misplaced emphasis | Investigation details lead while the outcome, impact, limits, or required action arrives late. | Move the reader-relevant result first and keep supporting detail subordinate. |
+| 背景缺失 | 某个陈述依赖读者尚未见过的文件、状态、既往决定或系统边界。 | 在依赖该背景的陈述前，立即补充最少的前置事实。 |
+| 术语未解释 | 内部名称、缩写、状态或组件在读者理解其相关含义之前就出现。 | 首次使用时用通俗语言定义，或替换为读者关心的行为。 |
+| 因果跳步 | 回复从观察直接跳到结论、修复或影响，没有说明中间机制。 | 补充缺失的因果联系，同时区分证据与推断。 |
+| 抽象主张 | “稳健”“已处理”“已改进”或“有效”等词没有说明可观察行为。 | 说明系统现在做什么、在什么条件下这样做，以及用户会观察到什么。 |
+| 信息过密 | 一个句子或段落同时承载多个事实、分支、限定条件和操作。 | 按渐进阅读顺序拆分结果、支持性原因、例外和操作。 |
+| 重点错位 | 调查细节先出现，而结果、影响、限制或所需操作拖到后面。 | 先放读者相关结果，让支持性细节处于次要位置。 |
 
-## Repair Rules
+## 修复规则
 
-- Repair friction in place; do not leave a confusing statement and explain it later.
-- Replace evaluative adjectives with concrete behavior whenever behavior carries the meaning.
-- Preserve caveats, uncertainty, risks, and material conditions while simplifying presentation.
-- Match the reader's known level; explain repository internals only when they affect the conclusion or action.
-- Use progressive detail: outcome first, then cause, impact or limits, action, and only then supporting implementation detail.
+- 在原处修复理解阻力；不要保留令人困惑的陈述，再到后文解释。
+- 当具体行为能够承载含义时，用具体行为替代评价性形容词。
+- 简化表达时保留限定条件、不确定性、风险和重要条件。
+- 匹配读者已知水平；只有仓库内部细节会影响结论或操作时，才解释这些细节。
+- 使用渐进式细节：先结果，再原因、影响或限制、操作，最后才是支持性实现细节。
 
-## Before and After
+## 修改前后示例
 
-### Provider 429 fallback
+### Provider 429 降级
 
-**Verified facts**
+**已验证事实**
 
-- A provider 429 triggers the lower-quality fallback.
-- The fallback lets the course continue.
-- The user does not need to act for a 429.
-- Authentication failures still stop processing and require checking the provider key and permissions.
+- 提供商返回 429 时会触发低质量降级路径。
+- 降级路径允许课程继续。
+- 对于 429，用户无需操作。
+- 身份验证失败仍会停止处理，需要检查提供商密钥和权限。
 
-**Before**
+**修改前**
 
-A provider 429 uses the lower-quality fallback. Authentication failures stop processing.
+提供商返回 429 时使用低质量降级。身份验证失败会停止处理。
 
-**After**
+**修改后**
 
-Courses can now continue when the image provider returns a normal 429 rate-limit response: the system falls back to a lower-quality image path instead of stopping the course. No user action is needed for those 429 responses. Authentication failures still stop processing; if that happens, check the provider key and its permissions.
+当图像提供商返回正常的 429 限流响应时，课程现在可以继续：系统会切换到低质量图像路径，而不是停止课程。对于这类 429 响应，用户无需操作。身份验证失败仍会停止处理；如果发生这种情况，请检查提供商密钥及其权限。
 
-### Refresh stale material
+### 刷新过期内容
 
-**Verified facts**
+**已验证事实**
 
-- The edited overlay is already saved.
-- Refresh showed old content because reads preferred the original source.
-- The fix makes reads prefer the overlay.
-- The user does not need to submit the edit again.
+- 编辑后的覆盖层已经保存。
+- 刷新显示旧内容，是因为读取优先使用原始来源。
+- 修复后读取会优先使用覆盖层。
+- 用户无需再次提交编辑。
 
-**Before**
+**修改前**
 
-The overlay was saved, but refresh showed original source content because reads preferred it. Reads now prefer the overlay.
+覆盖层已经保存，但刷新显示原始来源内容，因为读取优先使用原始来源。读取现在优先使用覆盖层。
 
-**After**
+**修改后**
 
-Your edited overlay was already saved, so you do not need to submit it again. Refresh showed the old content because reads preferred the original source over the saved overlay. The read priority now prefers the overlay, so subsequent refreshes show the saved edit.
+你编辑的覆盖层已经保存，因此无需再次提交。刷新显示旧内容，是因为读取优先使用原始来源，而不是已保存的覆盖层。读取优先级现在偏向覆盖层，因此后续刷新会显示已保存的编辑内容。
 
-## Red Flags
+## 反面信号
 
-- Process appears before the result.
-- A reader-facing reply uses terms the reader cannot infer.
-- The reasoning skips a causal link.
-- A final paragraph explains an earlier sentence instead of repairing that sentence.
-- The reply keeps getting longer while impact, limits, or required action remain unclear.
+- 过程先于结果出现。
+- 面向读者的回复使用了读者无法自行推断的术语。
+- 推理跳过了因果联系。
+- 最后一段解释前面的句子，而不是直接修复该句子。
+- 回复不断变长，但影响、限制或所需操作仍然不清楚。

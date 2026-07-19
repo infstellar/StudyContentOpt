@@ -1,4 +1,4 @@
 interface:
-  display_name: "Reducing Reader Friction"
-  short_description: "Make substantive Agent replies easier to understand"
-  default_prompt: "Use $reducing-reader-friction to revise this explanation for one-pass understanding."
+  display_name: "降低读者理解阻力"
+  short_description: "让实质性 Agent 回复更容易理解"
+  default_prompt: "使用 $reducing-reader-friction 将这段解释修改为读者一次阅读即可理解。"
