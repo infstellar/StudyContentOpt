@@ -15,6 +15,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
+
 class LLMOperationOverride(BaseModel):
     """单个操作的模型覆盖配置。
 
@@ -263,6 +264,7 @@ class AppSettings(BaseSettings):
     viewer_text_polishing_style_prompt: str = ""
     viewer_text_polishing_api_key: str | None = None
     viewer_text_polishing_base_url: str | None = None
+    dev_user_header_enabled: bool = False
     public_asset_base_url: str | None = None
     llm_openai_use_responses_api: bool = True
     llm_openai_output_version: str | None = "responses/v1"

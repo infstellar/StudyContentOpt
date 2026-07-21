@@ -1,8 +1,8 @@
 ## 1. 总 change 边界
 
-- [ ] 1.1 确认本 change 只管理子 change 清单、实施顺序、完成门槛和归档顺序，不直接实现业务功能。
-- [ ] 1.2 确认每项详细系统行为只由对应子 change 的 spec 定义，总 change 不复制用户身份、路径或数据隔离规范。
-- [ ] 1.3 确认总 change 的唯一 capability 为 `multi-user-system-rollout`。
+- [x] 1.1 确认本 change 只管理子 change 清单、实施顺序、完成门槛和归档顺序，不直接实现业务功能。
+- [x] 1.2 确认每项详细系统行为只由对应子 change 的 spec 定义，总 change 不复制用户身份、路径或数据隔离规范。
+- [x] 1.3 确认总 change 的唯一 capability 为 `multi-user-system-rollout`。
 
 ## 2. 必需子 change
 

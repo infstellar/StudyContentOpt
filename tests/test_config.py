@@ -16,7 +16,6 @@ import pytest
 
 from study_content_opt.config import AppSettings
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -33,6 +32,24 @@ def _write_route_file(path: Path, content: str) -> Path:
 
     path.write_text(content, encoding="utf-8")
     return path
+
+
+def test_dev_user_header_is_disabled_by_default() -> None:
+    """开发用户 header 必须默认关闭，避免未经确认便接受开发凭证。"""
+
+    settings = AppSettings(llm_model="test-model", _env_file=None)
+
+    assert getattr(settings, "dev_user_header_enabled", None) is False
+
+
+def test_dev_user_header_can_be_enabled_from_env(monkeypatch) -> None:
+    """本地联调需要模拟用户时，可通过显式环境变量开启开发凭证。"""
+
+    monkeypatch.setenv("SCO_DEV_USER_HEADER_ENABLED", "true")
+
+    settings = AppSettings(llm_model="test-model", _env_file=None)
+
+    assert getattr(settings, "dev_user_header_enabled", None) is True
 
 
 def test_loads_llm_operation_route_chains_from_yaml_file(tmp_path: Path) -> None:

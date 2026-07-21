@@ -9,13 +9,13 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import json
+from pathlib import Path
+from typing import Annotated
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
 from study_content_opt.config import AppSettings
 from study_content_opt.providers.llm import extract_text_response_content
@@ -31,10 +31,10 @@ from study_content_opt.webapp.models import (
     LearnerProfileResponse,
     ManualStrategyInvocationRequestDTO,
     ManualStrategyInvocationResponseDTO,
+    QuestionAnchorDTO,
+    QuestionAnswerResponse,
     QuestionChatStreamEventResponse,
     QuestionChatStreamRequest,
-    QuestionAnswerResponse,
-    QuestionAnchorDTO,
     SubmitQuestionRequest,
     SubmitQuestionResponse,
     ViewerMaterial,
@@ -44,6 +44,12 @@ from study_content_opt.webapp.models import (
 )
 from study_content_opt.webapp.service import ArtifactMaterialService
 from study_content_opt.webapp.text_polishing import ViewerTextPolishingService
+from study_content_opt.webapp.user_context import (
+    UserContext,
+    get_current_user_context,
+)
+
+UserContextDependency = Annotated[UserContext, Depends(get_current_user_context)]
 
 
 def create_webapp(
@@ -87,6 +93,7 @@ def create_webapp(
     )
 
     app = FastAPI(title="Study Content Opt Viewer API", version="0.1.0")
+    app.state.settings = resolved_settings
     app.state.material_service = material_service
     app.state.learner_profile_service = system_b_service
     app.state.text_polishing_service = viewer_text_polishing_service
@@ -100,6 +107,10 @@ def create_webapp(
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
+    )
+    api_router = APIRouter(
+        prefix="/api",
+        dependencies=[Depends(get_current_user_context)],
     )
 
     @app.get("/healthz")
@@ -118,8 +129,8 @@ def create_webapp(
 
         return {"status": "ok"}
 
-    @app.get("/api/materials", response_model=list[ViewerMaterialSummary])
-    def list_materials() -> list[ViewerMaterialSummary]:
+    @api_router.get("/materials", response_model=list[ViewerMaterialSummary])
+    def list_materials(_user_context: UserContextDependency) -> list[ViewerMaterialSummary]:
         """返回可用学习材料摘要列表。
 
         作用：
@@ -134,8 +145,11 @@ def create_webapp(
 
         return material_service.list_materials()
 
-    @app.get("/api/materials/{material_key:path}/raw")
-    def get_raw_material(material_key: str) -> dict[str, object]:
+    @api_router.get("/materials/{material_key:path}/raw")
+    def get_raw_material(
+        material_key: str,
+        _user_context: UserContextDependency,
+    ) -> dict[str, object]:
         """返回单个材料的原始 JSON。
 
         作用：
@@ -150,11 +164,14 @@ def create_webapp(
 
         return material_service.load_raw_material(material_key)
 
-    @app.get(
-        "/api/materials/{material_key:path}/learner-profile",
+    @api_router.get(
+        "/materials/{material_key:path}/learner-profile",
         response_model=LearnerProfileResponse,
     )
-    def get_learner_profile(material_key: str) -> LearnerProfileResponse:
+    def get_learner_profile(
+        material_key: str,
+        _user_context: UserContextDependency,
+    ) -> LearnerProfileResponse:
         """读取当前材料所属课程分类下的自然语言学习者画像。
 
         作用：
@@ -184,10 +201,11 @@ def create_webapp(
             evidence_question_ids=list(profile.evidence_question_ids),
         )
 
-    @app.post("/api/questions", response_model=SubmitQuestionResponse)
+    @api_router.post("/questions", response_model=SubmitQuestionResponse)
     def submit_question(
         request: SubmitQuestionRequest,
         background_tasks: BackgroundTasks,
+        _user_context: UserContextDependency,
     ) -> SubmitQuestionResponse:
         """提交用户主动提问并同步返回本次解答。
 
@@ -225,10 +243,11 @@ def create_webapp(
             ),
         )
 
-    @app.post("/api/question-chat/stream")
+    @api_router.post("/question-chat/stream")
     def stream_question_chat(
         request: QuestionChatStreamRequest,
         background_tasks: BackgroundTasks,
+        _user_context: UserContextDependency,
     ) -> StreamingResponse:
         """以 SSE 方式返回适合 deep-chat 的流式问答事件。
 
@@ -274,13 +293,14 @@ def create_webapp(
 
         return StreamingResponse(event_stream(), media_type="text/event-stream")
 
-    @app.get(
-        "/api/materials/{material_key:path}/sections/{section_id:path}/question-conversation",
+    @api_router.get(
+        "/materials/{material_key:path}/sections/{section_id:path}/question-conversation",
         response_model=ConversationSummaryResponse | None,
     )
     def get_section_question_conversation(
         material_key: str,
         section_id: str,
+        _user_context: UserContextDependency,
     ) -> ConversationSummaryResponse | None:
         """读取 section 当前唯一历史会话摘要。"""
 
@@ -299,14 +319,20 @@ def create_webapp(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
             anchor=QuestionAnchorDTO.model_validate(conversation.anchor.model_dump()),
-            preview_text=_build_conversation_preview(system_b_service, conversation.conversation_id),
+            preview_text=_build_conversation_preview(
+                system_b_service,
+                conversation.conversation_id,
+            ),
         )
 
-    @app.get(
-        "/api/materials/{material_key:path}/question-conversations",
+    @api_router.get(
+        "/materials/{material_key:path}/question-conversations",
         response_model=ConversationListResponse,
     )
-    def list_material_question_conversations(material_key: str) -> ConversationListResponse:
+    def list_material_question_conversations(
+        material_key: str,
+        _user_context: UserContextDependency,
+    ) -> ConversationListResponse:
         """读取当前课程分类下的全部历史问答线程。
 
         作用：
@@ -343,11 +369,14 @@ def create_webapp(
             ],
         )
 
-    @app.get(
-        "/api/question-conversations/{conversation_id:path}",
+    @api_router.get(
+        "/question-conversations/{conversation_id:path}",
         response_model=ConversationDetailResponse,
     )
-    def get_question_conversation(conversation_id: str) -> ConversationDetailResponse:
+    def get_question_conversation(
+        conversation_id: str,
+        _user_context: UserContextDependency,
+    ) -> ConversationDetailResponse:
         """读取单个会话的完整详情。"""
 
         detail = system_b_service.get_conversation_detail(conversation_id)
@@ -377,8 +406,11 @@ def create_webapp(
             ],
         )
 
-    @app.get("/api/materials/{material_key:path}", response_model=ViewerMaterial)
-    def get_viewer_material(material_key: str) -> ViewerMaterial:
+    @api_router.get("/materials/{material_key:path}", response_model=ViewerMaterial)
+    def get_viewer_material(
+        material_key: str,
+        _user_context: UserContextDependency,
+    ) -> ViewerMaterial:
         """返回单个材料的 viewer 详情。
 
         作用：
@@ -393,12 +425,13 @@ def create_webapp(
 
         return material_service.load_viewer_material(material_key)
 
-    @app.post(
-        "/api/manual-strategy-invocations",
+    @api_router.post(
+        "/manual-strategy-invocations",
         response_model=ManualStrategyInvocationResponseDTO,
     )
     def invoke_manual_strategy(
         request: ManualStrategyInvocationRequestDTO,
+        _user_context: UserContextDependency,
     ) -> ManualStrategyInvocationResponseDTO:
         """执行一次主动调用策略。
 
@@ -462,9 +495,10 @@ def create_webapp(
             created_at=result.created_at,
         )
 
-    @app.post("/api/text-polish", response_model=ViewerTextPolishingResponse)
+    @api_router.post("/text-polish", response_model=ViewerTextPolishingResponse)
     def polish_viewer_text(
         request: ViewerTextPolishingRequest,
+        _user_context: UserContextDependency,
     ) -> ViewerTextPolishingResponse:
         """执行 viewer 侧按需文本润色。
 
@@ -480,8 +514,11 @@ def create_webapp(
 
         return viewer_text_polishing_service.polish_text(request)
 
-    @app.get("/api/assets")
-    def get_asset(path: str = Query(..., description="项目根目录内的相对资源路径")) -> FileResponse:
+    @api_router.get("/assets")
+    def get_asset(
+        _user_context: UserContextDependency,
+        path: str = Query(..., description="项目根目录内的相对资源路径"),
+    ) -> FileResponse:
         """返回项目内的静态资源文件。
 
         作用：
@@ -497,6 +534,7 @@ def create_webapp(
         resolved_path = material_service.resolve_asset_path(path)
         return FileResponse(resolved_path)
 
+    app.include_router(api_router)
     return app
 
 

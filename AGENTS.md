@@ -1,6 +1,17 @@
 AGENTS.md
 
+开发功能的时候，用奥卡姆剃刀，如无必要，勿增实体。验收测试的时候，用墨菲定律，凡是可能出错的，一定会出错。
+
 本项目python虚拟环境位置 /home/infstellar/vscode/StudyContentOpt/.venv，使用uv管理。
+
+解决问题、修BUG、设计架构或者方案的时候，从第一性原理出发。
+
+在做完相对比较复杂的任务后，开启多Agent进行对抗性审查。
+
+DO NOT send optional commentary.
+
+让任务分给子Agent做的时候，用科斯定理过一遍.
+
 
 ## Comment Rules
 
