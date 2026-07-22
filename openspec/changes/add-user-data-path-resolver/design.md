@@ -8,7 +8,7 @@
 
 - 定义用户数据目录布局，明确每个用户的存储根结构。
 - 定义 `UserScope` 名义类型，提供带类型的目录访问器。
-- 提供 `resolve_within` 安全路径组合方法，覆盖 `..` 穿越和跨用户符号链接。
+- 提供 `resolve_within` 安全路径组合方法，覆盖 `..` 穿越和相对路径经过的跨用户符号链接。
 - 新增 `user_data_dir` 配置字段。
 - 明确课程注册表归入每个用户的 `courses/` 目录。
 
@@ -60,6 +60,8 @@
 
 下游代码必须通过这些访问器获取目录，不得自行拼接 `user_data_dir / f"u_{...}"` 或 `root / "..."` 字符串。
 
+`UserScope` 构造时 MUST 在运行时校验 `user_id` 确实是 `UserId`，并校验 `user_data_dir` 已经是绝对路径。传入裸 `int`、相对路径或其他不符合契约的值时 MUST 立即抛出明确异常，不能等到后续访问器读取 `.value` 或业务代码打开文件时才失败。这样无论调用方通过 `resolve_user_scope` 还是直接构造 `UserScope`，都满足同一组不变量。
+
 ### 5. 路径安全：对 per-user 根做边界检查
 
 `UserScope.resolve_within(target, relative)` 是供下游传入任意来源相对路径时使用的安全组合方法。第一个参数 `target` 是 `ScopeDir` 枚举成员，而非裸 `Path`；`ScopeDir` 只含 `COURSES`、`ARTIFACTS`、`CACHE`、`SYSTEM_B` 四个成员，`resolve_within` 内部据此调用对应访问器（`courses_dir()`、`artifacts_dir()`、`cache_dir()`、`system_b_dir()`）得到 base。`relative` 为来自外部来源的不可信相对路径。
@@ -92,6 +94,8 @@
 
 **TOCTOU 边界**：`resolve_within` 在**解析时**校验路径安全，不在 open/write 时校验。若将来引入用户上传或解压功能，接入该功能的子 change MUST 在实际打开文件时以 `O_NOFOLLOW` 或二次路径验证作为补充，不得将 `resolve_within` 当作完整的 open-time 防线。
 
+**基准目录符号链接边界**：本 change 防护的是 `relative` 解析过程中经过的符号链接；若用户根或 `ScopeDir` 对应的 target 基准目录自身已被替换为指向其他用户的符号链接，当前“双端 realpath 后以 base 为边界”的算法会把该落点视为基准目录内部。本阶段没有允许用户替换这些受信任目录的写入入口，因此不扩展算法处理这一威胁；后续若开放相关文件系统能力，应以独立 change 校验名义用户根和 target 基准目录本身未被重定向。
+
 目录访问器 (`courses_dir()` 等) 返回的是由 resolver 内部构造的受信任路径，不需要经过 `resolve_within`；`resolve_within` 只用于从外部来源（注册表字段、请求参数、相对路径字符串）获取的路径。
 
 空字符串 `""` 和 `"."` 传入 `relative` 时，落点等于 `base` 自身，通常意味着调用方传了空路径的 bug，`resolve_within` MUST 直接抛异常拒绝，不返回 `base` 自身。若调用方需要 `base` 目录路径，应直接使用对应访问器。
@@ -102,7 +106,7 @@
 
 新增 `user_data_dir: Path = Path("user_data")` 配置字段，与现有 `output_dir`、`cache_dir` 并列。该默认值只是一个目录名；把它解析为项目根下的绝对路径（`项目根 / user_data`）由后续接入子 change 在 `create_webapp` 中完成，与现有 `artifacts` 目录（`main.py` 里 `resolved_project_root / "artifacts"`）的处理方式一致。本 change 不承诺也不实现"相对项目根解析"。
 
-`resolve_user_scope` 函数签名为 `resolve_user_scope(user: UserContext, user_data_dir: Path) -> UserScope`，只接受 `UserContext`（从中取出 `user_id`），不接受裸 `int`，也不预先为后台任务增加 `UserId` 重载。传入的 `user_data_dir` MUST 是已解析的绝对路径——由调用方（接入子 change 的 `create_webapp`）负责拼接项目根并 `.resolve()`；resolver 不依赖全局单例，也不猜测项目根在哪。要求绝对路径入参同时从源头消除了决策 5 里"基准根为相对路径导致两端解析不一致"的风险。现有 `output_dir`、`cache_dir` 字段保持不变；接入各子 change 负责在服务初始化时改用 `UserScope` 的访问器替换裸路径。
+`resolve_user_scope` 函数签名为 `resolve_user_scope(user: UserContext, user_data_dir: Path) -> UserScope`，只接受 `UserContext`（从中取出 `user_id`），不接受裸 `int`，也不预先为后台任务增加 `UserId` 重载。该函数 MUST 在运行时拒绝非 `UserContext` 输入。传入的 `user_data_dir` MUST 是已解析的绝对路径；`resolve_user_scope` 和 `UserScope` 构造器都 MUST 在运行时拒绝相对路径。绝对路径由调用方（接入子 change 的 `create_webapp`）负责拼接项目根并 `.resolve()`；resolver 不依赖全局单例，也不猜测项目根在哪。要求绝对路径入参同时从源头消除了决策 5 里"基准根为相对路径导致两端解析不一致"的风险。现有 `output_dir`、`cache_dir` 字段保持不变；接入各子 change 负责在服务初始化时改用 `UserScope` 的访问器替换裸路径。
 
 `resolve_within` 和所有访问器都是纯路径计算，MUST NOT 创建目录、写文件或以任何方式修改文件系统；目录创建由后续读写数据的接入子 change 负责。`resolve_within(target, "")` / `resolve_within(target, ".")` 等"落点等于 base 自身"的输入 MUST 抛异常，不得返回 base 本身——若调用方需要子目录路径，应直接使用对应访问器；空相对路径通常是调用方 bug，早报错更安全。
 
@@ -113,7 +117,7 @@
 ## Risks / Trade-offs
 
 - [路径安全检查用错基准根] -> `resolve_within(target, relative)` 的 base 由 `ScopeDir` 枚举映射到访问器输出，调用方无法传入任意 `Path` 或以 `root()` 放宽边界，比以 `root()` 或共享父目录 `user_data/` 更严格；spec 和测试明确要求覆盖 `..` 穿越、绝对路径输入和跨用户符号链接 case。
-- [下游绕过 resolver 直接拼路径] -> `UserScope` 的访问器是唯一对外接口；type checker 强制要求 `UserScope` 参数，绕过意味着漏接。
+- [调用方传入错误身份类型或相对用户数据根] -> `resolve_user_scope` 和 `UserScope` 构造器执行运行时校验，测试覆盖裸 `int`、非 `UserContext` 和相对 `user_data_dir`，不依赖项目当前未配置的静态类型检查器。
 - [课程内容重复（共享课程场景）] -> 当前阶段课程为用户私有内容，per-user 注册表是正确模型；若未来需要共享课程库，另立子 change 处理，不影响现有布局。
 - [旧数据迁移与新布局不对齐] -> 迁移子 change 按本 change 定义的 `u_0` 布局执行整棵目录平移，无需额外转换逻辑。
 - [内容寻址缓存跨用户命中率损失] -> 有意接受：当前每用户独立课程内容，跨用户 prompt 碰撞率接近零，全局共享收益可忽略；全部 per-user 简化架构，消除因缓存分类未盘点导致的隐性共享风险。若未来用户量增大且课程内容高度重叠，另立子 change 将特定缓存移出用户目录。

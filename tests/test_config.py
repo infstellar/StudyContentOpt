@@ -52,6 +52,26 @@ def test_dev_user_header_can_be_enabled_from_env(monkeypatch) -> None:
     assert getattr(settings, "dev_user_header_enabled", None) is True
 
 
+def test_user_data_dir_defaults_to_relative_infrastructure_path() -> None:
+    """用户数据根默认保留相对目录名，留给后续业务接入层解析。"""
+
+    settings = AppSettings(llm_model="test-model", _env_file=None)
+
+    assert settings.user_data_dir == Path("user_data")
+    assert not settings.user_data_dir.is_absolute()
+
+
+def test_user_data_dir_can_be_overridden_from_env(monkeypatch, tmp_path: Path) -> None:
+    """部署环境应能通过统一前缀覆盖用户数据共享父目录。"""
+
+    configured_path = tmp_path / "tenant-data"
+    monkeypatch.setenv("SCO_USER_DATA_DIR", str(configured_path))
+
+    settings = AppSettings(llm_model="test-model", _env_file=None)
+
+    assert settings.user_data_dir == configured_path
+
+
 def test_loads_llm_operation_route_chains_from_yaml_file(tmp_path: Path) -> None:
     """未显式设置环境变量时，应从 YAML 文件加载并保持路由顺序。"""
 

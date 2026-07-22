@@ -229,6 +229,7 @@ class AppSettings(BaseSettings):
     log_level: str = "INFO"
     output_dir: Path = Path("artifacts")
     cache_dir: Path = Path(".cache")
+    user_data_dir: Path = Path("user_data")
     log_json: bool = False
     log_to_file: bool = True
 

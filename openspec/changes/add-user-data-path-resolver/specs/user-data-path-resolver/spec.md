@@ -23,16 +23,29 @@
 
 ### Requirement: UserScope 必须使用名义类型，不得接受裸整数
 
-`resolve_user_scope` MUST 接受 `UserContext` 作为用户身份输入，从中取出 `user_id` 构造 `UserScope`，MUST NOT 接受裸 `int`。`UserScope` 值对象内部 MUST 以 `UserId` 表达身份，MUST NOT 以裸 `int` 表达。`UserScope` MUST 是不可变值对象，构造后其 `root()` 等访问器的返回值 MUST NOT 随时间变化。
+`resolve_user_scope` MUST 接受 `UserContext` 作为用户身份输入，从中取出 `user_id` 构造 `UserScope`，MUST NOT 接受裸 `int`。`resolve_user_scope` MUST 在运行时拒绝非 `UserContext` 输入。`UserScope` 值对象内部 MUST 以 `UserId` 表达身份，MUST NOT 以裸 `int` 表达，并且 MUST 在构造时执行运行时类型校验。`UserScope` MUST 是不可变值对象，构造后其 `root()` 等访问器的返回值 MUST NOT 随时间变化。
 
 后台任务等非请求调用方若将来需要按用户构造 `UserScope`，MUST 由引入该需求的子 change 定义对应入口，本 change MUST NOT 预先为 `resolve_user_scope` 增加 `UserId` 或其他重载。
 
-`resolve_user_scope` 收到的 `user_data_dir` MUST 已经是绝对路径。把配置里的相对默认值 join 到项目根并解析为绝对路径，MUST 由调用方（接入子 change 的 `create_webapp`）在调用前完成；`resolve_user_scope` 与 `UserScope` MUST NOT 自行猜测项目根或相对基准。
+`resolve_user_scope` 收到的 `user_data_dir` MUST 已经是绝对路径。`resolve_user_scope` 和 `UserScope` 构造器 MUST 在运行时拒绝相对 `user_data_dir`。把配置里的相对默认值 join 到项目根并解析为绝对路径，MUST 由调用方（接入子 change 的 `create_webapp`）在调用前完成；`resolve_user_scope` 与 `UserScope` MUST NOT 自行猜测项目根或相对基准。
 
 #### Scenario: 名义类型拒绝裸整数
 
 - **WHEN** 调用方尝试将裸 `int` 直接传给 `resolve_user_scope` 作为用户参数
-- **THEN** 类型检查器 MUST 在静态阶段报错，运行时 MUST NOT 将该整数解释为用户身份
+- **THEN** `resolve_user_scope` MUST 在运行时抛出类型错误
+- **AND** MUST NOT 将该整数解释为用户身份
+
+#### Scenario: UserScope 构造器拒绝错误身份类型
+
+- **WHEN** 调用方尝试使用裸 `int` 代替 `UserId` 直接构造 `UserScope`
+- **THEN** `UserScope` MUST 在构造时抛出类型错误
+- **AND** MUST NOT 延迟到访问器读取用户 ID 时才失败
+
+#### Scenario: 相对用户数据根被拒绝
+
+- **WHEN** 调用方将 `Path("user_data")` 传给 `resolve_user_scope` 或直接用于构造 `UserScope`
+- **THEN** MUST 在构造用户作用域时抛出路径配置错误
+- **AND** MUST NOT 返回任何相对的用户目录访问器结果
 
 #### Scenario: UserScope 冻结后访问器稳定
 
@@ -51,6 +64,8 @@
 边界比较的两端 MUST 同为已解析的 realpath。`resolve_within` MUST NOT 只解析落点一侧而拿未解析的 `base` 做比较；否则当 `user_data_dir` 为相对路径或其祖先目录为符号链接时，合法路径会被误判为越界。
 
 `.resolve()` MUST 以非严格模式执行（`strict=False` 或等价的 `os.path.realpath`）：目标路径的尾部组件不存在时 MUST NOT 抛错（读写尚未创建的文件是正常场景），但已存在的符号链接组件 MUST 被真实跟随。`resolve_within` MUST NOT 使用只做字符串折叠、不跟随符号链接的纯词法归一化（如 `os.path.normpath`、`PurePath` 拼接）替代 `.resolve()`；否则跨子目录或跨用户的路径不会被展开，越权路径会被放行。
+
+本 change 的符号链接保证仅覆盖 `relative` 解析过程中经过的符号链接，不覆盖用户根或 `target` 基准目录自身已被替换为跨用户符号链接的情况；后者 MUST 由后续独立 change 处理。
 
 边界检查 MUST 使用由 `target` 映射出的访问器输出，MUST NOT 使用共享父目录 `user_data/`、用户根 `root()` 或与 `relative` 语义无关的其他根。
 
