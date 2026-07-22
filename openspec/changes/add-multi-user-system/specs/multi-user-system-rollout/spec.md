@@ -2,7 +2,7 @@
 
 ### Requirement: 总 change 只能在所有必需子 change 完成后完成
 
-多用户总 change MUST 只根据必需子 change 的完成状态判断是否完成。必需子 change MUST 包括 `add-request-user-context`、`add-user-data-path-resolver`、`scope-course-content-by-user`、`scope-viewer-artifacts-by-user`、`scope-viewer-assets-by-user`、`scope-user-cache-by-user`、`scope-system-b-storage-by-user`、`scope-generation-output-by-user` 和 `migrate-default-user-data`。
+多用户总 change MUST 只根据必需子 change 的完成状态判断是否完成。必需子 change MUST 包括 `add-request-user-context`、`add-user-data-path-resolver`、`scope-course-content-by-user`、`scope-runtime-data-by-user`、`scope-generation-output-by-user` 和 `migrate-default-user-data`。
 
 一个必需子 change 只有在实现任务完成、实现与规范一致性验证通过并且已经归档后，MUST 被视为完成。总 change MUST NOT 因子 change 只完成 proposal、design、spec 或 tasks 而把它视为完成。
 
@@ -27,6 +27,24 @@
 - **WHEN** 总 change 的指导文字与负责该领域的子 change 正式 spec 冲突
 - **THEN** 实现和验证 MUST 以负责该领域的子 change spec 为准
 - **AND** 总 change 的指导文字 MUST 被修正
+
+### Requirement: 运行时数据隔离必须由单一子 change 统一交付
+
+`scope-runtime-data-by-user` MUST 统一负责按请求用户读取 viewer 材料、通过逻辑资源标识访问文件、隔离用户输入或用户材料派生缓存、隔离 System B 问题、会话、画像、分析、enrichment 及相关产物，并让响应返回后的 System B 后台任务继续使用发起请求的用户作用域。
+
+该子 change MAY 为 viewer 材料、逻辑资源、缓存和 System B 分别定义 capability spec 与任务分组，但 MUST 作为一个整体实施、验证和归档。上述任一运行时数据链路尚未按用户隔离时，`scope-runtime-data-by-user` MUST NOT 被视为完成。
+
+#### Scenario: 运行时数据只完成部分隔离
+
+- **WHEN** viewer、逻辑资源、用户派生缓存或 System B 中任一链路仍使用全局用户数据目录或丢失请求用户作用域
+- **THEN** `scope-runtime-data-by-user` MUST 保持未完成状态
+- **AND** 总 change MUST NOT 把原先拆分的单项完成状态计作独立必需子 change
+
+#### Scenario: 运行时数据完成整体隔离
+
+- **WHEN** viewer、逻辑资源、用户派生缓存和 System B 均已通过用户隔离与交叉链路验证
+- **THEN** `scope-runtime-data-by-user` MAY 进入一致性验证和归档
+- **AND** 总 change MUST 只把归档后的 `scope-runtime-data-by-user` 计作一个已完成必需子 change
 
 ### Requirement: FastAPI API 必须是唯一正常业务入口
 
@@ -76,9 +94,9 @@ HTTP handler 从请求身份解析出的用户作用域 MUST 显式传播到后�
 - **AND** MUST NOT 启动真实用户的图运行
 - **AND** 只处理仓库固定 fixture 的图调试入口 MAY 保留，但 MUST NOT 接受真实用户数据路径
 
-### Requirement: 用户缓存隔离必须先于 System B 和生成流程完成
+### Requirement: 用户缓存隔离必须先于 System B 接入并先于生成流程完成
 
-`scope-user-cache-by-user` MUST 在 `scope-system-b-storage-by-user` 和 `scope-generation-output-by-user` 之前完成。System B 和生成流程只有在其 LLM cache、图片 cache、slide cache、调试 trace 及其他用户材料派生缓存均使用请求或运行对应的用户作用域时，MUST 被视为满足总 change 的依赖顺序。
+`scope-runtime-data-by-user` MUST 在内部先完成用户缓存边界，再完成 System B 存储与 enrichment 接入；该运行时数据子 change MUST 在 `scope-generation-output-by-user` 之前完成。System B 和生成流程只有在其 LLM cache、图片 cache、slide cache、调试 trace 及其他用户材料派生缓存均使用请求或运行对应的用户作用域时，MUST 被视为满足总 change 的依赖顺序。
 
 #### Scenario: System B 或生成流程仍使用全局缓存
 

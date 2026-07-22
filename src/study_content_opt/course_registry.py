@@ -122,6 +122,22 @@ class CourseRegistry:
         }
 
     @classmethod
+    def empty(cls) -> CourseRegistry:
+        """构造没有材料登记的用户级注册表。
+
+        作用：
+            表示新用户尚未同步任何课程的合法初始状态。
+
+        关键输入输出：
+            无输入；输出不含任何材料登记的注册表对象。
+
+        调用场景：
+            用户级 loader 遇到缺失文件或显式空 `categories` 时调用。
+        """
+
+        return cls({})
+
+    @classmethod
     def load(cls, path: Path) -> CourseRegistry:
         """从 JSON 文件读取并校验课程注册表。"""
 
@@ -300,6 +316,32 @@ def load_project_course_registry(project_root: Path) -> CourseRegistry:
     """读取项目默认课程注册表。"""
 
     return CourseRegistry.load(project_root / "courses" / "course_registry.json")
+
+
+def load_user_course_registry(path: Path) -> CourseRegistry:
+    """读取允许缺失或显式为空的用户级课程注册表。
+
+    作用：
+        为新用户提供合法空状态，同时继续拒绝损坏 JSON 和非法非空 schema。
+
+    关键输入输出：
+        输入用户作用域内的注册表路径；输出已校验注册表对象。
+
+    调用场景：
+        用户课程查询、同步预检和提交前重新加载 registry 时调用。
+    """
+
+    if path.is_symlink():
+        raise CourseRegistryError("Course registry must not be a symbolic link.")
+    if not path.exists():
+        return CourseRegistry.empty()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as error:
+        raise CourseRegistryError(f"Course registry is not valid JSON: {path}") from error
+    if isinstance(payload, dict) and payload.get("categories") == {}:
+        return CourseRegistry.empty()
+    return CourseRegistry.from_payload(payload)
 
 
 def _optional_text(value: object) -> str | None:

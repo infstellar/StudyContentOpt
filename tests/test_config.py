@@ -72,6 +72,41 @@ def test_user_data_dir_can_be_overridden_from_env(monkeypatch, tmp_path: Path) -
     assert settings.user_data_dir == configured_path
 
 
+def test_course_material_upstream_settings_have_server_side_defaults() -> None:
+    """课程同步网络边界应由应用配置提供稳定默认值。"""
+
+    settings = AppSettings(llm_model="test-model", _env_file=None)
+
+    assert settings.course_materials_api_base_url == "http://localhost:61225"
+    assert settings.course_materials_connect_timeout_seconds == 5.0
+    assert settings.course_materials_read_timeout_seconds == 120.0
+    assert settings.course_materials_file_retry_count == 2
+    assert settings.course_materials_allowed_origins == []
+
+
+def test_course_material_upstream_settings_can_be_overridden_from_env(
+    monkeypatch,
+) -> None:
+    """部署者应能通过环境变量配置上游和额外对象存储 origin。"""
+
+    monkeypatch.setenv("SCO_COURSE_MATERIALS_API_BASE_URL", "https://courses.example")
+    monkeypatch.setenv("SCO_COURSE_MATERIALS_CONNECT_TIMEOUT_SECONDS", "3.5")
+    monkeypatch.setenv("SCO_COURSE_MATERIALS_READ_TIMEOUT_SECONDS", "90")
+    monkeypatch.setenv("SCO_COURSE_MATERIALS_FILE_RETRY_COUNT", "4")
+    monkeypatch.setenv(
+        "SCO_COURSE_MATERIALS_ALLOWED_ORIGINS",
+        '["https://assets.example"]',
+    )
+
+    settings = AppSettings(llm_model="test-model", _env_file=None)
+
+    assert settings.course_materials_api_base_url == "https://courses.example"
+    assert settings.course_materials_connect_timeout_seconds == 3.5
+    assert settings.course_materials_read_timeout_seconds == 90.0
+    assert settings.course_materials_file_retry_count == 4
+    assert settings.course_materials_allowed_origins == ["https://assets.example"]
+
+
 def test_loads_llm_operation_route_chains_from_yaml_file(tmp_path: Path) -> None:
     """未显式设置环境变量时，应从 YAML 文件加载并保持路由顺序。"""
 

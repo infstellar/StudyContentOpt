@@ -13,11 +13,29 @@ import json
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Query
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Response,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 
 from study_content_opt.config import AppSettings
+from study_content_opt.course_content import (
+    CourseContentService,
+    CourseDataIntegrityError,
+    CourseNotFoundError,
+    CourseRegistryConflictError,
+    CourseSyncInProgressError,
+    HttpCourseUpstreamClient,
+    UpstreamCourseError,
+)
+from study_content_opt.course_registry import CourseRegistryError
 from study_content_opt.providers.llm import extract_text_response_content
 from study_content_opt.system_b.models import QuestionAnchor, QuestionSubmissionRequest
 from study_content_opt.system_b.service import LearnerProfileService
@@ -27,6 +45,11 @@ from study_content_opt.webapp.models import (
     ConversationListResponse,
     ConversationMessageResponse,
     ConversationSummaryResponse,
+    CourseLessonDetail,
+    CourseLessonSummary,
+    CourseSummary,
+    CourseSyncRequest,
+    CourseSyncResult,
     DrawingExplanationResultPayloadDTO,
     LearnerProfileResponse,
     ManualStrategyInvocationRequestDTO,
@@ -48,6 +71,7 @@ from study_content_opt.webapp.user_context import (
     UserContext,
     get_current_user_context,
 )
+from study_content_opt.webapp.user_data_paths import UserScope, resolve_user_scope
 
 UserContextDependency = Annotated[UserContext, Depends(get_current_user_context)]
 
@@ -59,6 +83,7 @@ def create_webapp(
     settings: AppSettings | None = None,
     learner_profile_service: LearnerProfileService | None = None,
     text_polishing_service: ViewerTextPolishingService | None = None,
+    course_content_service: CourseContentService | None = None,
 ) -> FastAPI:
     """创建渲染层 FastAPI 应用。
 
@@ -91,12 +116,28 @@ def create_webapp(
     viewer_text_polishing_service = text_polishing_service or ViewerTextPolishingService(
         settings=resolved_settings
     )
+    configured_user_data_dir = resolved_settings.user_data_dir
+    resolved_user_data_dir = (
+        configured_user_data_dir.resolve()
+        if configured_user_data_dir.is_absolute()
+        else (resolved_project_root / configured_user_data_dir).resolve()
+    )
+    user_course_service = course_content_service or CourseContentService(
+        upstream_client=HttpCourseUpstreamClient(
+            base_url=resolved_settings.course_materials_api_base_url,
+            connect_timeout_seconds=(resolved_settings.course_materials_connect_timeout_seconds),
+            read_timeout_seconds=resolved_settings.course_materials_read_timeout_seconds,
+            file_retry_count=resolved_settings.course_materials_file_retry_count,
+            allowed_origins=resolved_settings.course_materials_allowed_origins,
+        )
+    )
 
     app = FastAPI(title="Study Content Opt Viewer API", version="0.1.0")
     app.state.settings = resolved_settings
     app.state.material_service = material_service
     app.state.learner_profile_service = system_b_service
     app.state.text_polishing_service = viewer_text_polishing_service
+    app.state.course_content_service = user_course_service
     app.add_middleware(
         CORSMiddleware,
         # 这里采用本地开发优先的全开放 CORS 策略，
@@ -128,6 +169,137 @@ def create_webapp(
         """
 
         return {"status": "ok"}
+
+    def current_course_scope(user_context: UserContext) -> UserScope:
+        """把请求身份解析为当前应用配置下的用户课程作用域。
+
+        关键输入输出：
+            输入统一 dependency 产生的 UserContext；输出绝对 UserScope。
+
+        调用场景：
+            每个课程路由进入课程内容服务前调用。
+        """
+
+        return resolve_user_scope(user_context, resolved_user_data_dir)
+
+    @api_router.post(
+        "/courses/{course_id}/sync",
+        response_model=CourseSyncResult,
+    )
+    def sync_course(
+        course_id: str,
+        _request: CourseSyncRequest,
+        user_context: UserContextDependency,
+        response: Response,
+    ) -> CourseSyncResult:
+        """同步当前请求用户的一门课程。
+
+        关键输入输出：
+            路径只接收纯数字课程 ID，请求体必须为空对象；输出四态同步结果。
+
+        调用场景：
+            HTTP 客户端需要从服务端配置的上游拉取课程资料时调用。
+        """
+
+        try:
+            result = user_course_service.sync_course(
+                current_course_scope(user_context),
+                course_id,
+            )
+        except CourseRegistryError as error:
+            raise _course_http_error(
+                409,
+                "course_registry_invalid",
+                "用户课程注册表已损坏。",
+            ) from error
+        except ValueError as error:
+            raise _course_http_error(400, "invalid_course_id", str(error)) from error
+        except CourseSyncInProgressError as error:
+            raise _course_http_error(
+                409,
+                "course_sync_in_progress",
+                "课程正在同步。",
+            ) from error
+        except CourseRegistryConflictError as error:
+            raise _course_http_error(
+                409,
+                "course_registry_conflict",
+                "课程登记发生冲突。",
+            ) from error
+        except UpstreamCourseError as error:
+            raise _course_http_error(
+                502,
+                "course_upstream_error",
+                "上游课程资料不可用。",
+            ) from error
+        except CourseDataIntegrityError as error:
+            raise _course_http_error(409, "course_data_invalid", "用户课程数据已损坏。") from error
+        if result.status == "failed":
+            response.status_code = 502
+        return result
+
+    @api_router.get("/courses", response_model=list[CourseSummary])
+    def list_courses(
+        user_context: UserContextDependency,
+    ) -> list[CourseSummary]:
+        """列出当前请求用户已登记的课程摘要。"""
+
+        try:
+            return user_course_service.list_courses(current_course_scope(user_context))
+        except CourseRegistryError as error:
+            raise _course_http_error(
+                409,
+                "course_registry_invalid",
+                "用户课程注册表已损坏。",
+            ) from error
+        except CourseDataIntegrityError as error:
+            raise _course_http_error(409, "course_data_invalid", "用户课程数据已损坏。") from error
+
+    @api_router.get(
+        "/courses/{course_id}/lessons",
+        response_model=list[CourseLessonSummary],
+    )
+    def list_course_lessons(
+        course_id: str,
+        user_context: UserContextDependency,
+    ) -> list[CourseLessonSummary]:
+        """列出当前请求用户指定课程的规范课次摘要。"""
+
+        try:
+            return user_course_service.list_lessons(
+                current_course_scope(user_context),
+                course_id,
+            )
+        except CourseNotFoundError as error:
+            raise _course_http_error(404, "course_not_found", "课程不存在。") from error
+        except (CourseRegistryError, CourseDataIntegrityError) as error:
+            raise _course_http_error(409, "course_data_invalid", "用户课程数据已损坏。") from error
+        except ValueError as error:
+            raise _course_http_error(400, "invalid_course_id", str(error)) from error
+
+    @api_router.get(
+        "/courses/{course_id}/lessons/{lesson_id}",
+        response_model=CourseLessonDetail,
+    )
+    def get_course_lesson(
+        course_id: str,
+        lesson_id: str,
+        user_context: UserContextDependency,
+    ) -> CourseLessonDetail:
+        """读取当前请求用户单个规范课次的逻辑详情。"""
+
+        try:
+            return user_course_service.get_lesson(
+                current_course_scope(user_context),
+                course_id,
+                lesson_id,
+            )
+        except CourseNotFoundError as error:
+            raise _course_http_error(404, "lesson_not_found", "课次不存在。") from error
+        except (CourseRegistryError, CourseDataIntegrityError) as error:
+            raise _course_http_error(409, "course_data_invalid", "用户课程数据已损坏。") from error
+        except ValueError as error:
+            raise _course_http_error(400, "invalid_lesson_identity", str(error)) from error
 
     @api_router.get("/materials", response_model=list[ViewerMaterialSummary])
     def list_materials(_user_context: UserContextDependency) -> list[ViewerMaterialSummary]:
@@ -563,6 +735,29 @@ def _build_conversation_preview(
     if detail.messages:
         return detail.messages[-1].content[:120]
     return None
+
+
+def _course_http_error(
+    status_code: int,
+    error_code: str,
+    error_message: str,
+) -> HTTPException:
+    """构造不泄漏服务端路径的课程 API 错误。
+
+    关键输入输出：
+        输入 HTTP 状态、机器错误码和面向客户端的消息；输出 FastAPI 异常。
+
+    调用场景：
+        课程路由把领域错误映射为稳定 HTTP 响应时调用。
+    """
+
+    return HTTPException(
+        status_code=status_code,
+        detail={
+            "error_code": error_code,
+            "error_message": error_message,
+        },
+    )
 
 
 app = create_webapp()

@@ -230,6 +230,11 @@ class AppSettings(BaseSettings):
     output_dir: Path = Path("artifacts")
     cache_dir: Path = Path(".cache")
     user_data_dir: Path = Path("user_data")
+    course_materials_api_base_url: str = "http://localhost:61225"
+    course_materials_connect_timeout_seconds: float = Field(default=5.0, gt=0)
+    course_materials_read_timeout_seconds: float = Field(default=120.0, gt=0)
+    course_materials_file_retry_count: int = Field(default=2, ge=0)
+    course_materials_allowed_origins: list[str] = Field(default_factory=list)
     log_json: bool = False
     log_to_file: bool = True
 

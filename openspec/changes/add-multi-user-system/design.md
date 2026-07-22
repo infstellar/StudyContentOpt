@@ -39,14 +39,13 @@
 | 1 | `add-request-user-context` | 在开发环境解析并提供请求级用户身份 |
 | 2 | `add-user-data-path-resolver` | 定义用户目录布局、逻辑路径解析和路径安全 |
 | 3 | `scope-course-content-by-user` | 通过 `/api` 按用户同步和读取课程内容、源文件及课程注册表 |
-| 4 | `scope-viewer-artifacts-by-user` | 通过请求级用户作用域读取材料列表、材料详情和原始材料 |
-| 5 | `scope-viewer-assets-by-user` | 按用户限制逻辑资源标识对应的资源文件访问 |
-| 6 | `scope-user-cache-by-user` | 按用户隔离由用户输入或用户材料产生的缓存 |
-| 7 | `scope-system-b-storage-by-user` | 按用户隔离问题、会话、画像、分析、enrichment 和相关产物 |
-| 8 | `scope-generation-output-by-user` | 通过 `/api` 发起课程运行并按用户写入生成产物 |
-| 9 | `migrate-default-user-data` | 把旧单用户数据迁移到 default 用户作用域 |
+| 4 | `scope-runtime-data-by-user` | 统一按用户隔离 viewer 材料、逻辑资源访问、用户派生缓存、System B 存储及后台任务 |
+| 5 | `scope-generation-output-by-user` | 通过 `/api` 发起课程运行并按用户写入生成产物 |
+| 6 | `migrate-default-user-data` | 把旧单用户数据迁移到 default 用户作用域 |
 
 “完成”表示对应子 change 已经完成实现任务、通过实现一致性验证，并已经归档。只创建 proposal、design、spec 或 tasks 不算完成。
+
+`scope-runtime-data-by-user` 可以在同一个 change 内分别为 viewer 材料、逻辑资源、缓存和 System B 定义 capability spec 与任务分组，但必须作为一个整体实施、验证和归档。上述任一运行时数据链路尚未按用户隔离时，该子 change 都不能视为完成。
 
 ### 3. 可选子 change
 
@@ -63,9 +62,9 @@ StudyContentOpt FastAPI 的 `/api` router 是当前阶段唯一允许发起用�
 
 业务请求在定位服务端用户数据时只能提交 `course_id`、`lesson_id`、`material_key` 等逻辑业务标识，不得提交 `transcript_path`、`slide_path`、`output_dir`、`artifacts_dir` 或其他文件系统路径。请求仍可包含完成业务操作所需的非路径参数；具体 endpoint 和 DTO 由负责相应领域的子 change 定义。
 
-CLI 可以提供 `--user-id` 等客户端参数，但只能把它转换为允许的 HTTP 凭证，例如开发环境 `X-User-Id`；CLI 不得用该值在本地构造 `UserScope` 或用户目录。服务启动、`/healthz` 和第九子 change 提供的 default 用户迁移工具属于控制面，不是业务入口。只处理仓库固定 fixture、且不能接收真实用户数据路径的诊断工具也不计入受支持业务入口。
+CLI 可以提供 `--user-id` 等客户端参数，但只能把它转换为允许的 HTTP 凭证，例如开发环境 `X-User-Id`；CLI 不得用该值在本地构造 `UserScope` 或用户目录。服务启动、`/healthz` 和第六子 change 提供的 default 用户迁移工具属于控制面，不是业务入口。只处理仓库固定 fixture、且不能接收真实用户数据路径的诊断工具也不计入受支持业务入口。
 
-该规则是总 change 的跨领域完成门槛。课程同步、viewer、资源访问、System B、生成和缓存的具体接入分别由对应子 change 定义和验收，总 change 不复制其 API 细节。
+该规则是总 change 的跨领域完成门槛。课程同步、运行时数据和生成的具体接入分别由对应子 change 定义和验收，总 change 不复制其 API 细节。
 
 ### 5. 第一子 change 只负责身份解析
 
@@ -75,17 +74,17 @@ CLI 可以提供 `--user-id` 等客户端参数，但只能把它转换为允许
 
 ### 6. 后台任务和图运行必须显式传播用户作用域
 
-当前问答 API 会在返回响应后启动学习者画像更新任务。负责 `scope-system-b-storage-by-user` 的子 change 必须让后台任务继续携带发起请求的用户身份，或者保证后台任务的数据访问已经限定到该用户。
+当前问答 API 会在返回响应后启动学习者画像更新任务。负责运行时数据隔离的 `scope-runtime-data-by-user` 必须让后台任务继续携带发起请求的用户身份，或者保证后台任务的数据访问已经限定到该用户。
 
 该子 change 必须覆盖两个用户同时提交问题、后台画像分别更新且不会互相覆盖的测试。第一子 change 不负责修改这条后台任务链路。
 
-负责 `scope-generation-output-by-user` 的子 change 必须让由 HTTP 请求发起的实际图运行携带同一请求解析出的用户作用域，并禁止真实用户数据通过独立 LangGraph Agent Server 绕过 FastAPI 入口。负责 `scope-user-cache-by-user` 的子 change 必须让该作用域继续约束图节点、provider、调试 trace 和其他深层缓存读写。
+`scope-runtime-data-by-user` 必须先提供按显式用户作用域解析的 LLM cache、图片 cache、slide cache、调试 trace 和其他深层缓存边界。负责 `scope-generation-output-by-user` 的子 change 必须让由 HTTP 请求发起的实际图运行携带同一请求解析出的用户作用域，使用这些用户级缓存边界，并禁止真实用户数据通过独立 LangGraph Agent Server 绕过 FastAPI 入口。
 
 应用级共享服务实例不得保存 `current_user`、`current_user_id`、当前用户目录或其他随请求变化的状态。HTTP handler 应从 `UserContext` 构造不可变用户作用域，并将其作为显式参数或请求级数据访问对象传入后续同步调用、后台任务和图运行。
 
 ### 7. 推荐实施顺序
 
-身份解析必须先于路径和存储隔离。用户路径解析必须先于依赖物理目录的材料、资源、缓存、System B 和生成产物改造。用户缓存隔离必须先于 System B 和生成流程接入，避免两者已经使用用户 artifacts，但 LLM cache、图片 cache、slide cache 或调试 trace 仍跨用户共享。旧数据迁移必须在新目录和所有必需读写链路稳定后执行。
+身份解析必须先于路径和存储隔离。用户路径解析必须先于依赖物理目录的课程、运行时数据和生成产物改造。`scope-runtime-data-by-user` 内部必须先建立用户级缓存边界，再接入 viewer、逻辑资源和 System B，并且整个运行时数据子 change 必须先于生成流程完成，避免主存储已经使用用户 artifacts，但深层缓存仍跨用户共享。旧数据迁移必须在新目录和所有必需读写链路稳定后执行。
 
 允许在依赖关系不冲突时并行开发多个业务隔离子 change，但每个子 change 必须独立声明已接入和未接入的数据路径。
 
@@ -104,8 +103,9 @@ CLI 可以提供 `--user-id` 等客户端参数，但只能把它转换为允许
 - [总 change 再次复制子规范] -> 总 change 只写职责、顺序和完成门槛；详细行为只写入对应子 change。
 - [CLI 或独立 LangGraph 绕过请求身份] -> FastAPI `/api` 作为唯一正常业务入口；各领域子 change 负责把现有直接入口改为 HTTP 客户端或内部执行链路。
 - [把任意路径能力搬进 HTTP] -> 业务 API 只接受逻辑业务标识，不接受服务端用户数据路径。
-- [后台任务或图运行丢失用户作用域] -> System B、生成和缓存子 change 分别覆盖作用域的显式传播，禁止把当前用户写入共享 singleton。
-- [主存储已隔离但缓存仍跨用户] -> 将 `scope-user-cache-by-user` 调整到 System B 和生成子 change 之前。
+- [合并后的运行时数据子 change 失去内部边界] -> 在同一 change 内按 viewer、逻辑资源、缓存和 System B 分设 capability spec 与任务分组，并以整体对抗测试验收交叉链路。
+- [后台任务或图运行丢失用户作用域] -> 运行时数据和生成子 change 分别覆盖作用域的显式传播，禁止把当前用户写入共享 singleton。
+- [主存储已隔离但缓存仍跨用户] -> 在 `scope-runtime-data-by-user` 内先完成缓存隔离，再接入 System B，并要求该子 change 先于生成子 change 完成。
 - [迁移接口形成远程破坏面] -> default 用户迁移保留为窄化的停机运维工具，不暴露为业务 API。
 - [过早宣称生产可用] -> 当前阶段明确只考虑开发环境，不定义生产运行行为。
 - [只创建文档就误判完成] -> 必需子 change 必须完成实现、验证和归档，才计入总 change 完成条件。

@@ -26,6 +26,43 @@ uv run study-content-opt run \
 
 Artifacts are written to `artifacts/` by default.
 
+## User-scoped course content API
+
+Start the StudyContentOpt HTTP service:
+
+~~~bash
+uv run study-content-opt webapp --host 127.0.0.1 --port 8174
+~~~
+
+The server reads the upstream course-material API and download allowlist from
+SCO_COURSE_MATERIALS_*. Clients only provide logical course identities. In
+development, enable SCO_DEV_USER_HEADER_ENABLED=true before using X-User-Id.
+
+Sync one course through the HTTP client script:
+
+~~~bash
+courses/download_course_materials.sh 71998 --api-url http://127.0.0.1:8174 --user-id 3
+~~~
+
+The course API exposes:
+
+- POST /api/courses/{course_id}/sync
+- GET /api/courses
+- GET /api/courses/{course_id}/lessons
+- GET /api/courses/{course_id}/lessons/{lesson_id}
+
+Course source files, the local course manifest, and the course registry are
+stored under the request user's user_data/u_<id>/courses/ scope. API responses
+expose logical metadata and checksums, not server paths, upstream URLs, or raw
+registry/manifest data.
+
+study-content-opt run, study-content-opt enrich-material, and the Studio
+helpers still use the legacy project-level generation/System B paths. Their
+HTTP and user-scope migration belongs to the later
+scope-generation-output-by-user and scope-system-b-storage-by-user changes.
+run_course_in_tmux.sh therefore remains a temporary generation launcher, but
+no longer reads or writes course registry/manifest data.
+
 ## Langfuse tracing
 
 The CLI pipeline can send LangGraph and LangChain LLM traces to Langfuse when

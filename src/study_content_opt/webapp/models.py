@@ -12,9 +12,82 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from study_content_opt.course_registry import CourseScope
+
+
+class CourseSyncRequest(BaseModel):
+    """课程同步空请求对象。
+
+    作用：
+        明确禁止客户端把上游地址或服务端路径带入同步入口。
+
+    调用场景：
+        课程同步 POST 接口校验请求体时使用。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class CourseFileSummary(BaseModel):
+    """课程源文件公开摘要。
+
+    作用：
+        只暴露文件角色、大小和内容摘要，不暴露服务端路径或下载 URL。
+
+    调用场景：
+        课次列表和详情响应携带已提交源文件信息时使用。
+    """
+
+    file_type: Literal["subtitle", "courseware"]
+    size: int
+    sha256: str
+
+
+class CourseLessonSummary(BaseModel):
+    """用户课程课次摘要 DTO。"""
+
+    course_id: str
+    lesson_id: str
+    lesson_order: int
+    title: str
+    sync_status: Literal["completed", "failed"] = "completed"
+    files: list[CourseFileSummary] = Field(default_factory=list)
+
+
+class CourseLessonDetail(CourseLessonSummary):
+    """用户课程课次详情 DTO。
+
+    当前详情与摘要字段一致，独立类型为后续兼容扩展保留清晰 API 契约。
+    """
+
+
+class CourseSummary(BaseModel):
+    """用户课程摘要 DTO。"""
+
+    course_id: str
+    name: str
+    lesson_count: int
+    sync_status: Literal["completed", "partial"] = "completed"
+
+
+class CourseSyncFailure(BaseModel):
+    """单个课次同步失败摘要。"""
+
+    lesson_id: str
+    title: str = ""
+    reason: str
+
+
+class CourseSyncResult(BaseModel):
+    """课程同步结果 DTO。"""
+
+    status: Literal["completed", "partial", "unchanged", "failed"]
+    course_id: str
+    succeeded_lesson_ids: list[str] = Field(default_factory=list)
+    failures: list[CourseSyncFailure] = Field(default_factory=list)
+    retained_lesson_ids: list[str] = Field(default_factory=list)
 
 
 class ViewerCapabilities(BaseModel):
@@ -698,14 +771,17 @@ class ManualStrategyInvocationResponseDTO(BaseModel):
     status: Literal["success", "error"]
     cache_hit: bool = False
     result: DrawingExplanationResultPayloadDTO | None = None
-    error_code: Literal[
-        "unsupported_strategy",
-        "invalid_anchor",
-        "stale_context",
-        "configuration_error",
-        "model_error",
-        "unsupported_image_generation",
-    ] | None = None
+    error_code: (
+        Literal[
+            "unsupported_strategy",
+            "invalid_anchor",
+            "stale_context",
+            "configuration_error",
+            "model_error",
+            "unsupported_image_generation",
+        ]
+        | None
+    ) = None
     error_message: str | None = None
     created_at: str
 
